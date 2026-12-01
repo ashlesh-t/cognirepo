@@ -307,6 +307,20 @@ def test_semantic_search_code_python_filter():
     assert isinstance(result, list)
 
 
+@pytest.mark.parametrize("bad_query", ["", "   ", "\t\n"])
+def test_context_pack_rejects_empty_query(bad_query):
+    from interface.server.mcp_server import context_pack
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        context_pack(query=bad_query)
+
+
+@pytest.mark.parametrize("bad_query", ["", "   ", "\t\n"])
+def test_semantic_search_code_rejects_empty_query(bad_query):
+    from interface.server.mcp_server import semantic_search_code
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        semantic_search_code(query=bad_query)
+
+
 # ── cross_repo_traverse ───────────────────────────────────────────────────────
 
 def test_cross_repo_traverse_returns_dict():

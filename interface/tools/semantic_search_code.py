@@ -64,6 +64,9 @@ def semantic_search_code(
     -------
     List of dicts: [{name, type, file, line, score, language, docstring}]
     """
+    if not query or not query.strip():
+        raise ValueError("Query must not be empty.")
+
     import numpy as np  # pylint: disable=import-outside-toplevel
 
     graph = KnowledgeGraph()
