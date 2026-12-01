@@ -291,6 +291,14 @@ class ChromaDBAdapter(VectorStorageAdapter):
         except Exception:
             return 0
 
+    def exists(self, row_id: int) -> bool:
+        """Return True if *row_id* exists in the Chroma collection."""
+        try:
+            got = self._col.get(ids=[str(row_id)])
+            return bool(got and got.get("ids"))
+        except Exception:  # pylint: disable=broad-except
+            return False
+
     def persist(self) -> None:
         # ChromaDB PersistentClient auto-persists; this is a no-op.
         pass

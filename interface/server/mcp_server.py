@@ -759,27 +759,23 @@ def supersede_learning(
     repo_path: optional absolute path to the target repository.
     """
     with _repo_ctx(repo_path):
-        # ChromaDB IDs are numeric strings ("0", "42", …).  Remove the old
-        # entry from the vector DB, then store the replacement.
+        # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
+        # entry exists in the vector DB before removing it and storing a replacement.
         found_old = False
         new_chroma_id = ""
         try:
             from core.vector_db.factory import get_vector_adapter as _gva  # pylint: disable=import-outside-toplevel
             from data.memory.semantic_memory import SemanticMemory as _SM  # pylint: disable=import-outside-toplevel
             _db = _gva()
-            _db.remove([int(old_id)])
-            found_old = True
+            numeric_id = int(old_id)
+            if _db.exists(numeric_id):
+                _db.remove([numeric_id])
+                found_old = True
+                _sm = _SM()
+                _sm.store(new_text)
+                new_chroma_id = str(_sm.db._next_id - 1)
         except Exception:  # pylint: disable=broad-except
-            # Not a ChromaDB id, or entry already removed — fall through to
-            # learning-store path so the API remains backward-compatible.
-            pass
-
-        # Store replacement in the vector DB regardless (new memory either way).
-        try:
-            _sm = _SM()
-            _sm.store(new_text)
-            new_chroma_id = str(_sm.db._next_id - 1)
-        except Exception:  # pylint: disable=broad-except
+            # Not a numeric vector ID — fall through to learning-store path.
             pass
 
         if not found_old:

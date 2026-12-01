@@ -355,6 +355,8 @@ class ProjectLearningStore:
         Returns ``{"found_old": bool, "new_id": str}``.
         """
         found = self._backend.deprecate(old_id)
+        if not found:
+            return {"found_old": False, "new_id": None, "error": f"Unknown learning ID: {old_id}"}
         meta = dict(metadata or {})
         meta["supersedes"] = old_id
         new_id = self._backend.store(learning_type, new_text, meta, scope="project")
@@ -409,6 +411,8 @@ class GlobalLearningStore:
         Returns ``{"found_old": bool, "new_id": str}``.
         """
         found = self._backend.deprecate(old_id)
+        if not found:
+            return {"found_old": False, "new_id": None, "error": f"Unknown learning ID: {old_id}"}
         meta = dict(metadata or {})
         meta["supersedes"] = old_id
         new_id = self._backend.store(learning_type, new_text, meta, scope="global")
@@ -506,6 +510,13 @@ class CompositeLearningStore:
         """
         # Deprecate the old record from whichever scope holds it
         dep_result = self.deprecate_learning(old_id)
+        if not dep_result["found"]:
+            return {
+                "found_old": False,
+                "new_id": None,
+                "scope": None,
+                "error": f"Unknown learning ID: {old_id}",
+            }
 
         # Determine target scope for the replacement
         if scope == "auto":

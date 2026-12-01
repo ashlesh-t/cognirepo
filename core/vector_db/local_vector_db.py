@@ -545,6 +545,14 @@ class LocalVectorDB(VectorStorageAdapter):
         """Return total number of vectors in the FAISS index."""
         return self.index.ntotal
 
+    def exists(self, row_id: int) -> bool:
+        """Return True if *row_id* is in range and not deprecated."""
+        with store_lock():
+            self._sync_locked()
+            if row_id < 0 or row_id >= len(self.metadata):
+                return False
+            return not bool(self.metadata[row_id].get("deprecated", False))
+
     def persist(self) -> None:
         """Flush index + metadata to disk."""
         self.save()
