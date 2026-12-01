@@ -66,9 +66,11 @@ cognirepo summarize
 
 **Symptom:** `doctor` shows symbols > 0 but recently added functions aren't found.
 
-**Fix:** Force full reindex:
+**Fix:** Rebuild the index from scratch (keeps memory and graph):
+
 ```bash
-cognirepo index-repo . --force
+rm -rf .cognirepo/index/
+cognirepo index-repo .
 ```
 
 ---
