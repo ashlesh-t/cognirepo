@@ -310,6 +310,9 @@ def context_pack(
     if file:
         return _file_mode_context(file, max_tokens, window_lines, repo_root=repo_root)
 
+    if not query or not query.strip():
+        raise ValueError("Query must not be empty.")
+
     if len(query) > MAX_QUERY_LEN:
         raise ValueError(
             f"Query too long ({len(query):,} chars > {MAX_QUERY_LEN:,}). "
