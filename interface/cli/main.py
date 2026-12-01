@@ -5026,16 +5026,14 @@ def _main():
             try:
                 # staged + unstaged changes relative to HEAD
                 _diff = _sp.check_output(
-                    ["git", "diff", "--name-only", "HEAD"],
+                    ["git", "diff", "--name-only", "-z", "HEAD"],
                     stderr=_sp.DEVNULL,
-                    text=True,
-                ).splitlines()
+                ).decode("utf-8", "surrogateescape").split("\0")
                 # untracked files (new files not yet committed)
                 _untracked = _sp.check_output(
-                    ["git", "ls-files", "--others", "--exclude-standard"],
+                    ["git", "ls-files", "--others", "--exclude-standard", "-z"],
                     stderr=_sp.DEVNULL,
-                    text=True,
-                ).splitlines()
+                ).decode("utf-8", "surrogateescape").split("\0")
             except (_sp.CalledProcessError, FileNotFoundError):
                 # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
                 print(
@@ -5048,12 +5046,12 @@ def _main():
                 sys.exit(1)
             _changed = [
                 f for f in _diff + _untracked
-                if os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
+                if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
             ]
             # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
             _deleted = [
                 f for f in _diff
-                if os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
+                if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
             ]
             if _changed or _deleted:
                 _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)

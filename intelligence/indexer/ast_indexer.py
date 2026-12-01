@@ -1558,14 +1558,15 @@ def _expand_from_entry_points(
 def _git_tracked_files(repo_root: str) -> "set[str] | None":
     try:
         proc = subprocess.run(
-            ["git", "-C", repo_root, "ls-files", "--recurse-submodules"],
-            capture_output=True, text=True, timeout=15,
+            ["git", "-C", repo_root, "ls-files", "--recurse-submodules", "-z"],
+            capture_output=True, timeout=15,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
-    paths = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    out = proc.stdout.decode("utf-8", "surrogateescape")
+    paths = {entry for entry in out.split("\0") if entry}
     return paths if paths else None
 
 
