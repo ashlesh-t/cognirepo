@@ -151,7 +151,7 @@ user as reviewer. For each story (defects follow the identical loop):
 `COGNIREPO-<ID>-TEST_SUITE.md` (cross-story e2e flows) passes. Then: mark the epic signed-off,
 set root `active_epic` to the next unblocked epic, append the milestone to `COMPLETED_TASKS.md`,
 and bump the version per the phase's planning doc (`version.yml` → `python
-scripts/sync_version.py`; sequence: 2.0.1 → 2.1.0 → 2.2.0 → 2.3.0 → 2.4.0 → 2.4.1 → 2.5.0).
+scripts/sync_version.py`; sequence: 2.0.1 → 2.1.0 → 2.2.0 → 2.3.0 → 2.4.0 → 2.4.1 → 2.5.0 → 2.6.0).
 
 ### F.4 TEST_SUITE.md case format (use for every new suite you write)
 ```

@@ -8,35 +8,16 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
-### Fixed
-- **Setup reports consecutive step numbers on small repositories (#279).** The indexer suggests installing `cognirepo[languages]` only for skipped extensions with a known grammar.
-- **`cognirepo ask` is local-only by design, and now says so (#269, #275).** It was documented as routing a query through a model (README, CLI reference, the setup wizard) while the code only ever used the local resolver; the one path that called a model was a piped-stdin branch that could not be reached, and it is removed with its session helpers. CogniRepo gives the AI agent you already use context; it does not call a model itself. An answer exits 0. A question the index cannot answer now exits 1 with the reason and the MCP tools to use on stderr (it printed a hint to install model providers and exited 0 either way), and no question is a usage error (exit 2). `--verbose` no longer prints a model id, and `sessions` no longer says `ask` starts a session (the MCP server records them).
-- **`setup` and `doctor` no longer talk about model keys (follow-up to #269).** `cognirepo ask` is local-only, but `doctor` still warned "Model API keys — none configured (cognirepo ask will not work)" (a warning, so a healthy install with no key counted one more and could exit 1), the setup wizard offered each installed agent CLI as a "routing backend" ("they can answer `cognirepo ask`"), `setup` hinted at and offered `models refresh` whenever a key was set, and three places said `summarize` needs an API key or an LLM. `summarize` is built from the AST index (no LLM, no key). All of that is removed. `doctor` also stops running `--version` on every agent CLI and reading cached model lists, which nothing uses. Nothing is lost: agent CLIs enabled earlier stay in `~/.cognirepo/provider_status.json`, and `cognirepo agents` still works (deprecated).
-- **`cognirepo prime` no longer calls a new, empty repo's knowledge graph "likely corrupted" (#278).** On a repo with nothing indexed the graph file legitimately has 0 nodes (`doctor` reports it as healthy), but the session brief said "Knowledge graph file exists but loaded empty (likely corrupted) ... Run: cognirepo index-repo . to rebuild." The graph line now appears only when symbols are indexed and the graph has no nodes; an empty repo gets just "No symbols indexed". A graph file that cannot be read is quarantined on load with its own warning, so it never depended on this line.
-- **"graph.pkl is encrypted and could not be decrypted ... Install keyring + cryptography" no longer blames the wrong thing (#283).** With `storage.encrypt: true` and `keyring` + `cryptography` installed but no reachable keyring backend, saving was refused with that text even when `graph.pkl` was plain. The graph now remembers why it locked and every message says the real cause: packages missing, no usable keyring backend (naming it, and how to get one), keychain locked, a key that does not decrypt the file, or `storage.encrypt` switched off over encrypted files. Saving without a reachable key now raises that message too (it used to be keyring's raw text). The `null` keyring backend no longer hands out a different throw-away key on every call: data encrypted under it could never be read again. `docs/CONFIGURATION.md` no longer lists `COGNIREPO_ENCRYPT_KEY`, which was never implemented; the key is read only from the OS keychain.
-- **Ctrl-C in the setup wizard cancels instead of taking the prompt's default (#276).** It answered the prompt with its default, so at "Proceed with this configuration?" (default yes) it confirmed the setup: 16 presses and no typed answer ended with exit 0 and `.cognirepo/`, `.mcp.json`, `.claude/` and `.env` written. Ctrl-C at any wizard prompt now prints `Setup cancelled. Nothing was changed in this repo.` and exits 130 with nothing written; a closed stdin (EOF) still takes the default, and `cognirepo init` no longer falls back to default answers after a Ctrl-C. **Behaviour change:** a command stopped with Ctrl-C now exits 130 instead of 0 (an interrupted `index-repo` used to report success to `&&` chains and CI); `watch`, the daemon and the metrics server handle Ctrl-C themselves and are unchanged.
-- **Re-running `cognirepo setup` (or `cognirepo init`) no longer silently lowers saved settings (#280).** Pressing Enter at every prompt on a configured repo set `storage.encrypt` true to false, `vector_backend` faiss to chroma and `autosave_context` false to true, and `cognirepo init --non-interactive` did the same with no prompt at all (and cleared the organisation, leaving the project behind). The wizard now offers the repo's saved values as its defaults (including organisation and project), and `init_project` changes only a setting that is passed, so a re-run is idempotent as documented; an explicit answer still changes it, except that lowering `storage.encrypt` now asks a separate confirmation (default No), as the files on disk stay encrypted and unreadable otherwise. Also fixed: the wizard's behaviour-profiling answer was discarded on a re-run.
-- **A Gemini, OpenAI or Grok key no longer gets an Anthropic model id (#270).** With the default from `cognirepo setup` (`"model": {"provider": "auto", "model": "auto"}`), `auto` filled every tier with a Claude model whatever provider the key belonged to, so Gemini and OpenAI answered 404 until `cognirepo models refresh` had run. Each tier now takes the resolved provider's own default; Anthropic is unchanged. `auto` also recognises `GOOGLE_API_KEY` and, after the others, `GROK_API_KEY`.
-- **Token-limited OpenAI-compatible replies are reported as incomplete (#284).** Non-streaming routes preserve any partial text and token usage so clients can distinguish a cutoff from a successful reply.
-- `cognirepo doctor` no longer counts empty AST indexes or missing summaries as errors. Warnings-only reports exit 1; real failures still exit 2 (#277).
-- **`cognirepo setup` no longer pays for agent-CLI detection twice (#89, manual case P-14 / A2).** With `gemini` (a node CLI whose
-  `--version` takes ~1.4 s) installed, `setup` ran detection once for the wizard offer and again for the doctor line, adding
-  2.6-3.7 s over a machine with no agent CLIs (expected: about 1 s). Probe results are now shared for 60 s
-  (`provider_status._probe_version_cached`, keyed on path + mtime + size so an upgraded binary is re-probed at once, and
-  in-flight probes are shared), detection starts in the background when the wizard opens (`prefetch_cli_agents`), and the
-  wizard no longer waits for detection when stdin is not a terminal (nothing can be enabled there anyway). Measured on flask
-  (`setup --no-index`, gemini installed): the gap fell from 2.6-3.7 s to about 1.0 s, which is the floor set by `gemini --version`
-  itself (1.4 s); on a tiny repo it is within noise. An interactive terminal still gets the offer.
-- **Indexing no longer needs ~5 GB (#98, #105).** `cognirepo init` / `index-repo` embedded all symbols with fastembed's
-  default batch of 256, which pads every text to the longest in the batch and peaked at 5.5-5.7 GB on a 10k-symbol repo
-  (reproduced; it is the kernel OOM-kill from #98) and ran at ~76 vectors/s. Bulk embedding now goes through
-  `embed_many()`: batches of 16 (`embedding.batch_size` / `COGNIREPO_EMBED_BATCH`), shortest first, results in input
-  order, circuit breaker checked before every batch. The same `init` on the celery fixture now peaks at 713 MB and takes
-  78 s. Also used by `prune`, `docs_index` and the doc ingester. New `scripts/measure_embed_memory.py` and a real-model
-  memory regression test. RCA: `docs/rca/COGNIREPO-98-oom-memory-growth.md` §7.
+---
 
-### Deprecated
-- **`cognirepo models`, `agents`, `test-connection` and `setup-env`** print a deprecation notice on stderr (stdout, including `--json`, is unchanged). They configure or test calling a model, which nothing does any more (#269). Deprecated in 2.6.0; they will be removed in a later release together with the model router and adapters; model API keys, agent-CLI backends and discovered model lists are no longer used by anything.
+## [2.6.0] — unreleased (date is set when the release is tagged)
+
+### Highlights
+
+- **`cognirepo ask` is local-only, and the docs now say so.** CogniRepo gives the AI agent you already use context; it does not call a model itself. The model-key / routing-backend stack is deprecated (see *Deprecated*). A question the index cannot answer exits 1 with the reason on stderr.
+- **New opt-in capabilities:** SQLite knowledge-graph backend with two-way migration, a local control API with a git-installed console (`cognirepo ui`), an always-on watcher and branch-aware git hooks, and an opt-in per-user daemon. Nothing changes by default.
+- **Setup is safer and quicker:** Ctrl-C cancels instead of confirming, a re-run no longer lowers saved settings, and indexing peaks at ~0.7 GB instead of ~5.5 GB on a 10k-symbol repo.
+- **Upgrade action:** re-run `cognirepo install-hooks` to pick up the branch-aware hooks. Behaviour change: a command stopped with Ctrl-C now exits 130 instead of 0.
 
 ### Added
 - **OpenAI-compatible gateway provider (`gateway`).** One URL and one key in front of many models (LiteLLM, OpenRouter,
@@ -139,8 +120,62 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - **ADR 001 — storage consistency model (#143)**, `docs/adr/001-storage-consistency.md`: full ACID (SQLite WAL)
   for primary data; atomic publish + snapshot isolation (generation pointer) for derived/rebuildable data;
   the integrity epic's reader/writer rules made normative; ordered migration plan that unblocks #115.
+- **Opt-in per-user daemon (#116).** `cognirepod` hands out one worker process per active repo (the normal server code with the repo fixed); `cognirepo serve` becomes a thin proxy to it when `daemon.enabled` is set and falls back to the in-process server on any problem. Per-client sessions in a shared worker. POSIX only. Measurements are in ADR 003.
+- **Bounded watcher queue (#117).** The watcher's unbounded pending dict and one `threading.Timer` per event are replaced by a `WatchQueue` (FIFO by first arrival, last action wins, capped at `indexing.queue_max`) drained by one consumer thread in batches of `indexing.batch_max`. A full queue never blocks the event thread; a catch-up scan reconciles anything dropped. Queue state is published on `/status` and `/metrics`.
+- **Control API and console additions (#120, #208-#212).** Daemon, queue and journal endpoints and a daemon service (#120); MCP sessions with client names (`/api/v1/sessions`, #208); a knowledge-graph change counter and `/api/v1/graph/changes` (#209); a global repo registry, `GET /api/v1/repos` and a `?repo=` selector (#210); index and hooks services with an auto-index setting (#211); `/metrics` derived from the store, with cumulative counters across restarts, plus `processes` and `audit` endpoints (#212).
+- **Engram console installed from git (#215, #216).** `cognirepo ui` installs the hash-verified console bundle into `~/.cognirepo/console/`; `cognirepo ui --update` (with `--check` and `--rollback`) updates it.
+- **Prune from the console, with a safe scheduler (#213).** Dry run first; the scheduled prune only runs when it is safe to.
+
+### Changed
+- **#147 — insights report in the control API.** `GET /api/v1/insights` (`{exists, generated_at, bytes}`) and
+  `GET /api/v1/insights/report` (the HTML, read-only, sandboxed CSP, `?download=1`), served only from the fixed
+  `.claude/insights/<repo>-insights.html` path — symlinks, symlinked directories and oversized files are refused
+  and no client-supplied path exists. `insights` is a third service in the allowlist: `start` (with `confirm`)
+  regenerates the report via `cognirepo insights`. The `watcher` service is no longer refused off Linux (#148).
+- **#129 — local-only control API + `cognirepo ui`.** Versioned `/api/v1` served by a new foreground
+  server (FastAPI/uvicorn, already dependencies): `GET status | graph | harness | services`,
+  `POST services/{watcher|metrics}/{start|stop}` (allowlist, strict `confirm: true`, fixed argv, audit-logged),
+  plus a committed OpenAPI contract (`docs/openapi/ui-v1.json`, drift-tested) and `docs/UI_API.md`.
+  Security: loopback-only bind (`--unsafe-bind` to override, with a loud warning), per-session random token
+  compared in constant time, exact `Host`/`Origin` allowlists (no wildcard CORS), bad-token lockout with
+  exponential backoff, CSP/nosniff/no-store headers, token delivered in the URL fragment and swapped for an
+  `httpOnly; SameSite=Strict` cookie, no endpoint that reads arbitrary files or runs commands. The UI process
+  is read-only and never imports `ASTIndexer`/`LocalVectorDB`. `cognirepo ui` spawns the server detached,
+  reuses a running one, `--stop` stops it, and prints install instructions if the optional `cognirepo-console`
+  package is missing (nothing is fetched at runtime). Opt-in autostart (`--autostart on|off`, first-run
+  prompt defaults to No) via systemd `--user` / launchd / Task Scheduler, idempotent and loopback-only.
+  `_cmd_list_mcp` now shares its config-source list with the new `interface/tools/agent_clients.py`;
+  `metrics_server` gains `create_metrics_server()`.
+
+### Deprecated
+- **`cognirepo models`, `agents`, `test-connection` and `setup-env`** print a deprecation notice on stderr (stdout, including `--json`, is unchanged). They configure or test calling a model, which nothing does any more (#269). Deprecated in 2.6.0; they will be removed in a later release together with the model router and adapters; model API keys, agent-CLI backends and discovered model lists are no longer used by anything.
 
 ### Fixed
+- **Setup reports consecutive step numbers on small repositories (#279).** The indexer suggests installing `cognirepo[languages]` only for skipped extensions with a known grammar.
+- **`cognirepo ask` is local-only by design, and now says so (#269, #275).** It was documented as routing a query through a model (README, CLI reference, the setup wizard) while the code only ever used the local resolver; the one path that called a model was a piped-stdin branch that could not be reached, and it is removed with its session helpers. CogniRepo gives the AI agent you already use context; it does not call a model itself. An answer exits 0. A question the index cannot answer now exits 1 with the reason and the MCP tools to use on stderr (it printed a hint to install model providers and exited 0 either way), and no question is a usage error (exit 2). `--verbose` no longer prints a model id, and `sessions` no longer says `ask` starts a session (the MCP server records them).
+- **`setup` and `doctor` no longer talk about model keys (follow-up to #269).** `cognirepo ask` is local-only, but `doctor` still warned "Model API keys — none configured (cognirepo ask will not work)" (a warning, so a healthy install with no key counted one more and could exit 1), the setup wizard offered each installed agent CLI as a "routing backend" ("they can answer `cognirepo ask`"), `setup` hinted at and offered `models refresh` whenever a key was set, and three places said `summarize` needs an API key or an LLM. `summarize` is built from the AST index (no LLM, no key). All of that is removed. `doctor` also stops running `--version` on every agent CLI and reading cached model lists, which nothing uses. Nothing is lost: agent CLIs enabled earlier stay in `~/.cognirepo/provider_status.json`, and `cognirepo agents` still works (deprecated).
+- **`cognirepo prime` no longer calls a new, empty repo's knowledge graph "likely corrupted" (#278).** On a repo with nothing indexed the graph file legitimately has 0 nodes (`doctor` reports it as healthy), but the session brief said "Knowledge graph file exists but loaded empty (likely corrupted) ... Run: cognirepo index-repo . to rebuild." The graph line now appears only when symbols are indexed and the graph has no nodes; an empty repo gets just "No symbols indexed". A graph file that cannot be read is quarantined on load with its own warning, so it never depended on this line.
+- **"graph.pkl is encrypted and could not be decrypted ... Install keyring + cryptography" no longer blames the wrong thing (#283).** With `storage.encrypt: true` and `keyring` + `cryptography` installed but no reachable keyring backend, saving was refused with that text even when `graph.pkl` was plain. The graph now remembers why it locked and every message says the real cause: packages missing, no usable keyring backend (naming it, and how to get one), keychain locked, a key that does not decrypt the file, or `storage.encrypt` switched off over encrypted files. Saving without a reachable key now raises that message too (it used to be keyring's raw text). The `null` keyring backend no longer hands out a different throw-away key on every call: data encrypted under it could never be read again. `docs/CONFIGURATION.md` no longer lists `COGNIREPO_ENCRYPT_KEY`, which was never implemented; the key is read only from the OS keychain.
+- **Ctrl-C in the setup wizard cancels instead of taking the prompt's default (#276).** It answered the prompt with its default, so at "Proceed with this configuration?" (default yes) it confirmed the setup: 16 presses and no typed answer ended with exit 0 and `.cognirepo/`, `.mcp.json`, `.claude/` and `.env` written. Ctrl-C at any wizard prompt now prints `Setup cancelled. Nothing was changed in this repo.` and exits 130 with nothing written; a closed stdin (EOF) still takes the default, and `cognirepo init` no longer falls back to default answers after a Ctrl-C. **Behaviour change:** a command stopped with Ctrl-C now exits 130 instead of 0 (an interrupted `index-repo` used to report success to `&&` chains and CI); `watch`, the daemon and the metrics server handle Ctrl-C themselves and are unchanged.
+- **Re-running `cognirepo setup` (or `cognirepo init`) no longer silently lowers saved settings (#280).** Pressing Enter at every prompt on a configured repo set `storage.encrypt` true to false, `vector_backend` faiss to chroma and `autosave_context` false to true, and `cognirepo init --non-interactive` did the same with no prompt at all (and cleared the organisation, leaving the project behind). The wizard now offers the repo's saved values as its defaults (including organisation and project), and `init_project` changes only a setting that is passed, so a re-run is idempotent as documented; an explicit answer still changes it, except that lowering `storage.encrypt` now asks a separate confirmation (default No), as the files on disk stay encrypted and unreadable otherwise. Also fixed: the wizard's behaviour-profiling answer was discarded on a re-run.
+- **A Gemini, OpenAI or Grok key no longer gets an Anthropic model id (#270).** With the default from `cognirepo setup` (`"model": {"provider": "auto", "model": "auto"}`), `auto` filled every tier with a Claude model whatever provider the key belonged to, so Gemini and OpenAI answered 404 until `cognirepo models refresh` had run. Each tier now takes the resolved provider's own default; Anthropic is unchanged. `auto` also recognises `GOOGLE_API_KEY` and, after the others, `GROK_API_KEY`.
+- **Token-limited OpenAI-compatible replies are reported as incomplete (#284).** Non-streaming routes preserve any partial text and token usage so clients can distinguish a cutoff from a successful reply.
+- `cognirepo doctor` no longer counts empty AST indexes or missing summaries as errors. Warnings-only reports exit 1; real failures still exit 2 (#277).
+- **`cognirepo setup` no longer pays for agent-CLI detection twice (#89, manual case P-14 / A2).** With `gemini` (a node CLI whose
+  `--version` takes ~1.4 s) installed, `setup` ran detection once for the wizard offer and again for the doctor line, adding
+  2.6-3.7 s over a machine with no agent CLIs (expected: about 1 s). Probe results are now shared for 60 s
+  (`provider_status._probe_version_cached`, keyed on path + mtime + size so an upgraded binary is re-probed at once, and
+  in-flight probes are shared), detection starts in the background when the wizard opens (`prefetch_cli_agents`), and the
+  wizard no longer waits for detection when stdin is not a terminal (nothing can be enabled there anyway). Measured on flask
+  (`setup --no-index`, gemini installed): the gap fell from 2.6-3.7 s to about 1.0 s, which is the floor set by `gemini --version`
+  itself (1.4 s); on a tiny repo it is within noise. An interactive terminal still gets the offer.
+- **Indexing no longer needs ~5 GB (#98, #105).** `cognirepo init` / `index-repo` embedded all symbols with fastembed's
+  default batch of 256, which pads every text to the longest in the batch and peaked at 5.5-5.7 GB on a 10k-symbol repo
+  (reproduced; it is the kernel OOM-kill from #98) and ran at ~76 vectors/s. Bulk embedding now goes through
+  `embed_many()`: batches of 16 (`embedding.batch_size` / `COGNIREPO_EMBED_BATCH`), shortest first, results in input
+  order, circuit breaker checked before every batch. The same `init` on the celery fixture now peaks at 713 MB and takes
+  78 s. Also used by `prune`, `docs_index` and the doc ingester. New `scripts/measure_embed_memory.py` and a real-model
+  memory regression test. RCA: `docs/rca/COGNIREPO-98-oom-memory-growth.md` §7.
 - **Generation pointer: first-publish reader race (#140).** `GenerationStore.resolve()` returned the flat file
   paths while a store's very first publish was still linking them, so a reader could open a new
   `semantic.index` with an empty `semantic_metadata.json` (`ntotal=1 meta=0`; seen as an intermittent failure of
@@ -156,6 +191,93 @@ Versioning: [Semantic Versioning](https://semver.org/)
   reappears inside the window (editor atomic save, branch switch) just clears its tombstone. The removal is
   one shared `ASTIndexer.remove_file()`, now also used by the watcher. `doctor` and `get_session_brief` report
   a purge that never ran. After a hook-side purge, dead `ast_metadata.json` rows are compacted once 25 pile up (as the watcher does).
+- **An embedding failure no longer drops a file's graph nodes (#233).** `index-repo --changed-only` removed a changed file's nodes, the inline embedding raised, the error was swallowed at debug level and the run saved the loss (6 nodes → 0, "Re-indexed 0 changed file(s)", exit 0). Incremental failures are now reported.
+- **Windows (#234).** A full `index-repo` no longer imports the POSIX-only `resource` module; console assets (`ManifestStaticFiles` never matched backslash paths), `fsync` on a read-only descriptor (every index save failed with EBADF), pid liveness (`os.kill(pid, 0)`), CLI output under a cp1252 stdout and read-only git objects defeating `shutil.rmtree` are fixed. CI gains an informational Windows job.
+
+### Security
+- **Dependency bumps for new advisories:** `mcp` 1.30.0 (CVE-2026-59951), `opentelemetry` 1.45.2 (CVE-2026-114603), `pillow` 13.0.0 and `certifi` 2026.10.19 (installed with `--no-deps` in CI, the audit and the Docker image because fastembed caps `pillow<13`), `filelock` 4.2.4 and `setuptools` 84.2.1.
+
+### Contributors
+
+Thank you to everyone who shipped code in this release:
+
+- **@Crazy-ChenMiLin** — setup step numbering and skipped-language hints (#279, #288), refreshing grammar support after installing `cognirepo[languages]`, and reporting token-limited OpenAI-compatible replies as incomplete (#284, #289).
+- **@snehaapratap** — `doctor` no longer counts warnings as errors (#277, #287).
+- **@ashlesh-t** (maintainer) — everything else, including the local control API and console (#129, with the `ui` series), the SQLite graph backend (#115), the daemon (#116), the watcher queue (#117), the gateway provider (#267, #268) and the local-only `ask` change (#269).
+
+---
+
+
+## [2.5.0] — 2026-10-10
+
+### Highlights
+
+- **Stores are much safer to share between agents.** Every store is written atomically, read-modify-write runs
+  under the lock, readers never rename or overwrite a live store, the graph and the AST index/FAISS rebase
+  onto a newer on-disk state instead of overwriting it, Chroma works across processes, and a busy store is a
+  clear, retryable error instead of a hang or a traceback (#134, #135, #136, #137, #139, #141, #142). Two gaps
+  remain, listed under *Known issues*.
+- **Exactly one watcher per repo, and a much smaller footprint.** A per-repo lease replaces N unregistered
+  watchers (#138); the background watcher is a fresh process (3.5 GB → ~110 MB, #127) that stops when its repo
+  is gone (#119); `behaviour.json` is bounded (77 MB → 3.6 MB, #118); `cognirepo doctor --resources` shows
+  where memory and disk go (#121).
+- **Crash-safe, incremental indexing.** The knowledge graph is journalled while `index-repo` runs (#109), and
+  the post-commit hook now persists the AST index, covers every indexed language and logs its result
+  (#122, #123, #154, #155).
+- **Five new languages:** Ruby, PHP, C#, Swift and Kotlin, with calls attributed inside constructors,
+  accessors and computed properties (#72–#75, #176–#178).
+- **Recovery, diagnostics and honest docs:** `cognirepo graph restore` brings back intact graphs that older
+  versions quarantined (#118); `doctor` inspects the `cognirepo` on PATH, stale processes and the post-commit
+  hook (#119, #123, #124); `CLI_REFERENCE.md` is now checked against the real CLI by a test (#144), and the
+  documentation of removed interfaces (REST/JWT, Redis, gRPC) and of what encryption at rest covers was
+  corrected (#145).
+
+### Upgrade notes
+
+Nothing is removed from the CLI, MCP tools or `config.json`, but some behaviour changed:
+
+- **Re-run `cognirepo install-hooks`.** The post-commit hook now logs to `.cognirepo/hook.log` /
+  `hook.last`, covers every indexed extension and passes `--no-embed`; `cognirepo doctor` warns when the
+  installed block is outdated.
+- **A second watcher no longer starts silently.** `watch --ensure-running` / `--foreground` with a watcher
+  already running exit with a message naming its pid. A watcher that is a thread inside `cognirepo serve`
+  shows as `running (in serve)` in `cognirepo list`, and `list --stop` refuses to signal it.
+- **The background watcher is a separate process.** `index-repo --daemon` and `init` start
+  `python -P -m interface.cli.main watch --foreground` (own session, log in `.cognirepo/watchers/`) instead
+  of forking; the internal `daemonize()` is gone and `run_watcher_with_crash_guard()` now returns whether it
+  ran.
+- **Only one `index-repo` writes the graph at a time.** A second one refuses immediately and names the
+  owner, unless `indexing.writer_wait_secs` makes it queue (#137).
+- **Busy stores.** The CLI exits 75 (`EX_TEMPFAIL`) with a one-line message; MCP tools return
+  `{"error": …, "busy": true, "retryable": true}`. `StoreBusy` subclasses `filelock.Timeout`, so existing
+  `except Timeout` code keeps working.
+- **`behaviour.json` is pruned on first load.** Only the newest 2,000 queries, 50 sessions and the
+  strongest co-edit partners are kept; learned weights, preferences and error counts are untouched. The
+  bounds are configurable under `behaviour` in `config.json`.
+- **New settings:** environment `COGNIREPO_NO_WATCHER`, `COGNIREPO_LOCK_HOLD_WARN_SECS`,
+  `COGNIREPO_LOCK_STRICT`; config `behaviour.*`, `indexing.graph_journal*`, `indexing.writer_wait_secs`.
+- **Optional dependencies:** the `languages` extra now also installs the tree-sitter grammars for Ruby,
+  PHP, C#, Swift and Kotlin. `fsspec` was bumped for CVE-2026-104851.
+- **Docs that described removed features were corrected.** There is no REST API, JWT login, Redis cache or
+  gRPC service, and `SECURITY.md` now states exactly which stores `storage.encrypt` covers.
+
+### Known issues
+
+- **Files deleted in a commit stay in the index** until a full `index-repo` or a running watcher sees them:
+  the post-commit hook skips paths that no longer exist (#169).
+- **A reader can briefly see a mixed index generation.** `ast_index.json`, `ast.index`, `ast_metadata.json`
+  and `manifest.json` are written one after another under the store lock, but a reader that reloads in the
+  middle of a save can pair the new JSON with the previous FAISS/metadata files; `cognirepo verify-index`
+  detects it (#140).
+- **At-rest encryption does not cover the AST index, the default Chroma store, learnings or project memory**
+  (stated in `SECURITY.md`; whether to extend it is #186).
+- **Unused web packages are still installed for every user** — `fastapi`, `uvicorn`, `python-multipart`
+  (#187).
+- **The ~5 GB memory incident (#98 / #105) was never reproduced.** The strongest suspects are fixed here (a
+  3.5 GB forked watcher, N duplicate watchers, whole-file rewrites), but if you see unbounded growth run
+  `cognirepo doctor --resources` and report it.
+- **No always-on watcher yet** (`watch --serve` / autostart with catch-up reindex, #146): the git hook and
+  `watch --ensure-running` cover most of it.
 
 ### Security
 - **`fsspec` 2026.3.0 → 2026.6.0 (CVE-2026-104851, HIGH — arbitrary code execution via crafted reference
@@ -166,6 +288,136 @@ Versioning: [Semantic Versioning](https://semver.org/)
   nothing in the 2026.4.0 / 2026.6.0 changelogs touches a feature this project or `huggingface_hub` use on
   this path (HTTP `pipe_file`, tar/zip closing, `dirFS`, `referenceFS`, FTP, `expand_path` globbing), and
   the full test suite plus a real fastembed model load/embed pass on 2026.6.0. No code changes needed.
+
+### Added
+- **#177 — C# constructors, property accessors and finalizers record their calls.** Constructors
+  (instance and static) are now FUNCTION symbols named `Order.constructor`, and a finalizer is named
+  as declared (`~Order`). A property whose accessors have bodies (`get`/`set`/`init` blocks,
+  `get => …`, expression-bodied `int X => …`) is one FUNCTION symbol named `Order.X` (tagged
+  `property`) carrying the calls from all its accessors. The class prefix keeps these off the CLASS
+  symbol's `file::name` graph node — including the idiomatic `public Customer Customer { … }` — and
+  keeps two classes' constructors apart, so `who_calls` names the class whose constructor does the
+  dependency-injection wiring. Auto-properties, initialisers, event accessors and indexers are
+  unchanged; Java constructors remain a follow-up.
+- **#176 — Swift computed properties and property observers record their calls.** A computed property
+  (`var x: Int { calc() }` or a `get`/`set` pair) and a property with `willSet`/`didSet` observers is
+  now a FUNCTION symbol named `Type.property` (tagged `property`, like a Python `@property`),
+  carrying the calls from all its accessors, so `who_calls` and the call graph see them. Getter, setter
+  and observers share one symbol rather than one each, matching how the property is referenced; the
+  type prefix keeps same-named properties (SwiftUI's `body`) of different types in one file on separate
+  graph nodes, and every binding of a multi-binding declaration is indexed. Stored properties without
+  accessors and local computed variables inside functions (whose calls the function already owns) are
+  not symbols; `lazy` closure initialisers and `subscript` bodies are not covered. Tree-sitter
+  FUNCTION records are now built by one `_function_symbol()` helper, and per-language property
+  handling is a `_PROPERTY_SYMBOL_BUILDERS` entry.
+- **`cognirepo doctor --resources` and `docs/RESOURCES.md` (#121).** One read-only report of where memory and
+  disk go: every cognirepo process (resident memory, age, repo, flagged stale — directory deleted or a
+  one-shot command running for hours), the size of each `.cognirepo/` subdirectory with its largest files,
+  and set-aside/left-over files (quarantines, `.stale` indexes, `.replaced-*`, scratch). `--json` for
+  scripts. The new guide documents the expected footprint (measured: watcher ~100–130 MB, idle `serve`
+  ~220 MB, `index-repo --no-embed` ~125 MB peak, ~7 MB of store for this repo), what each directory holds,
+  every tuning knob that affects memory or disk, and what to do for each thing the report can show. Run
+  against the maintainer's real store it listed 1.1 GB of resident cognirepo processes (half of them
+  stale) and 67 MB of set-aside files, which is what the issue asked to make visible.
+- **#178 — Kotlin language support.** `.kt` and `.kts` files are indexed via `tree-sitter-kotlin` (now
+  part of the `languages` extra, `>=1.1`): classes, interfaces, data/enum/sealed classes, objects and
+  companion objects, functions, extension functions, secondary constructors and `init` blocks.
+  Members that share a name in every class are qualified with their class so they get distinct graph
+  nodes: `Service.constructor`, `Service.init`, `Service.Companion` (unnamed companion). Call edges
+  cover `foo()`, `a.b()`, safe-call
+  `a?.b()` and trailing-lambda calls (`list.forEach { … }`); supertypes are normalised to simple names
+  (`com.x.Base()` → `Base`, `Comparable<T>` → `Comparable`, `Iface by impl` → `Iface`).
+  `build.gradle.kts` was already a Kotlin/Gradle service marker and `build/` / `.gradle/` were already
+  skipped. `cognirepo doctor` lists Kotlin; `semantic_search_code` accepts `language="kotlin"`; the
+  post-commit hook picks up `.kt`/`.kts` via `known_extensions()`. The indexer no longer emits a symbol
+  with an empty name when a grammar's error recovery inserts a zero-width `MISSING` name node, and logs
+  `[parse-errors] <path>` at debug level for any file the grammar could not fully parse. Known
+  tree-sitter-kotlin 1.1.0 limit: an enum whose entries have bodies loses that enum and every later
+  declaration in the file (documented in `docs/LANGUAGES.md`, pinned by a test).
+- **#175 — test that every indexed language has a service marker.** `CLAUDE.md` requires
+  `_SERVICE_MARKERS` (`interface/cli/service_detect.py`) to stay in sync with
+  `language_registry._GRAMMAR_MAP`, but nothing checked it. `tests/test_language_registry_sync.py`
+  derives the languages from `_GRAMMAR_MAP` / `_LANG_LABELS` and fails, naming the language, when one
+  has no marker whose `lang_hint` names it (JavaScript/TypeScript map to `Node.js`) and isn't in the
+  commented `_NO_MARKER_LANGUAGES` allow-list (Shell, YAML, C++). The reverse direction is checked too:
+  every marker's language must be indexed or listed in `_MARKERS_WITHOUT_GRAMMAR` (today: Dart,
+  `pubspec.yaml`). Both allow-lists are themselves checked so they can't go stale, and the
+  `"<Language>/<Tool>"` `lang_hint` convention is documented in `service_detect.py`. No behaviour change.
+- **#74 — C# language support.** `.cs` files are indexed via `tree-sitter-c-sharp` (now part of
+  the `languages` extra): classes, interfaces, structs, records, enums, methods and local functions,
+  plus call edges for `Foo()`, `obj.Foo()`, generic `Foo<T>()` and null-conditional `a?.Foo()`
+  invocations. Constructors are not indexed as functions (same as Java). `cognirepo doctor` lists
+  C#; `semantic_search_code` accepts `language="csharp"`. `record_declaration` also picks up Java
+  16+ records (pinned by a test). `obj/` and `.vs/` are added to the indexer's skip dirs.
+- **#73 — PHP language support.** `.php` files are indexed via `tree-sitter-php` (now part of the
+  `languages` extra, loaded with `language_php()` so files mixing HTML and `<?php` blocks parse):
+  classes, interfaces, traits, enums, functions and methods, INHERITS edges for `extends`,
+  `implements` and trait `use` (namespaced `\Ns\Base` reduced to `Base`), and call edges for
+  `foo()`, `$obj->foo()`, `Foo::bar()` and namespaced `\Ns\foo()`. `cognirepo doctor` lists PHP;
+  `semantic_search_code` accepts `language="php"`; `index-repo --changed-only` picks up `.php` files.
+- **#75 — Swift language support.** `.swift` files are indexed via `tree-sitter-swift` (now part of
+  the `languages` extra; the grammar is versioned 0.7.x, hence `>=0.7`): classes, structs, enums,
+  actors, extensions, protocols, functions, `init`/`deinit` and protocol requirements, inheritance lists,
+  and call edges for `foo()` / `obj.foo()`. An `extension Foo {}` is recorded as a CLASS symbol named
+  `Foo` at the extension site, so `lookup_symbol("Foo")` returns the type and its extensions.
+  `Package.swift` is detected as a Swift service marker; `cognirepo doctor` lists Swift. `Pods/`,
+  `.build/`, `Carthage/` and `DerivedData/` are added to the indexer's skip dirs. The shared
+  `call_expression` callee fallback only accepts Swift callee shapes, with a JS/TS/Go regression test.
+- **#72 — Ruby language support.** `.rb` files are indexed via `tree-sitter-ruby` (now part of
+  the `languages` extra): classes, modules, instance and `def self.` methods, call edges
+  (`foo()`, `recv.foo()`, `Mod::foo`; `class`/`new` are skipped as non-symbol callees) and
+  superclasses (namespaced `Mod::Base` is reduced to `Base` so INHERITS edges resolve). Ruby's `class`/`module` node types are
+  scoped to Ruby via the new per-language `_TS_LANG_FUNCTION_TYPES`/`_TS_LANG_CLASS_TYPES` maps so
+  they never match JS class expressions or TS `module` blocks. `cognirepo doctor` lists Ruby.
+- **#137/#139 (graph half) — multi-writer safety for the graph journal.** (1) A running
+  `index-repo` takes an exclusive OS lock (`graph/graph.journal.writer`, the LevelDB/Lucene
+  write-lock pattern) for the whole run; a second one is refused with `indexing is already running
+  (pid N)` (exit 1) or queues for `indexing.writer_wait_secs`. The kernel drops the lock if the
+  holder dies, so a crash leaves no stale lease. (2) Journal records now carry their sequence
+  number in the frame header and the next seq is read from the file tail under `store_lock`
+  (length+crc scan, no decrypt) — two writers can no longer emit colliding seqs. (3) Every graph
+  mutation is remembered until it is on disk; `save()` and `reload_if_changed()` now compare disk
+  state and, if another process wrote since, reload it and re-apply the unsaved ops on top
+  (Git-style compare-and-swap-then-redo) instead of overwriting — a long-lived watcher can no
+  longer replace a newer `index-repo` result with its stale copy. `ops/cron/prune_memory.py` now
+  mutates through the journaled primitives (conditional `remove_node_if_degree_at_most`, so a rebased
+  prune never deletes a node another writer just connected). A failed journal flush keeps its ops in
+  the unsynced log instead of dropping them. Not covered: the AST index / FAISS stores still save
+  last-writer-wins (#139 remainder). Design + prior art: `docs/architecture/GRAPH_CONCURRENCY.md`.
+- **#109 — incremental knowledge-graph persistence (journal).** `index-repo` now appends graph
+  mutations to `.cognirepo/graph/graph.journal` every N files / T seconds instead of holding
+  everything until one end-of-run `graph.pkl` write. `KnowledgeGraph._load()` replays the journal
+  on top of `graph.pkl`; `save()` compacts it (`journal_seq` marker pickled inside the graph makes
+  replay idempotent across a crash between the atomic replace and the journal unlink). Records are
+  length-prefixed + crc32-checked (torn tail ignored by readers, truncated by the single writer) and
+  Fernet-encrypted per segment under `storage.encrypt`; an undecryptable journal is preserved and
+  blocks `save()` like `GraphLockedError`. A circuit-breaker-failed final save no longer loses the
+  graph. `graph.pkl` stays the single consolidated file for readers; `kg.G` remains the in-memory
+  read model. **Not** addressed (follow-up): the live graph is still fully resident, so this does not
+  lower query-time memory or the compaction-time peak. New primitives `remove_node`, `remove_edge`,
+  `set_node_attrs`, `set_edge_attrs`, `copy_edge`; `ASTIndexer` no longer mutates `kg.G` directly.
+  Replay streams one segment at a time (peak = graph + one segment); `begin_journal()` finds the
+  append point with a length+crc-only boundary scan (no decrypt/unpickle under `store_lock`); pending
+  ops are bounded by an estimated byte budget as well as op count.
+  Mid-file journal damage is refused (never truncated away); readers replay only new segments when
+  `graph.pkl` is unchanged. Knobs: `indexing.graph_journal`, `graph_journal_flush_files`, `graph_journal_flush_secs`.
+
+### Changed
+- **Guides brought up to date with this release.** `README.md`: the *Storage layout* was wrong in several
+  places (`ast.index` / `ast_metadata.json` shown under `vector_db/` — they live in `index/`; no `watchers/`,
+  journal, lock, hook files or Chroma store) and is rewritten from real stores; the quick start, CLI summary
+  and documentation table gain `install-hooks`, `doctor --resources`, `graph restore`, one-watcher-per-repo
+  and links to `CLI_REFERENCE`, `CONFIGURATION`, `RESOURCES`, `TROUBLESHOOTING`; a roadmap line for the
+  planned 3.0 platform work. `docs/USAGE.md`: new *Keeping the index fresh* (watcher, git hook, on-demand)
+  and *Diagnostics and recovery* (doctor, quarantined-graph recovery, busy store). `docs/TROUBLESHOOTING.md`:
+  new *Processes, Locks & Hooks* — busy store (exit 75), stray processes / memory, "a watcher is already
+  running", a hook that is not indexing, deleted files lingering (#169), quarantined graphs, and the
+  smaller `behaviour.json`.
+- **#95 — episode dict schema keys extracted to `data/memory/episodic_schema.py`.**
+  `episodic_memory.py` and `timeline.py` both accessed the episode dict via duplicated hardcoded
+  string literals (`"event"`, `"metadata"`, `"time"`, and `"type"` within metadata). Pure
+  refactor, no behavior change — both files now import `EVENT`/`METADATA`/`TIME`/`METADATA_TYPE`
+  from the new module.
 
 ### Fixed
 - **Release smoke test could not pass.** `scripts/smoke_test.sh` and `.ps1` ran `cognirepo init --password
@@ -428,156 +680,6 @@ Versioning: [Semantic Versioning](https://semver.org/)
   or an unmarked fragment (fewer than half as many FILE nodes as the AST index has files; graphs
   written before the marker keep working if they cover the repo). `skip_graph` runs never claim
   completeness.
-
-### Added
-- **#177 — C# constructors, property accessors and finalizers record their calls.** Constructors
-  (instance and static) are now FUNCTION symbols named `Order.constructor`, and a finalizer is named
-  as declared (`~Order`). A property whose accessors have bodies (`get`/`set`/`init` blocks,
-  `get => …`, expression-bodied `int X => …`) is one FUNCTION symbol named `Order.X` (tagged
-  `property`) carrying the calls from all its accessors. The class prefix keeps these off the CLASS
-  symbol's `file::name` graph node — including the idiomatic `public Customer Customer { … }` — and
-  keeps two classes' constructors apart, so `who_calls` names the class whose constructor does the
-  dependency-injection wiring. Auto-properties, initialisers, event accessors and indexers are
-  unchanged; Java constructors remain a follow-up.
-- **#176 — Swift computed properties and property observers record their calls.** A computed property
-  (`var x: Int { calc() }` or a `get`/`set` pair) and a property with `willSet`/`didSet` observers is
-  now a FUNCTION symbol named `Type.property` (tagged `property`, like a Python `@property`),
-  carrying the calls from all its accessors, so `who_calls` and the call graph see them. Getter, setter
-  and observers share one symbol rather than one each, matching how the property is referenced; the
-  type prefix keeps same-named properties (SwiftUI's `body`) of different types in one file on separate
-  graph nodes, and every binding of a multi-binding declaration is indexed. Stored properties without
-  accessors and local computed variables inside functions (whose calls the function already owns) are
-  not symbols; `lazy` closure initialisers and `subscript` bodies are not covered. Tree-sitter
-  FUNCTION records are now built by one `_function_symbol()` helper, and per-language property
-  handling is a `_PROPERTY_SYMBOL_BUILDERS` entry.
-- **`cognirepo doctor --resources` and `docs/RESOURCES.md` (#121).** One read-only report of where memory and
-  disk go: every cognirepo process (resident memory, age, repo, flagged stale — directory deleted or a
-  one-shot command running for hours), the size of each `.cognirepo/` subdirectory with its largest files,
-  and set-aside/left-over files (quarantines, `.stale` indexes, `.replaced-*`, scratch). `--json` for
-  scripts. The new guide documents the expected footprint (measured: watcher ~100–130 MB, idle `serve`
-  ~220 MB, `index-repo --no-embed` ~125 MB peak, ~7 MB of store for this repo), what each directory holds,
-  every tuning knob that affects memory or disk, and what to do for each thing the report can show. Run
-  against the maintainer's real store it listed 1.1 GB of resident cognirepo processes (half of them
-  stale) and 67 MB of set-aside files, which is what the issue asked to make visible.
-- **#178 — Kotlin language support.** `.kt` and `.kts` files are indexed via `tree-sitter-kotlin` (now
-  part of the `languages` extra, `>=1.1`): classes, interfaces, data/enum/sealed classes, objects and
-  companion objects, functions, extension functions, secondary constructors and `init` blocks.
-  Members that share a name in every class are qualified with their class so they get distinct graph
-  nodes: `Service.constructor`, `Service.init`, `Service.Companion` (unnamed companion). Call edges
-  cover `foo()`, `a.b()`, safe-call
-  `a?.b()` and trailing-lambda calls (`list.forEach { … }`); supertypes are normalised to simple names
-  (`com.x.Base()` → `Base`, `Comparable<T>` → `Comparable`, `Iface by impl` → `Iface`).
-  `build.gradle.kts` was already a Kotlin/Gradle service marker and `build/` / `.gradle/` were already
-  skipped. `cognirepo doctor` lists Kotlin; `semantic_search_code` accepts `language="kotlin"`; the
-  post-commit hook picks up `.kt`/`.kts` via `known_extensions()`. The indexer no longer emits a symbol
-  with an empty name when a grammar's error recovery inserts a zero-width `MISSING` name node, and logs
-  `[parse-errors] <path>` at debug level for any file the grammar could not fully parse. Known
-  tree-sitter-kotlin 1.1.0 limit: an enum whose entries have bodies loses that enum and every later
-  declaration in the file (documented in `docs/LANGUAGES.md`, pinned by a test).
-- **#175 — test that every indexed language has a service marker.** `CLAUDE.md` requires
-  `_SERVICE_MARKERS` (`interface/cli/service_detect.py`) to stay in sync with
-  `language_registry._GRAMMAR_MAP`, but nothing checked it. `tests/test_language_registry_sync.py`
-  derives the languages from `_GRAMMAR_MAP` / `_LANG_LABELS` and fails, naming the language, when one
-  has no marker whose `lang_hint` names it (JavaScript/TypeScript map to `Node.js`) and isn't in the
-  commented `_NO_MARKER_LANGUAGES` allow-list (Shell, YAML, C++). The reverse direction is checked too:
-  every marker's language must be indexed or listed in `_MARKERS_WITHOUT_GRAMMAR` (today: Dart,
-  `pubspec.yaml`). Both allow-lists are themselves checked so they can't go stale, and the
-  `"<Language>/<Tool>"` `lang_hint` convention is documented in `service_detect.py`. No behaviour change.
-- **#74 — C# language support.** `.cs` files are indexed via `tree-sitter-c-sharp` (now part of
-  the `languages` extra): classes, interfaces, structs, records, enums, methods and local functions,
-  plus call edges for `Foo()`, `obj.Foo()`, generic `Foo<T>()` and null-conditional `a?.Foo()`
-  invocations. Constructors are not indexed as functions (same as Java). `cognirepo doctor` lists
-  C#; `semantic_search_code` accepts `language="csharp"`. `record_declaration` also picks up Java
-  16+ records (pinned by a test). `obj/` and `.vs/` are added to the indexer's skip dirs.
-- **#73 — PHP language support.** `.php` files are indexed via `tree-sitter-php` (now part of the
-  `languages` extra, loaded with `language_php()` so files mixing HTML and `<?php` blocks parse):
-  classes, interfaces, traits, enums, functions and methods, INHERITS edges for `extends`,
-  `implements` and trait `use` (namespaced `\Ns\Base` reduced to `Base`), and call edges for
-  `foo()`, `$obj->foo()`, `Foo::bar()` and namespaced `\Ns\foo()`. `cognirepo doctor` lists PHP;
-  `semantic_search_code` accepts `language="php"`; `index-repo --changed-only` picks up `.php` files.
-- **#75 — Swift language support.** `.swift` files are indexed via `tree-sitter-swift` (now part of
-  the `languages` extra; the grammar is versioned 0.7.x, hence `>=0.7`): classes, structs, enums,
-  actors, extensions, protocols, functions, `init`/`deinit` and protocol requirements, inheritance lists,
-  and call edges for `foo()` / `obj.foo()`. An `extension Foo {}` is recorded as a CLASS symbol named
-  `Foo` at the extension site, so `lookup_symbol("Foo")` returns the type and its extensions.
-  `Package.swift` is detected as a Swift service marker; `cognirepo doctor` lists Swift. `Pods/`,
-  `.build/`, `Carthage/` and `DerivedData/` are added to the indexer's skip dirs. The shared
-  `call_expression` callee fallback only accepts Swift callee shapes, with a JS/TS/Go regression test.
-- **#72 — Ruby language support.** `.rb` files are indexed via `tree-sitter-ruby` (now part of
-  the `languages` extra): classes, modules, instance and `def self.` methods, call edges
-  (`foo()`, `recv.foo()`, `Mod::foo`; `class`/`new` are skipped as non-symbol callees) and
-  superclasses (namespaced `Mod::Base` is reduced to `Base` so INHERITS edges resolve). Ruby's `class`/`module` node types are
-  scoped to Ruby via the new per-language `_TS_LANG_FUNCTION_TYPES`/`_TS_LANG_CLASS_TYPES` maps so
-  they never match JS class expressions or TS `module` blocks. `cognirepo doctor` lists Ruby.
-- **#137/#139 (graph half) — multi-writer safety for the graph journal.** (1) A running
-  `index-repo` takes an exclusive OS lock (`graph/graph.journal.writer`, the LevelDB/Lucene
-  write-lock pattern) for the whole run; a second one is refused with `indexing is already running
-  (pid N)` (exit 1) or queues for `indexing.writer_wait_secs`. The kernel drops the lock if the
-  holder dies, so a crash leaves no stale lease. (2) Journal records now carry their sequence
-  number in the frame header and the next seq is read from the file tail under `store_lock`
-  (length+crc scan, no decrypt) — two writers can no longer emit colliding seqs. (3) Every graph
-  mutation is remembered until it is on disk; `save()` and `reload_if_changed()` now compare disk
-  state and, if another process wrote since, reload it and re-apply the unsaved ops on top
-  (Git-style compare-and-swap-then-redo) instead of overwriting — a long-lived watcher can no
-  longer replace a newer `index-repo` result with its stale copy. `ops/cron/prune_memory.py` now
-  mutates through the journaled primitives (conditional `remove_node_if_degree_at_most`, so a rebased
-  prune never deletes a node another writer just connected). A failed journal flush keeps its ops in
-  the unsynced log instead of dropping them. Not covered: the AST index / FAISS stores still save
-  last-writer-wins (#139 remainder). Design + prior art: `docs/architecture/GRAPH_CONCURRENCY.md`.
-- **#109 — incremental knowledge-graph persistence (journal).** `index-repo` now appends graph
-  mutations to `.cognirepo/graph/graph.journal` every N files / T seconds instead of holding
-  everything until one end-of-run `graph.pkl` write. `KnowledgeGraph._load()` replays the journal
-  on top of `graph.pkl`; `save()` compacts it (`journal_seq` marker pickled inside the graph makes
-  replay idempotent across a crash between the atomic replace and the journal unlink). Records are
-  length-prefixed + crc32-checked (torn tail ignored by readers, truncated by the single writer) and
-  Fernet-encrypted per segment under `storage.encrypt`; an undecryptable journal is preserved and
-  blocks `save()` like `GraphLockedError`. A circuit-breaker-failed final save no longer loses the
-  graph. `graph.pkl` stays the single consolidated file for readers; `kg.G` remains the in-memory
-  read model. **Not** addressed (follow-up): the live graph is still fully resident, so this does not
-  lower query-time memory or the compaction-time peak. New primitives `remove_node`, `remove_edge`,
-  `set_node_attrs`, `set_edge_attrs`, `copy_edge`; `ASTIndexer` no longer mutates `kg.G` directly.
-  Replay streams one segment at a time (peak = graph + one segment); `begin_journal()` finds the
-  append point with a length+crc-only boundary scan (no decrypt/unpickle under `store_lock`); pending
-  ops are bounded by an estimated byte budget as well as op count.
-  Mid-file journal damage is refused (never truncated away); readers replay only new segments when
-  `graph.pkl` is unchanged. Knobs: `indexing.graph_journal`, `graph_journal_flush_files`, `graph_journal_flush_secs`.
-### Changed
-- **Guides brought up to date with this release.** `README.md`: the *Storage layout* was wrong in several
-  places (`ast.index` / `ast_metadata.json` shown under `vector_db/` — they live in `index/`; no `watchers/`,
-  journal, lock, hook files or Chroma store) and is rewritten from real stores; the quick start, CLI summary
-  and documentation table gain `install-hooks`, `doctor --resources`, `graph restore`, one-watcher-per-repo
-  and links to `CLI_REFERENCE`, `CONFIGURATION`, `RESOURCES`, `TROUBLESHOOTING`; a roadmap line for the
-  planned 3.0 platform work. `docs/USAGE.md`: new *Keeping the index fresh* (watcher, git hook, on-demand)
-  and *Diagnostics and recovery* (doctor, quarantined-graph recovery, busy store). `docs/TROUBLESHOOTING.md`:
-  new *Processes, Locks & Hooks* — busy store (exit 75), stray processes / memory, "a watcher is already
-  running", a hook that is not indexing, deleted files lingering (#169), quarantined graphs, and the
-  smaller `behaviour.json`.
-- **#95 — episode dict schema keys extracted to `data/memory/episodic_schema.py`.**
-  `episodic_memory.py` and `timeline.py` both accessed the episode dict via duplicated hardcoded
-  string literals (`"event"`, `"metadata"`, `"time"`, and `"type"` within metadata). Pure
-  refactor, no behavior change — both files now import `EVENT`/`METADATA`/`TIME`/`METADATA_TYPE`
-  from the new module.
-- **#147 — insights report in the control API.** `GET /api/v1/insights` (`{exists, generated_at, bytes}`) and
-  `GET /api/v1/insights/report` (the HTML, read-only, sandboxed CSP, `?download=1`), served only from the fixed
-  `.claude/insights/<repo>-insights.html` path — symlinks, symlinked directories and oversized files are refused
-  and no client-supplied path exists. `insights` is a third service in the allowlist: `start` (with `confirm`)
-  regenerates the report via `cognirepo insights`. The `watcher` service is no longer refused off Linux (#148).
-- **#129 — local-only control API + `cognirepo ui`.** Versioned `/api/v1` served by a new foreground
-  server (FastAPI/uvicorn, already dependencies): `GET status | graph | harness | services`,
-  `POST services/{watcher|metrics}/{start|stop}` (allowlist, strict `confirm: true`, fixed argv, audit-logged),
-  plus a committed OpenAPI contract (`docs/openapi/ui-v1.json`, drift-tested) and `docs/UI_API.md`.
-  Security: loopback-only bind (`--unsafe-bind` to override, with a loud warning), per-session random token
-  compared in constant time, exact `Host`/`Origin` allowlists (no wildcard CORS), bad-token lockout with
-  exponential backoff, CSP/nosniff/no-store headers, token delivered in the URL fragment and swapped for an
-  `httpOnly; SameSite=Strict` cookie, no endpoint that reads arbitrary files or runs commands. The UI process
-  is read-only and never imports `ASTIndexer`/`LocalVectorDB`. `cognirepo ui` spawns the server detached,
-  reuses a running one, `--stop` stops it, and prints install instructions if the optional `cognirepo-console`
-  package is missing (nothing is fetched at runtime). Opt-in autostart (`--autostart on|off`, first-run
-  prompt defaults to No) via systemd `--user` / launchd / Task Scheduler, idempotent and loopback-only.
-  `_cmd_list_mcp` now shares its config-source list with the new `interface/tools/agent_clients.py`;
-  `metrics_server` gains `create_metrics_server()`.
-
-### Fixed
 - **#98/#105 — likely root cause found: `cognirepo serve`'s auto-watcher had the same
   graph-save gap as #107, with no self-raised breaker ceiling and no recovery at all.**
   `intelligence/indexer/file_watcher.py`'s `graph.save()` calls (reached on every debounced
