@@ -1884,6 +1884,9 @@ def _cmd_setup(no_index: bool = False, targets: list | None = None) -> None:
         print("\n  Setup cancelled. Nothing was changed in this repo.")
         sys.exit(130)
 
+    if targets is not None:
+        wizard_cfg["mcp_targets"] = targets
+
     child_repos       = wizard_cfg.pop("child_repos", [])
     rejected_repos    = wizard_cfg.pop("rejected_repos", [])
     orchestrator_mode = wizard_cfg.pop("orchestrator_mode", False)

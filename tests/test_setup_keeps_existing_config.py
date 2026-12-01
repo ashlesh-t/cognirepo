@@ -277,6 +277,17 @@ def test_a_new_repo_gets_the_documented_defaults(isolated_cognirepo):
 
 # ── the whole `cognirepo setup` flow ──────────────────────────────────────────
 
+def test_explicit_setup_targets_write_each_client_config(quiet_wizard, tmp_path):
+    from interface.cli.main import _cmd_setup
+
+    with patch("interface.cli.main._cmd_doctor"):
+        _cmd_setup(no_index=True, targets=["claude", "cursor", "vscode"])
+
+    for filename, key in ((".mcp.json", "mcpServers"), (".cursor/mcp.json", "mcpServers"),
+                          (".vscode/mcp.json", "servers")):
+        config = json.loads((tmp_path / filename).read_text(encoding="utf-8"))
+        assert f"cognirepo-{tmp_path.name}" in config[key]
+
 def test_setup_with_every_default_leaves_a_configured_repo_as_it_was(quiet_wizard):
     """The reported reproduction: configure, re-run `setup`, press Enter at every prompt, compare config.json."""
     from interface.cli.main import _cmd_setup
