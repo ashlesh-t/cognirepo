@@ -1570,6 +1570,16 @@ def _git_tracked_files(repo_root: str) -> "set[str] | None":
     return paths if paths else None
 
 
+def _filter_skip_dirs(paths: "set[str]", skip_dirs: "frozenset[str]") -> "set[str]":
+    """Drop git-tracked paths that sit under any directory named in *skip_dirs*.
+
+    Mirrors the non-git ``os.walk`` pruning (directory components only, never the
+    filename), so a tracked ``vendor/x.py`` is skipped exactly like an untracked one.
+    Opt back in per directory name with ``indexing.unskip_dirs`` in config.json.
+    """
+    return {p for p in paths if not any(part in skip_dirs for part in p.split("/")[:-1])}
+
+
 class ASTIndexer:
     """
     Index a multi-language repo: extract symbols → embed → FAISS + reverse index.
@@ -1897,6 +1907,9 @@ class ASTIndexer:
         if os.path.exists(_git_root):
             _tracked = _git_tracked_files(repo_root)
             if _tracked is not None:
+                # git ls-files returns vendored/generated files too; re-apply the
+                # skip-dir rule so git mode and walk mode agree (COG-28 / #308).
+                _tracked = _filter_skip_dirs(_tracked, skip_dirs)
                 _entries = _find_entry_points(_tracked)
                 if _entries:
                     _bfs_weights = _expand_from_entry_points(_entries, _tracked, repo_root)
