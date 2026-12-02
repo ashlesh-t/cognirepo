@@ -399,11 +399,24 @@ class OrgGraph:
                         added += 1
         return added
 
-    def shortest_path(self, src: str, dst: str) -> list[str]:
+    def shortest_path(
+        self,
+        src: str,
+        dst: str,
+        *,
+        exclude_kinds: frozenset[str] = frozenset({"CHILD_OF", "DISCOVERED"}),
+    ) -> list[str]:
         abs_src = os.path.abspath(src)
         abs_dst = os.path.abspath(dst)
+        if exclude_kinds:
+            view = nx.subgraph_view(
+                self.G,
+                filter_edge=lambda u, v: self.G[u][v].get("kind") not in exclude_kinds,
+            )
+        else:
+            view = self.G
         try:
-            path = nx.shortest_path(self.G, abs_src, abs_dst)
+            path = nx.shortest_path(view, abs_src, abs_dst)
             return path
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return []
