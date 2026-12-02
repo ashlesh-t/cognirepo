@@ -325,7 +325,11 @@ cognirepo doctor --json       # machine-readable
 
 **A quarantined graph is not necessarily a corrupt one.** If a graph file could not be read it is set aside
 as `graph/graph.pkl.corrupt-<ts>` rather than overwritten — and older versions did this to perfectly good
-encrypted graphs when `keyring` was missing. To see what is recoverable:
+encrypted graphs when `keyring` was missing. Only a **write** does this, and only to a file that stays unreadable
+and unchanged: read commands (`lookup-symbol`, `who-calls`, `subgraph`, `graph-stats`, the MCP read tools) never
+rename or rewrite `graph.pkl` — on an unreadable one they warn and answer from an empty in-memory graph, and the
+next `index-repo` (or any save) quarantines it, or refuses to overwrite it if it is only momentarily unreadable.
+To see what is recoverable:
 ```bash
 cognirepo graph restore                 # lists each quarantine as recoverable / locked / corrupt; dry-run
 cognirepo graph restore --apply         # restore the largest recoverable one (copies; never deletes)

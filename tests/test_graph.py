@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import os
 import pickle
+from unittest import mock
+
+import pytest
 
 
 class TestKnowledgeGraph:
@@ -221,42 +224,79 @@ class TestEncryptedGraphWithoutKeyring:
 
 
 class TestKnowledgeGraphCorruptionQuarantine:
-    """COGNIREPO-103 AC2: a corrupt graph.pkl is quarantined, not silently overwritten."""
+    """COGNIREPO-103 AC2 + #307: a corrupt graph.pkl is quarantined by a WRITER, never by a reader."""
 
-    def test_corrupt_pickle_is_quarantined_on_load(self, tmp_path):
-        import glob
-        from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
-
+    @staticmethod
+    def _write_garbage(data=b"not a valid pickle stream"):
+        from data.graph.knowledge_graph import _graph_file
         path = _graph_file()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
-            f.write(b"not a valid pickle stream")
+            f.write(data)
+        return path
 
-        kg = KnowledgeGraph()  # must not raise
-
-        assert kg.G.number_of_nodes() == 0  # started fresh
-        assert not os.path.exists(path)  # original corrupt file moved, not left in place
-        quarantined = glob.glob(path + ".corrupt-*")
-        assert len(quarantined) == 1
-
-    def test_server_starts_and_quarantine_warning_names_the_file(self, tmp_path):
+    def test_loading_a_corrupt_pickle_leaves_it_untouched(self, tmp_path):
         import glob
-        import warnings
-        from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
+        from data.graph.knowledge_graph import KnowledgeGraph
 
-        path = _graph_file()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(b"garbage")
+        path = self._write_garbage()
+        with pytest.warns(UserWarning, match="left untouched"):
+            kg = KnowledgeGraph()  # must not raise
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            KnowledgeGraph()
+        assert kg.G.number_of_nodes() == 0  # started fresh, in memory only
+        assert os.path.exists(path)         # the reader did NOT rename it
+        assert open(path, "rb").read() == b"not a valid pickle stream"
+        assert glob.glob(path + ".corrupt-*") == []
+
+    def test_save_quarantines_a_stably_corrupt_pickle_then_writes(self, tmp_path):
+        import glob
+        from data.graph.knowledge_graph import KnowledgeGraph
+
+        path = self._write_garbage()
+        with pytest.warns(UserWarning):
+            kg = KnowledgeGraph()
+        kg.add_node("fresh", "CONCEPT")
+        with mock.patch("core.config.safe_read.time.sleep"):
+            kg.save()
 
         quarantined = glob.glob(path + ".corrupt-*")
         assert len(quarantined) == 1
-        msgs = [str(w.message) for w in caught]
-        assert any(os.path.basename(quarantined[0]) in m for m in msgs)
+        assert open(quarantined[0], "rb").read() == b"not a valid pickle stream"  # bytes kept
+        assert KnowledgeGraph().G.number_of_nodes() == kg.G.number_of_nodes()      # fresh graph written
+
+    def test_save_refuses_when_the_file_is_still_changing(self, tmp_path):
+        from core.config.safe_read import StoreUnreadableError
+        from data.graph.knowledge_graph import KnowledgeGraph
+
+        path = self._write_garbage(b"partial")
+        with pytest.warns(UserWarning):
+            kg = KnowledgeGraph()
+        kg.add_node("fresh", "CONCEPT")
+        with mock.patch("data.graph.knowledge_graph.quarantine_if_stably_corrupt", return_value=None):
+            with pytest.raises(StoreUnreadableError):
+                kg.save()
+        assert open(path, "rb").read() == b"partial"   # never overwritten with the empty graph
+
+    def test_save_rebases_onto_a_file_that_healed(self, tmp_path):
+        """A reader that lost a race with a writer must not clobber the writer's good graph."""
+        import glob
+        from data.graph.knowledge_graph import KnowledgeGraph
+
+        path = self._write_garbage(b"torn")
+        with pytest.warns(UserWarning):
+            reader = KnowledgeGraph()
+        # the "writer" finishes its swap: a healthy graph lands at the same path
+        os.unlink(path)
+        writer_graph = KnowledgeGraph()
+        writer_graph.add_node("from-writer", "CONCEPT")
+        writer_graph.save()
+        reader.add_node("from-reader", "CONCEPT")
+        reader.save()
+
+        assert glob.glob(path + ".corrupt-*") == []
+        final = KnowledgeGraph()
+        assert any("from-writer" in str(n) for n in final.G.nodes)
+        assert any("from-reader" in str(n) for n in final.G.nodes)
 
 
 class TestGraphUtils:

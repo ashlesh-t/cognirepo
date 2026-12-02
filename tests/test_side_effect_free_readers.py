@@ -392,3 +392,57 @@ class TestASTIndexerLoad:
         assert os.path.exists(scratch), "sweep must not delete files without the lock"
         self._idx().load()                               # lock free + old enough → swept
         assert not os.path.exists(scratch)
+
+
+# ── knowledge graph readers (#307 / COG-110) ──────────────────────────────────
+
+class TestGraphReadersLeaveDirectoryUnchanged:
+    """lookup-symbol / graph-stats / who-calls / subgraph on a truncated graph.pkl change nothing."""
+
+    @staticmethod
+    def _truncated_graph():
+        from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
+        kg = KnowledgeGraph()
+        kg.add_node("symbol::apply_async", "CONCEPT")
+        kg.save()
+        path = _graph_file()
+        with open(path, "r+b") as f:
+            f.truncate(100)
+        return path
+
+    @staticmethod
+    def _snapshot(path):
+        directory = os.path.dirname(path)
+        return {n: (os.stat(os.path.join(directory, n)).st_size,
+                    open(os.path.join(directory, n), "rb").read()) for n in sorted(os.listdir(directory))}
+
+    def test_loading_the_graph_never_renames_it(self):
+        from data.graph.knowledge_graph import KnowledgeGraph
+        path = self._truncated_graph()
+        before = self._snapshot(path)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            KnowledgeGraph()
+            KnowledgeGraph().reload_if_changed()
+        assert self._snapshot(path) == before        # readers_left_dir_unchanged
+
+    @pytest.mark.filterwarnings("ignore::UserWarning")
+    @pytest.mark.parametrize("tool", ["lookup_symbol", "who_calls", "subgraph", "graph_stats"])
+    def test_graph_tools_leave_directory_unchanged(self, tool):
+        import interface.server.mcp_server as srv
+        path = self._truncated_graph()
+        before = self._snapshot(path)
+        srv._GRAPH = None                               # force a fresh load from the truncated file
+        args = {"lookup_symbol": ("apply_async",), "who_calls": ("apply_async",),
+                "subgraph": ("apply_async",), "graph_stats": ()}[tool]
+        fn = getattr(srv, tool, None)
+        if fn is None:
+            pytest.skip(f"{tool} not exposed on mcp_server in this build")
+        fn = getattr(fn, "fn", fn)                      # FastMCP may wrap the function
+        with mock.patch("core.config.safe_read.time.sleep"):
+            try:
+                fn(*args)
+            except Exception:                            # pylint: disable=broad-except
+                pass                                     # the tool's own answer is not under test here
+        srv._GRAPH = None
+        assert self._snapshot(path) == before
+
