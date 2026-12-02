@@ -91,6 +91,25 @@ def test_lookup_symbol_unknown():
     assert isinstance(result, list)
 
 
+def test_unsupported_language_hint_detects_scala_and_c(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    (tmp_path / "sleep.c").write_text("void schedule_timeout() {}", encoding="utf-8")
+    hint = _unsupported_language_hint(str(tmp_path))
+    assert hint is not None
+    assert "Scala" in hint
+    assert "C" in hint
+    assert "not indexed" in hint
+
+
+def test_unsupported_language_hint_returns_none_for_supported_repo(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "app.py").write_text("def hello(): pass\n", encoding="utf-8")
+    assert _unsupported_language_hint(str(tmp_path)) is None
+
+
 # ── who_calls ─────────────────────────────────────────────────────────────────
 
 def test_who_calls_returns_dict():

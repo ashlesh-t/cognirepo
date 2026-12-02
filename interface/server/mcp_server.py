@@ -1189,6 +1189,58 @@ def cross_repo_traverse(
     return result
 
 
+_UNSUPPORTED_CODE_EXTS: dict[str, str] = {
+    ".c": "C",
+    ".clj": "Clojure",
+    ".dart": "Dart",
+    ".erl": "Erlang",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".groovy": "Groovy",
+    ".hs": "Haskell",
+    ".jl": "Julia",
+    ".lua": "Lua",
+    ".m": "Objective-C",
+    ".mm": "Objective-C++",
+    ".nim": "Nim",
+    ".pl": "Perl",
+    ".r": "R",
+    ".R": "R",
+    ".scala": "Scala",
+    ".sol": "Solidity",
+    ".sql": "SQL",
+    ".zig": "Zig",
+}
+_SKIP_SCAN_DIRS = frozenset({".git", ".cognirepo", "node_modules", "__pycache__", ".venv", "venv"})
+
+
+def _unsupported_language_hint(root: str | None) -> str | None:
+    """Return a hint if the repository contains unsupported code languages, else None."""
+    if not root or not os.path.isdir(root):
+        return None
+    from intelligence.indexer.language_registry import _LANG_LABELS, known_extensions  # pylint: disable=import-outside-toplevel
+
+    known = known_extensions()
+    found: set[str] = set()
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_SCAN_DIRS]
+        for fname in filenames:
+            scanned += 1
+            if scanned > 5000:
+                break
+            _, ext = os.path.splitext(fname)
+            if ext and ext not in known and ext in _UNSUPPORTED_CODE_EXTS:
+                found.add(_UNSUPPORTED_CODE_EXTS[ext])
+        if scanned > 5000:
+            break
+    if not found:
+        return None
+    supported = sorted(set(_LANG_LABELS.values()))
+    langs = ", ".join(sorted(found))
+    return f"{langs} is not indexed (supported: {', '.join(supported)})"
+
+
 @mcp.tool()
 def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) -> list:
     """
@@ -1255,6 +1307,12 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
                     pass
                 finally:
                     _CTX_DIR.reset(sib_token)
+
+    if not result:
+        hint = _unsupported_language_hint(_root)
+        if hint:
+            _behaviour_record_query(name, result)
+            return [{"hint": hint}]
 
     _behaviour_record_query(name, result)
     return result
