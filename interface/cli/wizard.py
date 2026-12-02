@@ -185,6 +185,8 @@ def _is_pipx() -> bool:
 
 def _is_externally_managed() -> bool:
     """Return True if system Python is PEP 668 externally managed (Arch, Debian 12+, Ubuntu 24.04+)."""
+    if sys.prefix != sys.base_prefix:  # inside a venv: PEP 668 does not apply
+        return False
     import sysconfig  # pylint: disable=import-outside-toplevel
     stdlib = sysconfig.get_path("stdlib")
     if stdlib and os.path.exists(os.path.join(stdlib, "EXTERNALLY-MANAGED")):

@@ -778,7 +778,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
                     " Queries will return empty results.",
-                    "Run: cognirepo index-repo . (check language support with --verbose)",
+                    "Run: cognirepo index-repo .; then run cognirepo doctor --verbose for details",
                 )
             elif _sym_count == 0:
                 _warn("FAISS (AST indexing) — file exists but contains no symbols.",
@@ -1042,7 +1042,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             if _polluted:
                 _warn(
                     f"Index pollution — {len(_polluted)} venv/node_modules path(s) in AST index",
-                    "Run: cognirepo index-repo . --force-reindex to rebuild clean",
+                    "Run: rm -rf .cognirepo/index/ && cognirepo index-repo .",
                 )
             else:
                 _ok("Index pollution — none (no venv/node_modules paths)")

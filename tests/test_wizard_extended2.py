@@ -301,3 +301,25 @@ def test_section_output(capsys):
     _section(3, 7, "Test Section", "This is a subtitle for the section")
     captured = capsys.readouterr()
     assert len(captured.out) > 0
+
+
+def test_is_externally_managed_false_inside_venv(monkeypatch):
+    import os
+    import sys
+    from interface.cli.wizard import _is_externally_managed
+
+    monkeypatch.setattr(sys, "prefix", "/tmp/my-venv")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(os.path, "exists", lambda _path: True)
+    assert _is_externally_managed() is False
+
+
+def test_is_externally_managed_true_outside_venv_with_marker(monkeypatch):
+    import os
+    import sys
+    from interface.cli.wizard import _is_externally_managed
+
+    monkeypatch.setattr(sys, "prefix", "/usr")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(os.path, "exists", lambda p: p.endswith("EXTERNALLY-MANAGED"))
+    assert _is_externally_managed() is True
