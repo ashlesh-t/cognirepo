@@ -6,6 +6,7 @@
 
 """Tests for cli/metrics_server.py — standalone metrics HTTP server."""
 import socket
+import sys
 import time
 import urllib.request
 
@@ -60,3 +61,45 @@ def test_standalone_metrics_server_404_on_unknown_path():
         except Exception:
             time.sleep(0.1)
     pytest.fail("Server did not respond within 3s")
+
+
+def test_cli_metrics_exits_with_hint_when_prometheus_missing(monkeypatch, capsys):
+    """`cognirepo metrics` must fail fast instead of serving 501 on every scrape."""
+    import core.metrics as metrics_mod
+    import interface.cli.main as cli
+
+    monkeypatch.setattr(metrics_mod, "metrics_available", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "metrics", "--port", "19090"])
+    started = []
+    monkeypatch.setattr(
+        "interface.cli.metrics_server.run_metrics_server",
+        lambda **kwargs: started.append(kwargs),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1, "a missing dependency must be a non-zero exit"
+    assert not started, "the port must not be bound without prometheus_client"
+    err = capsys.readouterr().err
+    assert "cognirepo[metrics]" in err
+
+
+def test_cli_metrics_starts_server_when_prometheus_available(monkeypatch):
+    """With prometheus_client present the command starts the server as before."""
+    import core.metrics as metrics_mod
+    import interface.cli.main as cli
+
+    monkeypatch.setattr(metrics_mod, "metrics_available", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "metrics", "--port", "19091"])
+    calls = {}
+    monkeypatch.setattr(
+        "interface.cli.metrics_server.run_metrics_server",
+        lambda **kwargs: calls.update(kwargs),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 0
+    assert calls == {"host": "127.0.0.1", "port": 19091}

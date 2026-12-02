@@ -397,17 +397,20 @@ Service `port` / `api_base_url` are stored on the org-graph node at `cognirepo i
 
 ## Prometheus Metrics
 
-When `prometheus-client` is installed (**dev dependency only**, not included in base install),
-CogniRepo tracks internal counters via `server/metrics.py`. These counters are in-process only.
+CogniRepo exposes Prometheus metrics through the optional `metrics` extra, which is not part of
+the base install:
 
 ```bash
-pip install prometheus-client   # dev only
-cognirepo serve
+pip install 'cognirepo[metrics]'
+cognirepo metrics --port 9090      # scrape at http://127.0.0.1:9090/metrics
 ```
 
-**Note:** A `/metrics` HTTP endpoint is NOT exposed by `cognirepo serve`. The counters are
-internal and available programmatically via `server.metrics`. To scrape them you must instrument
-the FastMCP server yourself or use a push-gateway pattern.
+`cognirepo serve` still does not mount a `/metrics` route. The standalone `cognirepo metrics`
+command serves the repo's store-derived series on its own port, which also covers MCP-only setups
+where the server process has no HTTP surface of its own.
+
+Without the extra, `cognirepo metrics` prints an install hint and exits 1 instead of listening
+and answering `501 Not Implemented` on every scrape.
 
 ---
 
