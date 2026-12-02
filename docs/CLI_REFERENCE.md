@@ -664,6 +664,8 @@ cognirepo verify-index [OPTIONS]
 
 Live terminal view of background indexing and Tier-2 FAISS embedding progress.
 
+Redirected output, `NO_COLOR`, and `TERM=dumb` produce plain progress snapshots without screen clearing.
+
 ```bash
 cognirepo index-progress [OPTIONS]
 ```
