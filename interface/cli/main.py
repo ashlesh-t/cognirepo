@@ -5141,7 +5141,8 @@ def _main():
 
     if args.command == "export-spec":
         from interface.adapters.openai_spec import export  # pylint: disable=import-outside-toplevel
-        paths = export()
+        # Write into the current project, never the install directory (read-only for a wheel install).
+        paths = export(out_dir=os.path.join(os.getcwd(), "adapters"))
         # Also write openai_tools.json to stdout so `cognirepo export-spec > /tmp/spec.json` works
         if paths.get("openai_tools"):
             with open(paths["openai_tools"], encoding="utf-8") as _f:

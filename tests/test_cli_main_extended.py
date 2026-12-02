@@ -154,6 +154,29 @@ def test_export_spec_command():
     assert res.returncode in (0, 1, 2)
 
 
+def test_export_spec_writes_into_project_not_install_dir(tmp_path):
+    import interface.adapters
+    import interface.server
+    repo_root = Path(__file__).resolve().parent.parent
+    watched = [
+        Path(interface.adapters.__file__).parent / "openai_tools.json",
+        Path(interface.adapters.__file__).parent / "cursor_mcp_config.json",
+        Path(interface.server.__file__).parent / "manifest.json",
+    ]
+    before = {p: p.stat().st_mtime_ns if p.exists() else None for p in watched}
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(repo_root), os.environ.get("PYTHONPATH")]))}
+    res = subprocess.run(
+        [sys.executable, "-m", "interface.cli.main", "export-spec"],
+        capture_output=True, text=True, timeout=120, cwd=tmp_path, env=env, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "adapters" / "openai_tools.json").is_file()
+    assert (tmp_path / "adapters" / "cursor_mcp_config.json").is_file()
+    assert str(tmp_path / "adapters") in res.stderr
+    assert isinstance(json.loads(res.stdout), list)
+    assert {p: p.stat().st_mtime_ns if p.exists() else None for p in watched} == before
+
+
 # ── Direct function calls for coverage of internal helpers ───────────────────
 
 def test_cmd_status_function():
