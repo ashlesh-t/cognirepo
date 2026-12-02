@@ -87,6 +87,7 @@ MAX_SESSIONS = DEFAULT_LIMITS["max_sessions"]
 MAX_FILES_PER_SESSION = DEFAULT_LIMITS["max_files_per_session"]
 MAX_COOC_PARTNERS = DEFAULT_LIMITS["max_cooc_partners"]
 MAX_TERMS = DEFAULT_LIMITS["max_terms"]
+MAX_TERM_LENGTH = 40
 MAX_ERROR_FILES = DEFAULT_LIMITS["max_error_files"]
 #: a single prune that drops at least this many entries in total is logged at INFO (an overflow or the
 #: first shrink of an old oversized file); routine one-entry trims are DEBUG
@@ -426,6 +427,7 @@ class BehaviourTracker:
         Log a retrieval event. Adds QUERY node + QUERIED_WITH edges to graph.
         faiss_rows — parallel list of vector DB row indices for retrieved_symbols.
         """
+        query_text = query_text[:MAX_QUERY_TEXT]
         self.data["query_history"][query_id] = {
             "query_text": query_text,
             "timestamp": _now(),
@@ -449,7 +451,8 @@ class BehaviourTracker:
         for word in query_text.lower().split():
             word = word.strip(".,!?;:()'\"")
             if len(word) > 3:
-                terms[word] = terms.get(word, 0) + 1
+                term = word[:MAX_TERM_LENGTH]
+                terms[term] = terms.get(term, 0) + 1
         # infer preferred depth from median query length
         avg_len = sum(len(q) for q in patterns) / max(len(patterns), 1)
         style["preferred_depth"] = (
@@ -637,7 +640,7 @@ class BehaviourTracker:
         if code_focus_pct > 60:
             hints_parts.append("focuses on code/symbols, not prose")
         if top_terms:
-            hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+            hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
 
         # Use cached snapshot when patterns were cleared after summarization
         framing_hints = (
@@ -900,7 +903,7 @@ class BehaviourTracker:
             summary = (
                 f"User interaction style: prefers {depth} answers. "
                 f"Most common question type: {top_qtype}. "
-                f"Common terminology: {', '.join(top_terms) if top_terms else 'N/A'}. "
+                f"Common terminology: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms) if top_terms else 'N/A'}. "
                 f"Recent query examples: {' | '.join(q[:80] for q in sample_queries)}."
             )
             self._store_fn(summary, source="interaction_style")
@@ -911,7 +914,7 @@ class BehaviourTracker:
             if top_qtype not in ("N/A", "other"):
                 hints_parts.append(f"often asks '{top_qtype}' questions")
             if top_terms:
-                hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+                hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
             style["framing_hints"] = "; ".join(hints_parts)
             style["last_summarized"] = _now()
             # Clear buffer after summarising so next batch is fresh
