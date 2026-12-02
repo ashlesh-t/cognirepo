@@ -4870,6 +4870,16 @@ def _main():
         sys.exit(0)
 
     if args.command == "metrics":
+        from core.metrics import metrics_available  # pylint: disable=import-outside-toplevel
+        if not metrics_available():
+            # Fail here rather than binding the port and answering 501 on every scrape:
+            # a running server that never has metrics reads as healthy to a supervisor.
+            print(
+                "cognirepo metrics needs the optional Prometheus client.\n"
+                "Install it with:  pip install 'cognirepo[metrics]'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from interface.cli.metrics_server import run_metrics_server  # pylint: disable=import-outside-toplevel
         run_metrics_server(host=args.host, port=args.port)
         sys.exit(0)

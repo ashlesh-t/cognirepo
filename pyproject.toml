@@ -98,6 +98,11 @@ providers = [
     "google-genai>=0.3",
     "openai>=1.0",
 ]
+metrics = [
+    # Prometheus counters plus the `cognirepo metrics` scrape endpoint.
+    # Install: pip install 'cognirepo[metrics]'
+    "prometheus-client>=0.20",
+]
 gpu = [
     # GPU-accelerated embeddings via sentence-transformers + PyTorch CUDA.
     # Install: pip install 'cognirepo[gpu]'

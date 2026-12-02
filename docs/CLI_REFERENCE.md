@@ -721,6 +721,10 @@ cognirepo metrics [OPTIONS]
 | `--host HOST` | `127.0.0.1` | Bind host |
 | `--port PORT` | `9090` | Port to listen on |
 
+Requires the optional `metrics` extra (`pip install 'cognirepo[metrics]'`). Without it the command
+prints an install hint and exits 1 without binding the port, so a missing dependency cannot look
+like a healthy server answering `501`.
+
 ---
 
 ## cognirepo ui
