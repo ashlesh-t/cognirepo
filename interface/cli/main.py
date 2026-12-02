@@ -4008,6 +4008,35 @@ _MODEL_STACK_DEPRECATION = (
 )
 
 
+def _validate_org_repo_path(
+    raw_path: str,
+    label: str,
+    *,
+    og=None,
+    require_registered: bool = False,
+    self_path: str | None = None,
+) -> str:
+    """Validate a repo path for org-graph commands; exits 1 before any write on error."""
+    abs_path = os.path.realpath(os.path.abspath(raw_path))
+    if not os.path.exists(abs_path):
+        print(f"Error: {label} does not exist: {raw_path}", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.isdir(abs_path):
+        print(f"Error: {label} is not a directory: {raw_path}", file=sys.stderr)
+        sys.exit(1)
+    if self_path is not None and abs_path == os.path.realpath(os.path.abspath(self_path)):
+        print(f"Error: {label} cannot be the same repository: {raw_path}", file=sys.stderr)
+        sys.exit(1)
+    if require_registered and og is not None and abs_path not in og.G:
+        print(
+            f"Error: {label} is not registered in the org graph: {raw_path}. "
+            "Run 'cognirepo init' in that repository first.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return abs_path
+
+
 def main():
     """CLI entry point — parse args and route to commands."""
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
@@ -4962,8 +4991,14 @@ def _main():
                 if _svc_url:
                     _svc_meta["api_base_url"] = _svc_url
 
-                if _parent_repo and os.path.isdir(_parent_repo):
-                    _parent_repo = os.path.abspath(_parent_repo)
+                if _parent_repo:
+                    _parent_repo = _validate_org_repo_path(
+                        _parent_repo,
+                        "--parent-repo",
+                        og=_og,
+                        require_registered=True,
+                        self_path=_cwd,
+                    )
                     _og.add_repo(_cwd, parent_path=_parent_repo, metadata=_svc_meta or None)
                     _svc_label = f" [{_svc_type}]" if _svc_type else ""
                     print(f"[cognirepo] Linked{_svc_label} as child of: {_parent_repo}")
@@ -5349,11 +5384,15 @@ def _main():
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
             invalidate_org_graph()
             og = get_org_graph()
-            og.link(args.repo_a, args.repo_b, kind=args.edge_type)
+            src = _validate_org_repo_path(args.repo_a, "source repo", og=og, require_registered=True)
+            dst = _validate_org_repo_path(
+                args.repo_b, "destination repo", og=og, require_registered=True, self_path=src
+            )
+            og.link(src, dst, kind=args.edge_type)
             og.save()
             print(
-                f"Linked {os.path.basename(os.path.abspath(args.repo_a))} "
-                f"→ {os.path.basename(os.path.abspath(args.repo_b))} "
+                f"Linked {os.path.basename(src)} "
+                f"→ {os.path.basename(dst)} "
                 f"[{args.edge_type}]"
             )
         elif args.org_command == "rewire":
