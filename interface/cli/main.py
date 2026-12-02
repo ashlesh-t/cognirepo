@@ -4008,6 +4008,17 @@ _MODEL_STACK_DEPRECATION = (
 )
 
 
+def _positive_int(value: str) -> int:
+    """Parse a positive integer for an argparse option."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def main():
     """CLI entry point — parse args and route to commands."""
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
@@ -4159,7 +4170,8 @@ def _main():
     # retrieve-memory
     p_ret = sub.add_parser("retrieve-memory", help="Semantic similarity search")
     p_ret.add_argument("query")
-    p_ret.add_argument("--top-k", type=int, default=5)
+    p_ret.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
 

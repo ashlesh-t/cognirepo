@@ -202,7 +202,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 | Arg | Description |
 |-----|-------------|
 | `QUERY` | Natural language search query |
-| `--top-k INT` | Number of results (default: 5) |
+| `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
 
 ---

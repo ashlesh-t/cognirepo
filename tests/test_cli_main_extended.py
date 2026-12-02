@@ -119,6 +119,21 @@ def test_retrieve_memory_command():
     assert res.returncode in (0, 1, 2)
 
 
+@pytest.mark.parametrize("top_k", ["0", "-1"])
+@pytest.mark.parametrize("scope", [(), ("--global",)], ids=["project", "global"])
+def test_retrieve_memory_rejects_nonpositive_top_k(top_k, scope, tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / ".cognirepo"))
+    monkeypatch.setenv("COGNIREPO_GLOBAL_DIR", str(tmp_path / ".cognirepo-global"))
+
+    res = _run("retrieve-memory", "flask", "--top-k", top_k, *scope)
+
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "usage: cognirepo retrieve-memory" in res.stderr
+    assert "argument --top-k: must be a positive integer" in res.stderr
+    assert "Traceback" not in res.stderr
+
+
 # ── search-docs command ───────────────────────────────────────────────────────
 
 def test_search_docs_command():
