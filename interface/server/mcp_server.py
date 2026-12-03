@@ -1189,56 +1189,63 @@ def cross_repo_traverse(
     return result
 
 
-_UNSUPPORTED_CODE_EXTS: dict[str, str] = {
-    ".c": "C",
-    ".clj": "Clojure",
-    ".dart": "Dart",
-    ".erl": "Erlang",
-    ".ex": "Elixir",
-    ".exs": "Elixir",
-    ".groovy": "Groovy",
-    ".hs": "Haskell",
-    ".jl": "Julia",
-    ".lua": "Lua",
-    ".m": "Objective-C",
-    ".mm": "Objective-C++",
-    ".nim": "Nim",
-    ".pl": "Perl",
-    ".r": "R",
-    ".R": "R",
-    ".scala": "Scala",
-    ".sol": "Solidity",
-    ".sql": "SQL",
-    ".zig": "Zig",
-}
-_SKIP_SCAN_DIRS = frozenset({".git", ".cognirepo", "node_modules", "__pycache__", ".venv", "venv"})
+_UNSUPPORTED_HINT_MIN_SHARE = 0.25
+_unsupported_hint_cache: dict[str, str | None] = {}
 
 
 def _unsupported_language_hint(root: str | None) -> str | None:
-    """Return a hint if the repository contains unsupported code languages, else None."""
+    """Return a hint if the repository has a meaningful share of unsupported code languages."""
     if not root or not os.path.isdir(root):
         return None
-    from intelligence.indexer.language_registry import _LANG_LABELS, known_extensions  # pylint: disable=import-outside-toplevel
+    cache_key = os.path.realpath(root)
+    if cache_key in _unsupported_hint_cache:
+        return _unsupported_hint_cache[cache_key]
 
-    known = known_extensions()
+    from intelligence.indexer.ast_indexer import _effective_skip_dirs  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.language_registry import (  # pylint: disable=import-outside-toplevel
+        known_extensions,
+        supported_language_labels,
+        unsupported_language_label,
+    )
+
+    known = set(known_extensions())
+    skip_dirs = _effective_skip_dirs()
+    supported_count = 0
+    unsupported_count = 0
     found: set[str] = set()
-    scanned = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_SCAN_DIRS]
+
+    for _dirpath, dirnames, filenames in os.walk(cache_key):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for fname in filenames:
-            scanned += 1
-            if scanned > 5000:
-                break
             _, ext = os.path.splitext(fname)
-            if ext and ext not in known and ext in _UNSUPPORTED_CODE_EXTS:
-                found.add(_UNSUPPORTED_CODE_EXTS[ext])
-        if scanned > 5000:
-            break
-    if not found:
+            if not ext:
+                continue
+            if ext in known:
+                supported_count += 1
+            else:
+                label = unsupported_language_label(ext)
+                if label is not None:
+                    unsupported_count += 1
+                    found.add(label)
+
+    total_code = supported_count + unsupported_count
+    if not found or (supported_count > 0 and unsupported_count / total_code < _UNSUPPORTED_HINT_MIN_SHARE):
+        _unsupported_hint_cache[cache_key] = None
         return None
-    supported = sorted(set(_LANG_LABELS.values()))
+
+    supported = supported_language_labels()
     langs = ", ".join(sorted(found))
-    return f"{langs} is not indexed (supported: {', '.join(supported)})"
+    hint = f"{langs} is not indexed (supported: {', '.join(supported)})"
+    _unsupported_hint_cache[cache_key] = hint
+    return hint
+
+
+def _empty_lookup_result(name: str, root: str | None) -> list:
+    hint = _unsupported_language_hint(root)
+    if hint:
+        _behaviour_record_query(name, [])
+        return [{"hint": hint}]
+    return []
 
 
 @mcp.tool()
@@ -1257,12 +1264,12 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
         if g is None:
             if _graph_is_empty():
                 logger.info("lookup_symbol: graph empty, returning []")
-                return []
+                return _empty_lookup_result(name, _root)
             idx = _get_indexer()
         else:
             if g.node_count() == 0:
                 logger.info("lookup_symbol: graph empty for repo_path, returning []")
-                return []
+                return _empty_lookup_result(name, _root)
 
         locations = idx.lookup_symbol(name)
         if not locations:
