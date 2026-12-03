@@ -46,7 +46,7 @@
     "type": "function",
     "function": {
       "name": "context_pack",
-      "description": "Budget-pack the most relevant code + episodic context into a token-bounded block ready for injection into the next prompt. Call this BEFORE reading any source file to avoid wasting tokens on raw file reads. Returns at most max_tokens (default 2000) tokens \u2014 much smaller than raw files. Do NOT call for known short files (< 50 lines) \u2014 use Read directly instead.",
+      "description": "Budget-pack the most relevant code + episodic context into a token-bounded block ready for injection into the next prompt. Call this BEFORE reading any source file to avoid wasting tokens on raw file reads. Returns at most max_tokens tokens. The budget must be positive (default 2000). Do NOT call for known short files (< 50 lines) \u2014 use Read directly instead.",
       "parameters": {
         "properties": {
           "query": {
