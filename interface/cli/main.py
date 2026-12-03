@@ -37,6 +37,15 @@ from core.config.paths import get_path
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
+def _stdout_supports_ansi() -> bool:
+    """Return whether stdout should use ANSI terminal sequences."""
+    return (
+        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+        and os.environ.get("TERM", "xterm") != "dumb"
+        and os.environ.get("NO_COLOR") is None
+    )
+
+
 def _flush_and_stop_observer(obs) -> None:
     """Flush any pending debounced watcher events, then stop/join the observer.
 
@@ -1708,7 +1717,7 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
 
     Polls .cognirepo/bg_tasks/*.json (active background tasks) and
     index/pending_tier2.json (tier-2 queue) every `interval` seconds,
-    rendering an ANSI-refreshed display.  Ctrl-C exits cleanly.
+    refreshing the display in an ANSI-capable terminal. Ctrl-C exits cleanly.
     """
     import time  # pylint: disable=import-outside-toplevel
     from pathlib import Path  # pylint: disable=import-outside-toplevel
@@ -1722,13 +1731,18 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         print(f"  index-progress: could not resolve .cognirepo paths — {exc}")
         return
 
-    _CLEAR = "\033[2J\033[H"  # clear screen + cursor home
-    _BOLD  = "\033[1m"
-    _RST   = "\033[0m"
-    _GRN   = "\033[32m"
-    _YLW   = "\033[33m"
-    _CYN   = "\033[36m"
-    _DIM   = "\033[2m"
+    use_ansi = _stdout_supports_ansi()
+
+    def ansi(sequence: str) -> str:
+        return sequence if use_ansi else ""
+
+    _CLEAR = ansi("\033[2J\033[H")  # clear screen + cursor home
+    _BOLD  = ansi("\033[1m")
+    _RST   = ansi("\033[0m")
+    _GRN   = ansi("\033[32m")
+    _YLW   = ansi("\033[33m")
+    _CYN   = ansi("\033[36m")
+    _DIM   = ansi("\033[2m")
 
     def _bar(pct: float, width: int = 30) -> str:
         filled = int(pct / 100 * width)
@@ -1842,18 +1856,12 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         lines.append("")
         return "\n".join(lines), any_active
 
-    first = True
     try:
         while True:
             rendered, any_active = _render()
-            if first:
-                print(_CLEAR, end="")
-                first = False
-            else:
-                print(_CLEAR, end="")
-            print(rendered)
+            print(_CLEAR + rendered)
 
-            if once or (not any_active and not first):
+            if once or not any_active:
                 if not any_active:
                     print("  All indexing complete.\n")
                 break
@@ -3271,11 +3279,7 @@ def _print_help() -> None:
     _B  = "\033[1m"     # bold
     _R  = "\033[0m"     # reset
 
-    use_color = (
-        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-        and os.environ.get("TERM", "xterm") != "dumb"
-        and os.environ.get("NO_COLOR") is None
-    )
+    use_color = _stdout_supports_ansi()
 
     def c(*codes_then_text):
         text = codes_then_text[-1]
