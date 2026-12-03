@@ -37,6 +37,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
   order, circuit breaker checked before every batch. The same `init` on the celery fixture now peaks at 713 MB and takes
   78 s. Also used by `prune`, `docs_index` and the doc ingester. New `scripts/measure_embed_memory.py` and a real-model
   memory regression test. RCA: `docs/rca/COGNIREPO-98-oom-memory-growth.md` §7.
+- `retrieve-memory` reports a CLI usage error when `--top-k` is zero or negative (#334).
 
 ### Deprecated
 - **`cognirepo models`, `agents`, `test-connection` and `setup-env`** print a deprecation notice on stderr (stdout, including `--json`, is unchanged). They configure or test calling a model, which nothing does any more (#269). Deprecated in 2.6.0; they will be removed in a later release together with the model router and adapters; model API keys, agent-CLI backends and discovered model lists are no longer used by anything.
