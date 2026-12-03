@@ -2633,6 +2633,15 @@ def _report_incremental_failures(failed: "list[tuple[str, str]]") -> int:
     return 1
 
 
+def _org_path_error(path: str) -> str | None:
+    """Why `path` can't be an org repo path, or None if it is fine."""
+    abs_path = os.path.abspath(path)
+    if not os.path.exists(abs_path):
+        return f"Path does not exist: {abs_path}"
+    if not os.path.isdir(abs_path):
+        return f"Path is not a directory: {abs_path}"
+    return None
+
 def _peak_rss_kb() -> int:
     """This process's peak resident set in KB, or 0 if it cannot be read. ``resource`` is POSIX-only (importing
     it aborted every full ``index-repo`` on Windows); ``ru_maxrss`` is KB on Linux and bytes on macOS."""
@@ -4911,6 +4920,14 @@ def _main():
         register_repo(getattr(args, "path", None) or os.getcwd())  # #210: global repo registry, best-effort
 
     if args.command == "init":
+        _parent_arg = getattr(args, "parent_repo", None)
+        if _parent_arg:
+            _perr = _org_path_error(_parent_arg)
+            if _perr is None and os.path.realpath(_parent_arg) == os.path.realpath(os.getcwd()):
+                _perr = "a repo cannot be its own parent."
+            if _perr:
+                print(f"Error: {_perr}", file=sys.stderr)
+                sys.exit(1)
         # interactive=True runs the wizard; --no-index or --non-interactive skips it
         non_interactive = getattr(args, "non_interactive", False)
         interactive = not args.no_index and not non_interactive and sys.stdin.isatty()
@@ -5363,8 +5380,25 @@ def _main():
                 print(f"Failed to unlink. Org '{args.org_name}' or repo path not found.")
         elif args.org_command == "link-repos":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            for _p in (args.repo_a, args.repo_b):
+                _err = _org_path_error(_p)
+                if _err:
+                    print(f"Error: {_err}", file=sys.stderr)
+                    sys.exit(1)
+            if os.path.realpath(args.repo_a) == os.path.realpath(args.repo_b):
+                print("Error: cannot link a repo to itself.", file=sys.stderr)
+                sys.exit(1)
             invalidate_org_graph()
             og = get_org_graph()
+            registered = {os.path.realpath(r) for r in og.list_repos()}
+            for _p in (args.repo_a, args.repo_b):
+                if os.path.realpath(_p) not in registered:
+                    print(
+                        f"Error: repo is not registered in the org graph: {os.path.abspath(_p)} "
+                        "(run 'cognirepo init' there first).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             og.link(args.repo_a, args.repo_b, kind=args.edge_type)
             og.save()
             print(

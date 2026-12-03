@@ -32,7 +32,7 @@ cognirepo init [OPTIONS]
 | `--daemon`, `-d` | `False` | Run file watcher as a background daemon |
 | `--non-interactive` | `False` | Use all defaults without prompting (for CI) |
 | `--no-graph` | `False` | Disable knowledge-graph building entirely. For repos over 10k files a lightweight graph (entry-point symbols only) is built automatically; this skips it |
-| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below) |
+| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below). PATH must exist, be a directory, and not be this repo itself; an unregistered parent is still accepted and registered automatically. |
 | `--no-link` | `False` | Skip org-graph linking (standalone repo, no parent) |
 | `--service-type TYPE` | — | Microservice type: `rest_api` \| `grpc` \| `worker` \| `frontend` \| `library` \| `other` |
 | `--port PORT` | — | Port the service listens on (stored in the org-graph metadata) |
@@ -106,7 +106,7 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `create NAME` | Create a new local organization |
 | `list` | List all local organizations and their member repos |
 | `link ORG [PATH]` / `unlink ORG [PATH]` | Add / remove a repo (default: the current directory) |
-| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`) |
+| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
 | `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
