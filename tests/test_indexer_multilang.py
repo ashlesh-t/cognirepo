@@ -219,6 +219,48 @@ class TestJavaIndexing:
         assert any(r["file"] == "Repo.java" for r in results)
 
 
+# ── C++ (tree-sitter-cpp) ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extension", [".cc", ".cpp", ".h", ".hpp"])
+def test_cpp_function_and_method_lookup(fresh_indexer, tmp_path, extension):
+    pytest.importorskip("tree_sitter_cpp")
+    name = f"sample{extension}"
+    source = _write(tmp_path, name, """\
+        int add_one(int x) { return x + 1; }
+        const int* pointer(const int* x) { return x; }
+        const int& /* return reference */
+        reference(const int& x) { return x; }
+        template <typename T>
+        T identity(T x) { return x; }
+        class Widget {
+        public:
+            Widget() {}
+            int member() const { return add_one(1); }
+            int outside() const;
+        };
+        int Widget::outside() const { return 2; }
+        int prototype(int x);
+        int (*callback)(int) = add_one;
+    """)
+    record = fresh_indexer.index_file(name, str(source))
+    fresh_indexer._build_reverse_index()
+
+    expected = [
+        ("add_one", "FUNCTION", 1),
+        ("pointer", "FUNCTION", 2),
+        ("reference", "FUNCTION", 4),
+        ("identity", "FUNCTION", 6),
+        ("Widget", "CLASS", 7),
+        ("member", "FUNCTION", 10),
+        ("outside", "FUNCTION", 13),
+    ]
+    assert [(s["name"], s["type"], s["start_line"]) for s in record["symbols"]] == expected
+    for symbol, _, line in expected:
+        assert fresh_indexer.lookup_symbol(symbol) == [{"file": name, "line": line}]
+    assert fresh_indexer.lookup_symbol("prototype") == []
+    assert fresh_indexer.lookup_symbol("callback") == []
+
+
 # ── Go (tree-sitter-go) ────────────────────────────────────────────────────────
 
 def _callers_of(graph, name: str) -> list[str]:
