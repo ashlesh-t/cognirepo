@@ -4931,12 +4931,21 @@ def _main():
         # interactive=True runs the wizard; --no-index or --non-interactive skips it
         non_interactive = getattr(args, "non_interactive", False)
         interactive = not args.no_index and not non_interactive and sys.stdin.isatty()
-        summary, kg, indexer = init_project(
-            no_index=args.no_index,
-            interactive=interactive,
-            non_interactive=non_interactive,
-            no_graph=getattr(args, "no_graph", False),
-        )
+        try:
+            summary, kg, indexer = init_project(
+                no_index=args.no_index,
+                interactive=interactive,
+                non_interactive=non_interactive,
+                no_graph=getattr(args, "no_graph", False),
+            )
+        except PermissionError as exc:  # e.g. a read-only HOME (#332)
+            print(
+                f"Error: permission denied: {exc.filename}. "
+                "Make that location writable (or set HOME to a writable directory), "
+                "then run `cognirepo init` again.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from core.config.repo_registry import register_repo  # pylint: disable=import-outside-toplevel
         register_repo(os.getcwd())  # #210: after init, so the store resolves to the new .cognirepo/
         if kg is not None:

@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 ## [Unreleased]
 
 ### Fixed
+- `cognirepo init` with a read-only `HOME` (or any other unwritable path) exits 1 with a message naming the path instead of a traceback (#332).
 - `cognirepo index-progress` prints plain snapshots when stdout is redirected, `NO_COLOR` is set, or `TERM=dumb` (#335).
 - **`index-repo` indexes files with non-ASCII and spaced names (#299).** `git ls-files` and `git diff --name-only` were called without `-z`, so with the default `core.quotepath` a tracked `ファイル.py` or `emoji🙂.py` was listed as an octal-escaped quoted string and silently skipped. Full indexing and `--changed-only` now use `-z` (NUL-separated paths), matching the watcher.
 - **`cognirepo metrics` refuses to start without its dependency instead of serving 501 (#311).** `prometheus-client` was listed only in the `dev` extra, so a plain install started the server, logged a listening line, bound the port and answered `501 Not Implemented` on every scrape — nothing in the startup output or the exit code said anything was wrong, and a scrape-based check saw a live endpoint. There is now a `metrics` extra (`pip install 'cognirepo[metrics]'`); without it the command prints that install line and exits 1 without binding the port. With the extra, the endpoint is unchanged. `docs/CLI_REFERENCE.md` and `docs/USAGE.md` name the extra (the USAGE section still described `server/metrics.py`, a dev-only dependency and no HTTP endpoint at all).

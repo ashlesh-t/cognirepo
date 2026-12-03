@@ -447,3 +447,34 @@ class TestDirectIndexGraphSave:
         from interface.cli.main import _direct_index
         with pytest.raises(Exception):  # propagates out of _direct_index's caller's try/except
             _direct_index(str(tmp_path), embed=False, skip_graph=True)
+
+
+# ── init: unwritable HOME (#332) ──────────────────────────────────────────────
+
+def test_init_unwritable_home_prints_path_without_traceback(tmp_path, monkeypatch, capsys):
+    from interface.cli.main import main
+
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+    monkeypatch.setattr("core.config.paths._OVERRIDE_DIR", None)
+    real_makedirs = os.makedirs
+
+    def read_only_home(path, *args, **kwargs):
+        if str(path).startswith(str(home)):
+            raise PermissionError(13, "Permission denied", str(path))
+        real_makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "makedirs", read_only_home)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "init", "--non-interactive", "--no-index"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "permission denied" in err and str(home) in err
+    assert not (repo / ".cognirepo").exists()
