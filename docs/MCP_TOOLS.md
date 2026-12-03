@@ -11,6 +11,8 @@
 Bundle the most relevant code, episodic history, and graph context into a token-bounded block.
 Call this **before reading any source file**.
 
+`max_tokens` must be a positive integer in both query and file mode. Zero and negative budgets return a tool error.
+
 **Input:**
 ```json
 { "query": "how does hybrid retrieval work", "max_tokens": 2000 }

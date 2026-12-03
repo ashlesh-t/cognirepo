@@ -2037,7 +2037,7 @@ def context_pack(
     Budget-pack the most relevant code + episodic context into a token-bounded
     block ready for injection into the next prompt.  Call this BEFORE reading
     any source file to avoid wasting tokens on raw file reads.
-    Returns at most max_tokens (default 2000) tokens — much smaller than raw files.
+    Returns at most max_tokens tokens. The budget must be positive (default 2000).
     Do NOT call for known short files (< 50 lines) — use Read directly instead.
 
     file: optional relative path to scope retrieval to a single file.
