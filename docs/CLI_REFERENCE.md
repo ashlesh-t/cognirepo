@@ -32,7 +32,7 @@ cognirepo init [OPTIONS]
 | `--daemon`, `-d` | `False` | Run file watcher as a background daemon |
 | `--non-interactive` | `False` | Use all defaults without prompting (for CI) |
 | `--no-graph` | `False` | Disable knowledge-graph building entirely. For repos over 10k files a lightweight graph (entry-point symbols only) is built automatically; this skips it |
-| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below) |
+| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below). PATH must exist, be a directory, and not be this repo itself; an unregistered parent is still accepted and registered automatically. |
 | `--no-link` | `False` | Skip org-graph linking (standalone repo, no parent) |
 | `--service-type TYPE` | — | Microservice type: `rest_api` \| `grpc` \| `worker` \| `frontend` \| `library` \| `other` |
 | `--port PORT` | — | Port the service listens on (stored in the org-graph metadata) |

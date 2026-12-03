@@ -110,3 +110,32 @@ def test_init_rejects_self_parent(tmp_path):
     assert "own parent" in res.stderr
     assert not (proj / ".cognirepo").exists()
     assert _snapshot(graph) is None
+
+def _init_repo(tmp_path, repo, *extra):
+    graph = str(tmp_path / "org_graph.pkl")
+    env = {**os.environ, "COGNIREPO_ORG_GRAPH": graph}
+    res = subprocess.run(
+        [sys.executable, "-m", "interface.cli.main", "init",
+         "--no-index", "--non-interactive", *extra],
+        capture_output=True, text=True, timeout=60, env=env, cwd=str(repo),
+    )
+    return res, graph
+
+
+def test_link_repos_succeeds_when_both_registered(tmp_path, two_dirs):
+    a, b = two_dirs
+    for repo in (a, b):
+        res, _ = _init_repo(tmp_path, repo)
+        assert res.returncode == 0, res.stderr
+    res, graph = _link(tmp_path, a, b)
+    assert res.returncode == 0, res.stderr
+    assert "Linked" in res.stdout
+    assert os.path.exists(graph)
+
+
+def test_init_accepts_existing_unregistered_parent(tmp_path, two_dirs):
+    parent, child = two_dirs
+    res, graph = _init_repo(tmp_path, child, "--parent-repo", str(parent))
+    assert res.returncode == 0, res.stderr
+    assert (child / ".cognirepo").exists()
+    assert os.path.exists(graph)
