@@ -1189,6 +1189,65 @@ def cross_repo_traverse(
     return result
 
 
+_UNSUPPORTED_HINT_MIN_SHARE = 0.25
+_unsupported_hint_cache: dict[str, str | None] = {}
+
+
+def _unsupported_language_hint(root: str | None) -> str | None:
+    """Return a hint if the repository has a meaningful share of unsupported code languages."""
+    if not root or not os.path.isdir(root):
+        return None
+    cache_key = os.path.realpath(root)
+    if cache_key in _unsupported_hint_cache:
+        return _unsupported_hint_cache[cache_key]
+
+    from intelligence.indexer.ast_indexer import _effective_skip_dirs  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.language_registry import (  # pylint: disable=import-outside-toplevel
+        known_extensions,
+        supported_language_labels,
+        unsupported_language_label,
+    )
+
+    known = set(known_extensions())
+    skip_dirs = _effective_skip_dirs()
+    supported_count = 0
+    unsupported_count = 0
+    found: set[str] = set()
+
+    for _dirpath, dirnames, filenames in os.walk(cache_key):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fname in filenames:
+            _, ext = os.path.splitext(fname)
+            if not ext:
+                continue
+            if ext in known:
+                supported_count += 1
+            else:
+                label = unsupported_language_label(ext)
+                if label is not None:
+                    unsupported_count += 1
+                    found.add(label)
+
+    total_code = supported_count + unsupported_count
+    if not found or (supported_count > 0 and unsupported_count / total_code < _UNSUPPORTED_HINT_MIN_SHARE):
+        _unsupported_hint_cache[cache_key] = None
+        return None
+
+    supported = supported_language_labels()
+    langs = ", ".join(sorted(found))
+    hint = f"{langs} is not indexed (supported: {', '.join(supported)})"
+    _unsupported_hint_cache[cache_key] = hint
+    return hint
+
+
+def _empty_lookup_result(name: str, root: str | None) -> list:
+    hint = _unsupported_language_hint(root)
+    if hint:
+        _behaviour_record_query(name, [])
+        return [{"hint": hint}]
+    return []
+
+
 @mcp.tool()
 def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) -> list:
     """
@@ -1205,12 +1264,12 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
         if g is None:
             if _graph_is_empty():
                 logger.info("lookup_symbol: graph empty, returning []")
-                return []
+                return _empty_lookup_result(name, _root)
             idx = _get_indexer()
         else:
             if g.node_count() == 0:
                 logger.info("lookup_symbol: graph empty for repo_path, returning []")
-                return []
+                return _empty_lookup_result(name, _root)
 
         locations = idx.lookup_symbol(name)
         if not locations:
@@ -1255,6 +1314,12 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
                     pass
                 finally:
                     _CTX_DIR.reset(sib_token)
+
+    if not result:
+        hint = _unsupported_language_hint(_root)
+        if hint:
+            _behaviour_record_query(name, result)
+            return [{"hint": hint}]
 
     _behaviour_record_query(name, result)
     return result
@@ -1972,7 +2037,7 @@ def context_pack(
     Budget-pack the most relevant code + episodic context into a token-bounded
     block ready for injection into the next prompt.  Call this BEFORE reading
     any source file to avoid wasting tokens on raw file reads.
-    Returns at most max_tokens (default 2000) tokens — much smaller than raw files.
+    Returns at most max_tokens tokens. The budget must be positive (default 2000).
     Do NOT call for known short files (< 50 lines) — use Read directly instead.
 
     file: optional relative path to scope retrieval to a single file.

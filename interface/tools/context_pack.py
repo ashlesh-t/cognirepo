@@ -269,7 +269,7 @@ def context_pack(
     Parameters
     ----------
     query          : Natural-language question or intent
-    max_tokens     : Hard budget for the combined output (default 2000)
+    max_tokens     : Positive token budget for the combined output (default 2000)
     include_episodic: Whether to include episodic memory hits
     include_symbols : Whether to include AST/symbol hits with file windows
     window_lines   : Lines of code context above/below each hit
@@ -306,6 +306,9 @@ def context_pack(
              "todos": [{"file": ..., "line": ..., "text": ...}, ...]}  # optional, ≤3
         ]
     """
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be greater than zero.")
+
     # ── file-mode: return all indexed context for a specific file ────────────
     if file:
         return _file_mode_context(file, max_tokens, window_lines, repo_root=repo_root)

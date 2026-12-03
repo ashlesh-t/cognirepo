@@ -114,6 +114,27 @@ _LANG_NAMES: dict[str, str] = {
 # Python can be indexed via stdlib ast even without tree-sitter-python
 _PYTHON_FALLBACK_EXTS: frozenset[str] = frozenset({".py", ".pyi"})
 
+# Unambiguous code extensions without a CogniRepo grammar mapping.
+# Filtered against _GRAMMAR_MAP and _PYTHON_FALLBACK_EXTS at lookup time so
+# adding/removing a grammar never drifts.
+_UNSUPPORTED_LANG_LABELS: dict[str, str] = {
+    ".c": "C",
+    ".clj": "Clojure",
+    ".dart": "Dart",
+    ".erl": "Erlang",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".groovy": "Groovy",
+    ".hs": "Haskell",
+    ".jl": "Julia",
+    ".lua": "Lua",
+    ".mm": "Objective-C++",
+    ".nim": "Nim",
+    ".scala": "Scala",
+    ".sol": "Solidity",
+    ".zig": "Zig",
+}
+
 # Module level cache: ext → Language object or None
 _lang_cache: dict[str, object] = {}
 _TS_AVAILABLE: bool | None = None  # pylint: disable=invalid-name  # lazy: None = unchecked
@@ -215,6 +236,18 @@ def is_supported(path: "Path | str") -> bool:
 def lang_label(ext: str) -> str:
     """Return the human-readable label for an extension (e.g. '.java' → 'Java')."""
     return _LANG_LABELS.get(ext, ext.lstrip(".").upper())
+
+
+def supported_language_labels() -> list[str]:
+    """Return the sorted list of unique human-readable supported language labels."""
+    return sorted(set(_LANG_LABELS.values()))
+
+
+def unsupported_language_label(ext: str) -> str | None:
+    """Return the language label for a known unsupported code extension, else None."""
+    if ext in _GRAMMAR_MAP or ext in _PYTHON_FALLBACK_EXTS:
+        return None
+    return _UNSUPPORTED_LANG_LABELS.get(ext)
 
 
 def lang_name(ext: str) -> str:

@@ -15,7 +15,9 @@ section at all. The check is made against the REAL argparse parser (captured by 
 from __future__ import annotations
 
 import argparse
+import ast
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -178,3 +180,206 @@ def test_usage_examples_only_use_flags_that_exist(cli_tree):
                 if bogus:
                     problems.append(f"cognirepo {name}: `{line.strip()}` uses {bogus}")
     assert not problems, "\n" + "\n".join(problems)
+
+
+
+# COG-128: validate command examples against their own argparse parser.
+_COMMAND_REF = re.compile(
+    r"(?<![\w/-])cognirepo\s+([a-z][\w-]*)"
+)
+
+
+
+def _invalid_flags_in_references(text: str, cli_tree: dict) -> list[str]:
+    """Check command flags against their own parser, respecting command boundaries."""
+    matches = list(_COMMAND_REF.finditer(text))
+    inline_spans = list(
+        re.finditer(r"(?<!`)`([^`\n]+)`(?!`)", text)
+    )
+    errors = []
+
+    for index, match in enumerate(matches):
+        command = match.group(1)
+        parser = cli_tree.get(command)
+        if parser is None:
+            continue
+
+        # If the command is inside Markdown inline code, inspect only
+        # that code span. This prevents nearby prose and other examples
+        # from being attributed to the current command.
+        inline_span = next(
+            (
+                span for span in inline_spans
+                if span.start(1) <= match.start() < span.end(1)
+            ),
+            None,
+        )
+
+        if inline_span:
+            command_text = text[match.end():inline_span.end(1)]
+        else:
+            end = (
+                matches[index + 1].start()
+                if index + 1 < len(matches)
+                else len(text)
+            )
+            command_text = text[match.end():end]
+
+        # Parse quoted arguments while respecting shell command separators.
+        try:
+            lexer = shlex.shlex(
+                command_text,
+                posix=True,
+                punctuation_chars=";&|",
+            )
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+
+            tokens = []
+            for token in lexer:
+                if token in {"&&", "||", ";"}:
+                    break
+                tokens.append(token)
+
+        except ValueError:
+            # Still detect flags in incomplete shell examples.
+            tokens = re.findall(
+                r"--[A-Za-z][\w-]*|[^\s]+",
+                command_text,
+            )
+
+        path = [command]
+        allowed = _own_flags(parser) | {"--help"}
+
+        for token in tokens:
+            child = _subparsers(parser).get(token)
+            if child is None:
+                break
+
+            parser = child
+            path.append(token)
+            allowed |= _own_flags(parser)
+
+        flag_candidates = {
+            flag
+            for token in tokens
+            for flag in _FLAG.findall(token)
+        }
+
+        invalid = sorted(flag_candidates - allowed)
+
+        if invalid:
+            errors.append(
+                f"cognirepo {' '.join(path)}: {', '.join(invalid)}"
+            )
+
+    return errors
+
+
+
+@pytest.mark.parametrize(
+    "example, expected",
+    [
+        # Original scanner tests
+        (
+            "cognirepo init && cognirepo index-repo . --no-watch "
+            "&& cognirepo benchmark --json",
+            [],
+        ),
+        (
+            "cognirepo org project create team app "
+            "--description demo",
+            [],
+        ),
+        (
+            "cognirepo doctor --verbose",
+            [],
+        ),
+        (
+            "cognirepo index-repo . --force",
+            ["cognirepo index-repo: --force"],
+        ),
+        (
+            "cognirepo org graph --description demo",
+            ["cognirepo org graph: --description"],
+        ),
+        (
+            "cognirepo index-repo . --verbose "
+            "&& cognirepo doctor --verbose",
+            ["cognirepo index-repo: --verbose"],
+        ),
+
+        # Regression tests for Markdown and shell-command boundaries
+        (
+            "`cognirepo install-hooks` writes a hook that runs "
+            "`index-repo --files <changed> --no-watch --no-embed`",
+            [],
+        ),
+        (
+            "`cognirepo index-repo --files <changed> --no-watch --no-embed` "
+            "File checkouts and `--amend` are ignored.",
+            [],
+        ),
+        (
+            "`cognirepo list` / `watch --status` see it",
+            [],
+        ),
+        (
+            "`cognirepo setup` timed with and without agent CLIs "
+            "installed; detection uses `--version`",
+            [],
+        ),
+        (
+            "`cognirepo list -n <pid> --stop`, then "
+            "`watch --ensure-running`",
+            [],
+        ),
+        (
+            "cognirepo org project create team 'app name' "
+            "--description 'demo app' --bogus",
+            ["cognirepo org project create: --bogus"],
+        ),
+    ],
+)
+
+def test_command_reference_scanner(example, expected, cli_tree):
+    assert _invalid_flags_in_references(example, cli_tree) == expected
+
+
+def test_docs_and_cli_messages_use_supported_command_flags(cli_tree):
+    """Check docs and static CLI messages against the real parser."""
+    root = DOC.parents[1]
+    problems = []
+
+    for path in sorted((root / "docs").rglob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        for line_number, line in enumerate(text.splitlines(), 1):
+            for error in _invalid_flags_in_references(line, cli_tree):
+                problems.append(
+                    f"{path.relative_to(root)}:{line_number}: {error}"
+                )
+
+    # Inspect actual Python string literals, not source comments.
+    for path in sorted((root / "interface" / "cli").rglob("*.py")):
+        tree = ast.parse(
+            path.read_text(encoding="utf-8"),
+            filename=str(path),
+        )
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+            ):
+                continue
+
+            for offset, line in enumerate(node.value.splitlines()):
+                for error in _invalid_flags_in_references(line, cli_tree):
+                    problems.append(
+                        f"{path.relative_to(root)}:"
+                        f"{node.lineno + offset}: {error}"
+                    )
+
+    assert not problems, (
+        "Unsupported flags in documented commands or CLI messages:\n"
+        + "\n".join(problems)
+    )

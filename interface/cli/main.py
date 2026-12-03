@@ -37,6 +37,15 @@ from core.config.paths import get_path
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
+def _stdout_supports_ansi() -> bool:
+    """Return whether stdout should use ANSI terminal sequences."""
+    return (
+        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+        and os.environ.get("TERM", "xterm") != "dumb"
+        and os.environ.get("NO_COLOR") is None
+    )
+
+
 def _flush_and_stop_observer(obs) -> None:
     """Flush any pending debounced watcher events, then stop/join the observer.
 
@@ -778,7 +787,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
                     " Queries will return empty results.",
-                    "Run: cognirepo index-repo . (check language support with --verbose)",
+                    "Run: cognirepo index-repo .; then run cognirepo doctor --verbose for details",
                 )
             elif _sym_count == 0:
                 _warn("FAISS (AST indexing) — file exists but contains no symbols.",
@@ -1042,7 +1051,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             if _polluted:
                 _warn(
                     f"Index pollution — {len(_polluted)} venv/node_modules path(s) in AST index",
-                    "Run: cognirepo index-repo . --force-reindex to rebuild clean",
+                    "Run: rm -rf .cognirepo/index/ && cognirepo index-repo .",
                 )
             else:
                 _ok("Index pollution — none (no venv/node_modules paths)")
@@ -1708,7 +1717,7 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
 
     Polls .cognirepo/bg_tasks/*.json (active background tasks) and
     index/pending_tier2.json (tier-2 queue) every `interval` seconds,
-    rendering an ANSI-refreshed display.  Ctrl-C exits cleanly.
+    refreshing the display in an ANSI-capable terminal. Ctrl-C exits cleanly.
     """
     import time  # pylint: disable=import-outside-toplevel
     from pathlib import Path  # pylint: disable=import-outside-toplevel
@@ -1722,13 +1731,18 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         print(f"  index-progress: could not resolve .cognirepo paths — {exc}")
         return
 
-    _CLEAR = "\033[2J\033[H"  # clear screen + cursor home
-    _BOLD  = "\033[1m"
-    _RST   = "\033[0m"
-    _GRN   = "\033[32m"
-    _YLW   = "\033[33m"
-    _CYN   = "\033[36m"
-    _DIM   = "\033[2m"
+    use_ansi = _stdout_supports_ansi()
+
+    def ansi(sequence: str) -> str:
+        return sequence if use_ansi else ""
+
+    _CLEAR = ansi("\033[2J\033[H")  # clear screen + cursor home
+    _BOLD  = ansi("\033[1m")
+    _RST   = ansi("\033[0m")
+    _GRN   = ansi("\033[32m")
+    _YLW   = ansi("\033[33m")
+    _CYN   = ansi("\033[36m")
+    _DIM   = ansi("\033[2m")
 
     def _bar(pct: float, width: int = 30) -> str:
         filled = int(pct / 100 * width)
@@ -1842,18 +1856,12 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         lines.append("")
         return "\n".join(lines), any_active
 
-    first = True
     try:
         while True:
             rendered, any_active = _render()
-            if first:
-                print(_CLEAR, end="")
-                first = False
-            else:
-                print(_CLEAR, end="")
-            print(rendered)
+            print(_CLEAR + rendered)
 
-            if once or (not any_active and not first):
+            if once or not any_active:
                 if not any_active:
                     print("  All indexing complete.\n")
                 break
@@ -2625,6 +2633,15 @@ def _report_incremental_failures(failed: "list[tuple[str, str]]") -> int:
     return 1
 
 
+def _org_path_error(path: str) -> str | None:
+    """Why `path` can't be an org repo path, or None if it is fine."""
+    abs_path = os.path.abspath(path)
+    if not os.path.exists(abs_path):
+        return f"Path does not exist: {abs_path}"
+    if not os.path.isdir(abs_path):
+        return f"Path is not a directory: {abs_path}"
+    return None
+
 def _peak_rss_kb() -> int:
     """This process's peak resident set in KB, or 0 if it cannot be read. ``resource`` is POSIX-only (importing
     it aborted every full ``index-repo`` on Windows); ``ru_maxrss`` is KB on Linux and bytes on macOS."""
@@ -3271,11 +3288,7 @@ def _print_help() -> None:
     _B  = "\033[1m"     # bold
     _R  = "\033[0m"     # reset
 
-    use_color = (
-        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-        and os.environ.get("TERM", "xterm") != "dumb"
-        and os.environ.get("NO_COLOR") is None
-    )
+    use_color = _stdout_supports_ansi()
 
     def c(*codes_then_text):
         text = codes_then_text[-1]
@@ -4008,6 +4021,17 @@ _MODEL_STACK_DEPRECATION = (
 )
 
 
+def _positive_int(value: str) -> int:
+    """Parse a positive integer for an argparse option."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def main():
     """CLI entry point — parse args and route to commands."""
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
@@ -4159,7 +4183,8 @@ def _main():
     # retrieve-memory
     p_ret = sub.add_parser("retrieve-memory", help="Semantic similarity search")
     p_ret.add_argument("query")
-    p_ret.add_argument("--top-k", type=int, default=5)
+    p_ret.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
 
@@ -4895,15 +4920,32 @@ def _main():
         register_repo(getattr(args, "path", None) or os.getcwd())  # #210: global repo registry, best-effort
 
     if args.command == "init":
+        _parent_arg = getattr(args, "parent_repo", None)
+        if _parent_arg:
+            _perr = _org_path_error(_parent_arg)
+            if _perr is None and os.path.realpath(_parent_arg) == os.path.realpath(os.getcwd()):
+                _perr = "a repo cannot be its own parent."
+            if _perr:
+                print(f"Error: {_perr}", file=sys.stderr)
+                sys.exit(1)
         # interactive=True runs the wizard; --no-index or --non-interactive skips it
         non_interactive = getattr(args, "non_interactive", False)
         interactive = not args.no_index and not non_interactive and sys.stdin.isatty()
-        summary, kg, indexer = init_project(
-            no_index=args.no_index,
-            interactive=interactive,
-            non_interactive=non_interactive,
-            no_graph=getattr(args, "no_graph", False),
-        )
+        try:
+            summary, kg, indexer = init_project(
+                no_index=args.no_index,
+                interactive=interactive,
+                non_interactive=non_interactive,
+                no_graph=getattr(args, "no_graph", False),
+            )
+        except PermissionError as exc:  # e.g. a read-only HOME (#332)
+            print(
+                f"Error: permission denied: {exc.filename}. "
+                "Make that location writable (or set HOME to a writable directory), "
+                "then run `cognirepo init` again.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from core.config.repo_registry import register_repo  # pylint: disable=import-outside-toplevel
         register_repo(os.getcwd())  # #210: after init, so the store resolves to the new .cognirepo/
         if kg is not None:
@@ -5348,8 +5390,25 @@ def _main():
                 print(f"Failed to unlink. Org '{args.org_name}' or repo path not found.")
         elif args.org_command == "link-repos":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            for _p in (args.repo_a, args.repo_b):
+                _err = _org_path_error(_p)
+                if _err:
+                    print(f"Error: {_err}", file=sys.stderr)
+                    sys.exit(1)
+            if os.path.realpath(args.repo_a) == os.path.realpath(args.repo_b):
+                print("Error: cannot link a repo to itself.", file=sys.stderr)
+                sys.exit(1)
             invalidate_org_graph()
             og = get_org_graph()
+            registered = {os.path.realpath(r) for r in og.list_repos()}
+            for _p in (args.repo_a, args.repo_b):
+                if os.path.realpath(_p) not in registered:
+                    print(
+                        f"Error: repo is not registered in the org graph: {os.path.abspath(_p)} "
+                        "(run 'cognirepo init' there first).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             og.link(args.repo_a, args.repo_b, kind=args.edge_type)
             og.save()
             print(
@@ -5651,8 +5710,11 @@ def _main():
                     _maybe_tip_index_repo()
                 else:
                     for _loc in _locs:
-                        print(f"  {_loc.get('file')}:{_loc.get('line')}  "
-                              f"[{_loc.get('type', 'UNKNOWN')}]")
+                        if "hint" in _loc:
+                            print(f"Note: {_loc['hint']}")
+                        else:
+                            print(f"  {_loc.get('file')}:{_loc.get('line')}  "
+                                  f"[{_loc.get('type', 'UNKNOWN')}]")
             elif args.command == "who-calls":
                 _print_results(_srv.who_calls(args.function))
             elif args.command == "subgraph":

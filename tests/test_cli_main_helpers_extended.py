@@ -44,6 +44,38 @@ def test_print_results_empty_list(capsys):
     assert captured.out == ""
 
 
+# ── _cmd_index_progress ──────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(
+    ("tty", "term", "no_color", "styled"),
+    [
+        pytest.param(True, "xterm-256color", None, True, id="tty"),
+        pytest.param(False, "xterm-256color", None, False, id="redirected"),
+        pytest.param(True, "xterm-256color", "1", False, id="no-color"),
+        pytest.param(True, "dumb", None, False, id="dumb-term"),
+    ],
+)
+def test_index_progress_ansi_output(capsys, monkeypatch, tty, term, no_color, styled):
+    from core.config.paths import get_path
+    from interface.cli.main import _cmd_index_progress
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if no_color is not None:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    task = {"name": "Source index", "current": 1, "total": 2, "status": "running"}
+    Path(get_path("bg_tasks/sample.json")).write_text(json.dumps(task), encoding="utf-8")
+
+    _cmd_index_progress(once=True)
+
+    output = capsys.readouterr().out
+    assert "Source index" in output
+    assert "50.0%" in output
+    assert ("\033[" in output) is styled
+    assert output.startswith("\033[2J\033[H") is styled
+
+
 # ── _print_search_results ─────────────────────────────────────────────────────
 
 def test_print_search_results_empty(capsys):

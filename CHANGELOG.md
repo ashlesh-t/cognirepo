@@ -10,6 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ### Fixed
 - **`cognirepo export-spec` writes into the current project, not the install directory (#304).** It wrote `openai_tools.json` and `cursor_mcp_config.json` next to the package (the source checkout for an editable install, read-only `site-packages` otherwise) and rewrote the package's `manifest.json` on the way. Both files now go to `./adapters/` in the current directory, the manifest is built in memory, and the output path is still printed on stderr. `scripts/gen_tool_specs.py` keeps regenerating the shipped copies explicitly.
+- `cognirepo init` with a read-only `HOME` (or any other unwritable path) exits 1 with a message naming the path instead of a traceback (#332).
+- `cognirepo index-progress` prints plain snapshots when stdout is redirected, `NO_COLOR` is set, or `TERM=dumb` (#335).
 - **`index-repo` indexes files with non-ASCII and spaced names (#299).** `git ls-files` and `git diff --name-only` were called without `-z`, so with the default `core.quotepath` a tracked `ファイル.py` or `emoji🙂.py` was listed as an octal-escaped quoted string and silently skipped. Full indexing and `--changed-only` now use `-z` (NUL-separated paths), matching the watcher.
 - **`cognirepo metrics` refuses to start without its dependency instead of serving 501 (#311).** `prometheus-client` was listed only in the `dev` extra, so a plain install started the server, logged a listening line, bound the port and answered `501 Not Implemented` on every scrape — nothing in the startup output or the exit code said anything was wrong, and a scrape-based check saw a live endpoint. There is now a `metrics` extra (`pip install 'cognirepo[metrics]'`); without it the command prints that install line and exits 1 without binding the port. With the extra, the endpoint is unchanged. `docs/CLI_REFERENCE.md` and `docs/USAGE.md` name the extra (the USAGE section still described `server/metrics.py`, a dev-only dependency and no HTTP endpoint at all).
 - **Setup reports consecutive step numbers on small repositories (#279).** The indexer suggests installing `cognirepo[languages]` only for skipped extensions with a known grammar.
@@ -37,6 +39,8 @@ Versioning: [Semantic Versioning](https://semver.org/)
   order, circuit breaker checked before every batch. The same `init` on the celery fixture now peaks at 713 MB and takes
   78 s. Also used by `prune`, `docs_index` and the doc ingester. New `scripts/measure_embed_memory.py` and a real-model
   memory regression test. RCA: `docs/rca/COGNIREPO-98-oom-memory-growth.md` §7.
+- `retrieve-memory` reports a CLI usage error when `--top-k` is zero or negative (#334).
+- `context_pack` reports a tool error when `max_tokens` is zero or negative (#333).
 
 ### Deprecated
 - **`cognirepo models`, `agents`, `test-connection` and `setup-env`** print a deprecation notice on stderr (stdout, including `--json`, is unchanged). They configure or test calling a model, which nothing does any more (#269). Deprecated in 2.6.0; they will be removed in a later release together with the model router and adapters; model API keys, agent-CLI backends and discovered model lists are no longer used by anything.
