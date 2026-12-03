@@ -47,6 +47,14 @@ class TestContextPack:
                 result = context_pack("my specific query")
         assert result["query"] == "my specific query"
 
+    @pytest.mark.parametrize("max_tokens", [0, -5])
+    @pytest.mark.parametrize("file", ["", "render.py"])
+    def test_rejects_nonpositive_token_budget(self, max_tokens, file):
+        from interface.tools.context_pack import context_pack
+
+        with pytest.raises(ValueError, match="max_tokens must be greater than zero"):
+            context_pack("rendering context", max_tokens=max_tokens, file=file)
+
     def test_max_tokens_not_exceeded(self):
         from interface.tools.context_pack import context_pack
         candidates = self._mock_candidates() * 10  # many candidates
