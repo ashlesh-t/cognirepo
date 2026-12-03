@@ -5700,8 +5700,11 @@ def _main():
                     _maybe_tip_index_repo()
                 else:
                     for _loc in _locs:
-                        print(f"  {_loc.get('file')}:{_loc.get('line')}  "
-                              f"[{_loc.get('type', 'UNKNOWN')}]")
+                        if "hint" in _loc:
+                            print(f"Note: {_loc['hint']}")
+                        else:
+                            print(f"  {_loc.get('file')}:{_loc.get('line')}  "
+                                  f"[{_loc.get('type', 'UNKNOWN')}]")
             elif args.command == "who-calls":
                 _print_results(_srv.who_calls(args.function))
             elif args.command == "subgraph":
