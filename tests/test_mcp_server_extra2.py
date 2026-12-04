@@ -91,6 +91,98 @@ def test_lookup_symbol_unknown():
     assert isinstance(result, list)
 
 
+def test_unsupported_language_hint_detects_scala_and_c(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    (tmp_path / "sleep.c").write_text("void schedule_timeout() {}", encoding="utf-8")
+    hint = _unsupported_language_hint(str(tmp_path))
+    assert hint is not None
+    assert "Scala" in hint
+    assert "C" in hint
+    assert "not indexed" in hint
+
+
+def test_unsupported_language_hint_returns_none_for_supported_repo(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "app.py").write_text("def hello(): pass\n", encoding="utf-8")
+    assert _unsupported_language_hint(str(tmp_path)) is None
+
+
+def test_lookup_symbol_returns_hint_for_scala_and_c_repo(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    (tmp_path / "sleep.c").write_text("void schedule_timeout() {}", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 0
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("KafkaServer", repo_path=str(tmp_path))
+
+    assert len(result) == 1
+    assert "hint" in result[0]
+    assert "Scala" in result[0]["hint"]
+    assert "C" in result[0]["hint"]
+
+
+def test_lookup_symbol_returns_empty_for_python_repo_with_stray_sql(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / "app.py").write_text("def hello(): pass\n", encoding="utf-8")
+    (tmp_path / "schema.sql").write_text("SELECT 1;\n", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 1
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
+
+    assert result == []
+
+
+def test_lookup_symbol_returns_empty_for_supported_repo_miss(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    for i in range(5):
+        (tmp_path / f"mod_{i}.py").write_text(f"def fn_{i}(): pass\n", encoding="utf-8")
+    (tmp_path / "stray.c").write_text("void stray() {}", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 5
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
+
+    assert result == []
+
+
 # ── who_calls ─────────────────────────────────────────────────────────────────
 
 def test_who_calls_returns_dict():

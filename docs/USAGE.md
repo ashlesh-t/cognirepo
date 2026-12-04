@@ -36,6 +36,8 @@ via `pipx inject` when you enable them in the wizard. No need to specify extras 
 
 > **Arch Linux / Debian 12+ / Ubuntu 24.04+:** Do NOT `pip install` into system Python.
 > These distros enforce PEP 668. Use pipx or a virtual environment.
+>
+> **macOS (Python 3.15):** `cognirepo` requires Python `>=3.11,<3.15`. If Homebrew `python3` is 3.15, `pip install` will fail with `requires a different Python: 3.15.x not in '<3.15,>=3.11'`. Use `uv python install 3.13` or `brew install python@3.13`.
 
 Install pipx if needed:
 ```bash
