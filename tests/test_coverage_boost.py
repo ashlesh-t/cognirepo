@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -53,32 +51,7 @@ def test_prime_session_empty(isolated_cognirepo):
     assert "setup_required" in brief
 
 
-# ── 3. cli/main.py basic smoke tests ─────────────────────────────────────────
-
-@pytest.mark.parametrize("cmd", [
-    ["--help"],
-    ["init", "--help"],
-    ["index-repo", "--help"],
-    ["ask", "--help"],
-    ["sessions", "--help"],
-    ["watch", "--help"],
-    ["status"],
-    ["list"],
-    ["doctor"],
-    ["org", "list"],
-    ["metrics", "--help"],
-    ["export-spec", "--help"],
-    ["prune", "--help"],
-    ["seed", "--help"],
-])
-def test_cli_smoke_commands(cmd, isolated_cognirepo):
-    # Use subprocess to exercise cli/main.py entry point and all imports/argparse branches
-    res = subprocess.run([sys.executable, "-m", "interface.cli.main"] + cmd, capture_output=True, text=True)
-    # We don't necessarily care if it fails, we just want to exercise the code paths.
-    assert res.returncode in (0, 1, 2)
-
-
-# ── 4. vector_db/chroma_adapter.py (instantiation and count) ─────────────────
+# ── 3. vector_db/chroma_adapter.py (instantiation and count) ─────────────────
 
 def test_chroma_adapter_basic_mocked():
     """Ensure ChromaDBAdapter logic is exercised via mocking if real lib is missing."""

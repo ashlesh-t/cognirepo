@@ -46,7 +46,9 @@ import networkx as nx
 
 from core.config.paths import get_path
 from core.config.lock import store_lock
-from core.config.safe_read import StoreUnreadableError, quarantine_if_stably_corrupt, read_retry
+from core.config.safe_read import (
+    StoreUnreadableError, looks_encrypted, quarantine_if_stably_corrupt, read_retry,
+)
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
 
@@ -94,8 +96,6 @@ PYTHON_BUILTINS: frozenset[str] = frozenset({
 # writer degrades to last-writer-wins (with a warning) rather than growing without bound.
 _UNSYNCED_OPS_CAP = 200_000
 _UNSYNCED_COST_CAP = 64 << 20  # estimated bytes (see _op_cost) — bounds attr-heavy ops too
-
-_FERNET_PREFIX = b"gAAAAA"  # every Fernet token starts with version byte 0x80, base64'd
 
 
 class GraphLockedError(RuntimeError):
@@ -196,6 +196,7 @@ class KnowledgeGraph:
     _last_flush = 0.0
     _locked = False
     _lock_reason = ""            # why it is locked, in words the user can act on (set by _lock)
+    _load_error: StoreUnreadableError | None = None
     _disk_stamp: tuple | None = None
     _lease: "_journal.WriterLease | None" = None
     _pending_overflow = False
@@ -358,7 +359,7 @@ class KnowledgeGraph:
                 # the _CTX_DIR fix). Fall through and try plaintext —
                 # it will be encrypted on the next save().
                 decrypt_error = exc
-        if raw.startswith(_FERNET_PREFIX):
+        if looks_encrypted(raw):
             # Still ciphertext: decryption is unavailable (no keyring in
             # this interpreter) or the key is wrong. The file is intact.
             raise StoreUnreadableError(path, "encrypted, cannot decrypt", locked=True) from decrypt_error
@@ -426,16 +427,31 @@ class KnowledgeGraph:
             try:
                 self._read_graph_once(path)
                 return True
+            except StoreUnreadableError as locked_exc:
+                if locked_exc.locked:
+                    raise
+                return False
             except Exception:  # pylint: disable=broad-except
                 return False
 
-        if not os.path.exists(path) or _readable():
-            self._rebase()          # healed, or gone: pick up whatever is on disk now (clears the error)
-            return
-        if quarantine_if_stably_corrupt(path, _readable) is None:
-            raise err
+        try:
+            if not os.path.exists(path) or _readable():
+                self._rebase()          # healed, or gone: pick up whatever is on disk now (clears the error)
+                return
+            if quarantine_if_stably_corrupt(path, _readable) is None:
+                raise err
+        except StoreUnreadableError as locked_exc:
+            if not locked_exc.locked:
+                raise
+            from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
+            self._lock(
+                f"{path} is encrypted and cannot be decrypted: "
+                f"{explain_key_failure(locked_exc.__cause__)} Refusing to overwrite it with an empty graph."
+            )
+            raise self._locked_error() from locked_exc
         self._load_error = None
         self._disk_stamp = None     # the file we were synced to is gone; nothing left to compare against
+
 
     def load(self) -> None:
         """Public alias for reloading the graph from disk."""

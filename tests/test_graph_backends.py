@@ -17,6 +17,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from unittest import mock
 
 import pytest
 
@@ -359,14 +360,74 @@ class TestSharedDatabase:
         a.save()
         assert b.successors("x") == ["y", "z"]
 
-    def test_corrupt_database_is_quarantined_and_a_fresh_one_started(self, use):
+    def test_loading_a_corrupt_database_leaves_it_untouched(self, use):
         use("sqlite")
         path = _store() / "graph" / "graph.sqlite"
-        path.write_bytes(b"this is not a database" * 100)
-        with pytest.warns(UserWarning, match="Quarantined"):
+        garbage = b"this is not a database" * 100
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
             g = KnowledgeGraph()
+        assert isinstance(g, SqliteGraph)
         assert g.node_count() == 0
-        assert list(path.parent.glob("graph.sqlite.corrupt-*"))
+        assert g.reload_if_changed() is False
+        assert path.read_bytes() == garbage
+        assert not list(path.parent.glob("graph.sqlite.corrupt-*"))
+        g.close()
+
+    def test_save_quarantines_a_stably_corrupt_database_then_writes(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        garbage = b"this is not a database" * 100
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("fresh", NodeType.CONCEPT)
+        with mock.patch("core.config.safe_read.time.sleep"):
+            g.save()
+        quarantined = list(path.parent.glob("graph.sqlite.corrupt-*"))
+        assert len(quarantined) == 1
+        assert quarantined[0].read_bytes() == garbage
+        g.close()
+        reopened = KnowledgeGraph()
+        assert reopened.node_exists("fresh")
+        reopened.close()
+
+    def test_save_refuses_when_corrupt_database_is_still_changing(self, use):
+        from core.config.safe_read import StoreUnreadableError
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        garbage = b"partial sqlite" * 20
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("fresh", NodeType.CONCEPT)
+        with mock.patch("data.graph.sqlite_graph.quarantine_if_stably_corrupt", return_value=None):
+            with pytest.raises(StoreUnreadableError):
+                g.save()
+        assert path.read_bytes() == garbage
+        g.close()
+
+    def test_save_reopens_a_database_that_healed(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            reader = KnowledgeGraph()
+        path.unlink()
+        writer = KnowledgeGraph()
+        writer.add_node("from-writer", NodeType.CONCEPT)
+        writer.save()
+        writer.close()
+
+        reader.add_node("from-reader", NodeType.CONCEPT)
+        reader.save()
+        reader.close()
+
+        assert not list(path.parent.glob("graph.sqlite.corrupt-*"))
+        final = KnowledgeGraph()
+        assert final.node_exists("from-writer")
+        assert final.node_exists("from-reader")
+        final.close()
 
     def test_a_newer_schema_is_refused_not_downgraded(self, use):
         use("sqlite")

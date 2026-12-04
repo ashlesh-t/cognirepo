@@ -92,6 +92,13 @@ class TestSafeReadHelper:
             return state["calls"] > 1
         assert quarantine_if_stably_corrupt(str(f), readable, settle=0.001) is None and f.exists()
 
+    def test_quarantine_skips_encrypted_ciphertext(self, tmp_path):
+        f = tmp_path / "s.pkl"
+        ciphertext = b"gAAAAA" + b"B" * 64
+        f.write_bytes(ciphertext)
+        assert quarantine_if_stably_corrupt(str(f), lambda: False, settle=0.001) is None
+        assert f.read_bytes() == ciphertext
+
 
 # ── episodic ──────────────────────────────────────────────────────────────────
 
@@ -397,10 +404,18 @@ class TestASTIndexerLoad:
 # ── knowledge graph readers (#307 / COG-110) ──────────────────────────────────
 
 class TestGraphReadersLeaveDirectoryUnchanged:
-    """lookup-symbol / graph-stats / who-calls / subgraph on a truncated graph.pkl change nothing."""
+    """lookup-symbol / graph-stats / who-calls / subgraph on a corrupt graph file change nothing."""
 
     @staticmethod
-    def _truncated_graph():
+    def _corrupt_graph(backend: str, monkeypatch):
+        from data.graph import backend as gb
+        monkeypatch.setenv(gb.ENV_VAR, backend)
+        if backend == "sqlite":
+            from data.graph.sqlite_graph import sqlite_file
+            path = sqlite_file()
+            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(path).write_bytes(b"not a sqlite database" * 50)
+            return path
         from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
         kg = KnowledgeGraph()
         kg.add_node("symbol::apply_async", "CONCEPT")
@@ -412,37 +427,28 @@ class TestGraphReadersLeaveDirectoryUnchanged:
 
     @staticmethod
     def _snapshot(path):
-        directory = os.path.dirname(path)
-        return {n: (os.stat(os.path.join(directory, n)).st_size,
-                    open(os.path.join(directory, n), "rb").read()) for n in sorted(os.listdir(directory))}
-
-    def test_loading_the_graph_never_renames_it(self):
-        from data.graph.knowledge_graph import KnowledgeGraph
-        path = self._truncated_graph()
-        before = self._snapshot(path)
-        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
-            KnowledgeGraph()
-            KnowledgeGraph().reload_if_changed()
-        assert self._snapshot(path) == before        # readers_left_dir_unchanged
+        directory = pathlib.Path(path).parent
+        return {
+            p.name: (p.stat().st_size, p.read_bytes())
+            for p in sorted(directory.iterdir(), key=lambda item: item.name)
+        }
 
     @pytest.mark.filterwarnings("ignore::UserWarning")
+    @pytest.mark.parametrize("backend", ["networkx", "sqlite"])
     @pytest.mark.parametrize("tool", ["lookup_symbol", "who_calls", "subgraph", "graph_stats"])
-    def test_graph_tools_leave_directory_unchanged(self, tool):
+    def test_graph_tools_leave_directory_unchanged(self, backend, tool, monkeypatch):
         import interface.server.mcp_server as srv
-        path = self._truncated_graph()
+        path = self._corrupt_graph(backend, monkeypatch)
         before = self._snapshot(path)
-        srv._GRAPH = None                               # force a fresh load from the truncated file
+        # Drop cached MCP singletons so the tool loads fresh from the corrupt file;
+        # conftest._reset_singletons also resets srv._GRAPH/_INDEXER on teardown.
+        srv._evict_singletons()
         args = {"lookup_symbol": ("apply_async",), "who_calls": ("apply_async",),
                 "subgraph": ("apply_async",), "graph_stats": ()}[tool]
-        fn = getattr(srv, tool, None)
-        if fn is None:
-            pytest.skip(f"{tool} not exposed on mcp_server in this build")
+        fn = getattr(srv, tool)
         fn = getattr(fn, "fn", fn)                      # FastMCP may wrap the function
         with mock.patch("core.config.safe_read.time.sleep"):
-            try:
-                fn(*args)
-            except Exception:                            # pylint: disable=broad-except
-                pass                                     # the tool's own answer is not under test here
-        srv._GRAPH = None
+            fn(*args)
+        srv._evict_singletons()
         assert self._snapshot(path) == before
 

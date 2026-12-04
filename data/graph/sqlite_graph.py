@@ -43,7 +43,9 @@ import weakref
 from collections import OrderedDict
 from typing import Any, Iterable
 
+from core.config.lock import store_lock
 from core.config.paths import get_path
+from core.config.safe_read import StoreUnreadableError, quarantine_if_stably_corrupt, read_retry
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
 from data.graph.knowledge_graph import (
@@ -138,6 +140,10 @@ def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
     return "malformed" in text or "not a database" in text
 
 
+class _CorruptDatabaseError(sqlite3.DatabaseError):
+    """Sentinel for corruption errors retried by ``read_retry`` in ``SqliteGraph._open``."""
+
+
 def _file_of(attrs: dict) -> str | None:
     value = attrs.get("file")
     return value if isinstance(value, str) else None
@@ -189,6 +195,9 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         self._delta_count = 0
         self._delta_overflow = False
         self._locked = False
+        self._load_error: StoreUnreadableError | None = None
+        self._disk_stamp: tuple | None = None
+        self._fallback_ops: list[tuple] = []
         self._open()
         _OPEN.add(self)
 
@@ -202,21 +211,53 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
 
     # ── connection ────────────────────────────────────────────────────────────
 
+    def _sqlite_stamp(self) -> tuple:
+        return (self._stat_stamp(self._path), self._stat_stamp(self._path + "-wal"))
+
+    @staticmethod
+    def _open_memory() -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        conn.executescript(_SCHEMA)
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                     (str(SCHEMA_VERSION),))
+        return conn
+
     def _open(self) -> None:
         os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
+        self._load_error = None
+
+        def _attempt() -> None:
+            try:
+                self._connect()
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption(exc):
+                    raise _CorruptDatabaseError(str(exc)) from exc
+                raise
+
         try:
-            self._connect()
-        except sqlite3.DatabaseError as exc:
-            if not _is_corruption(exc):
-                raise       # locked, unreadable, read-only, disk error...: the file may be perfectly healthy
-            self._quarantine(exc)
-            self._connect()
+            read_retry(self._path, _attempt, retry_on=(_CorruptDatabaseError,))
+        except StoreUnreadableError as exc:
+            # Reader NEVER mutates or quarantines a corrupt graph.sqlite (COGNIREPO-135, #307).
+            # Serve an empty in-memory DB until a writer resolves it under store_lock().
+            self._load_error = exc
+            self._disk_stamp = self._sqlite_stamp()
+            self._conn = self._open_memory()
+            warnings.warn(
+                f"SqliteGraph: could not open {self._path} ({exc.reason}). "
+                "The file was left untouched; starting with an empty in-memory graph. "
+                "A later write quarantines it only if it stays unreadable; "
+                "re-run `cognirepo index-repo` to rebuild.",
+                stacklevel=2,
+            )
+            return
+
         from data.graph.sqlite_import import import_if_needed  # pylint: disable=import-outside-toplevel
         try:
             import_if_needed(self)
         except sqlite3.OperationalError as exc:  # another process is importing: it will land, we read it then
             warnings.warn(f"SqliteGraph: pickle import skipped for now ({exc}).", stacklevel=2)
         self._data_version = self._pragma("data_version")
+        self._disk_stamp = self._sqlite_stamp()
 
     def _connect(self) -> None:
         conn = sqlite3.connect(self._path, timeout=BUSY_TIMEOUT_SECS, isolation_level=None,
@@ -240,24 +281,65 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             raise
         self._conn = conn
 
-    def _quarantine(self, exc: Exception) -> None:
-        """Unreadable database: move it (and its WAL files) aside and start empty — mirrors graph.pkl."""
-        stamp = int(time.time())
-        moved = None
-        for suffix in ("", "-wal", "-shm"):
-            src = self._path + suffix
-            if os.path.exists(src):
+    def _resolve_load_error_locked(self) -> None:
+        """Writer-side gate: quarantine a corrupt graph.sqlite only if it stays unreadable and unchanged."""
+        if self._load_error is None:
+            return
+        with store_lock():
+            err = self._load_error
+            if err is None:
+                return
+            path = self._path
+
+            def _readable() -> bool:
                 try:
-                    os.replace(src, f"{self._path}.corrupt-{stamp}{suffix}")
-                    moved = moved or f"{self._path}.corrupt-{stamp}"
-                except OSError:
-                    pass
-        warnings.warn(
-            f"SqliteGraph: could not open {self._path} ({exc}). "
-            + (f"Quarantined it to {moved}. " if moved else "")
-            + "Starting with an empty graph. Re-run `cognirepo index-repo` to rebuild.",
-            stacklevel=3,
-        )
+                    conn = sqlite3.connect(
+                        path, timeout=BUSY_TIMEOUT_SECS, isolation_level=None,
+                        check_same_thread=False,
+                    )
+                    try:
+                        conn.execute("SELECT 1 FROM sqlite_master").fetchall()
+                        if conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                        ).fetchone():
+                            conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                    finally:
+                        conn.close()
+                    return True
+                except sqlite3.DatabaseError as exc:
+                    return not _is_corruption(exc)
+
+            if os.path.exists(path) and not _readable():
+                dest = quarantine_if_stably_corrupt(path, _readable)
+                if dest is None:
+                    raise err
+                for suffix in ("-wal", "-shm"):
+                    sidecar = path + suffix
+                    if os.path.exists(sidecar):
+                        try:
+                            os.replace(sidecar, f"{dest}{suffix}")
+                        except OSError:
+                            pass
+
+            mem = self._conn
+            pending_ops = list(self._fallback_ops)
+            self._conn = None
+            self._in_tx = False
+            try:
+                self._connect()
+            except BaseException:
+                self._conn = mem
+                raise
+            self._load_error = None
+            self._fallback_ops = []
+            self._data_version = self._pragma("data_version")
+            self._disk_stamp = self._sqlite_stamp()
+            for cache in self._adj.values():
+                cache.clear()
+            if mem is not None:
+                mem.close()
+            for op in pending_ops:
+                self._do(op)
 
     def close(self) -> None:
         """Commit what is pending and release the connection and any writer lease."""
@@ -328,7 +410,8 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             self._cancel_idle()
             self._ops_since_flush = 0
             self._last_flush = time.monotonic()
-        self._publish_deltas()
+        if self._load_error is None:
+            self._publish_deltas()
 
     def _arm_idle(self) -> None:
         if self._idle_timer is None:
@@ -363,6 +446,7 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
     def save(self) -> None:
         """Commit. (The pickle backend serialises the whole graph here; this one only commits.)"""
         with self._rlock:
+            self._resolve_load_error_locked()
             self._commit()
             try:
                 self._db().execute("PRAGMA wal_checkpoint(PASSIVE)")   # never blocks on readers
@@ -388,6 +472,20 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         if self._journal_active:
             return False
         with self._rlock:
+            if self._load_error is not None:
+                current = self._sqlite_stamp()
+                if current == self._disk_stamp:
+                    return False
+                old = self._conn
+                self._conn = None
+                self._in_tx = False
+                self._fallback_ops = []
+                for cache in self._adj.values():
+                    cache.clear()
+                if old is not None:
+                    old.close()
+                self._open()
+                return True
             version = self._pragma("data_version")
             if version == self._data_version:
                 return False
@@ -405,14 +503,19 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         del flush_bytes
         lease = _journal.WriterLease(_journal_file())
         lease.acquire(wait)
-        with self._rlock:
-            self._lease = lease
-            self._flush_ops = max(1, int(flush_ops))
-            self._flush_secs = min(float(flush_secs), MAX_FLUSH_SECS)
-            self._ops_since_flush = 0
-            self._last_flush = time.monotonic()
-            self._cancel_idle()
-            self._journal_active = True
+        try:
+            with self._rlock:
+                self._resolve_load_error_locked()
+                self._lease = lease
+                self._flush_ops = max(1, int(flush_ops))
+                self._flush_secs = min(float(flush_secs), MAX_FLUSH_SECS)
+                self._ops_since_flush = 0
+                self._last_flush = time.monotonic()
+                self._cancel_idle()
+                self._journal_active = True
+        except BaseException:
+            lease.release()
+            raise
 
     def end_journal(self) -> None:
         """Commit and release the writer lease."""
@@ -469,6 +572,11 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         with self._rlock:
             self._begin()                       # before reading: nobody can change the row between read and write
             pre = self._pre(op)
+            if self._load_error is not None:
+                self._write(op, pre)
+                self._fallback_ops.append(op)
+                self._last_activity = time.monotonic()
+                return
             delta = _graph_seq.delta_for(_Seen(pre), op)
             self._write(op, pre)
             if delta is not None:

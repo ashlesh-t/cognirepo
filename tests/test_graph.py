@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import pickle
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -200,7 +201,7 @@ class TestEncryptedGraphWithoutKeyring:
 
         assert kg.G.number_of_nodes() == 0
         assert os.path.exists(path)
-        assert open(path, "rb").read() == self.CIPHERTEXT
+        assert Path(path).read_bytes() == self.CIPHERTEXT
         assert glob.glob(path + ".corrupt-*") == []
         assert any("keyring" in str(w.message) for w in caught)
 
@@ -213,7 +214,7 @@ class TestEncryptedGraphWithoutKeyring:
         kg.add_node("x", "CONCEPT")
         with pytest.raises(GraphLockedError):
             kg.save()
-        assert open(path, "rb").read() == self.CIPHERTEXT
+        assert Path(path).read_bytes() == self.CIPHERTEXT
 
     def test_reload_if_changed_does_not_reload_loop(self, tmp_path, monkeypatch):
         from data.graph.knowledge_graph import KnowledgeGraph
@@ -244,8 +245,9 @@ class TestKnowledgeGraphCorruptionQuarantine:
             kg = KnowledgeGraph()  # must not raise
 
         assert kg.G.number_of_nodes() == 0  # started fresh, in memory only
+        assert kg.reload_if_changed() is False
         assert os.path.exists(path)         # the reader did NOT rename it
-        assert open(path, "rb").read() == b"not a valid pickle stream"
+        assert Path(path).read_bytes() == b"not a valid pickle stream"
         assert glob.glob(path + ".corrupt-*") == []
 
     def test_save_quarantines_a_stably_corrupt_pickle_then_writes(self, tmp_path):
@@ -261,7 +263,7 @@ class TestKnowledgeGraphCorruptionQuarantine:
 
         quarantined = glob.glob(path + ".corrupt-*")
         assert len(quarantined) == 1
-        assert open(quarantined[0], "rb").read() == b"not a valid pickle stream"  # bytes kept
+        assert Path(quarantined[0]).read_bytes() == b"not a valid pickle stream"  # bytes kept
         assert KnowledgeGraph().G.number_of_nodes() == kg.G.number_of_nodes()      # fresh graph written
 
     def test_save_refuses_when_the_file_is_still_changing(self, tmp_path):
@@ -275,7 +277,30 @@ class TestKnowledgeGraphCorruptionQuarantine:
         with mock.patch("data.graph.knowledge_graph.quarantine_if_stably_corrupt", return_value=None):
             with pytest.raises(StoreUnreadableError):
                 kg.save()
-        assert open(path, "rb").read() == b"partial"   # never overwritten with the empty graph
+        assert Path(path).read_bytes() == b"partial"   # never overwritten with the empty graph
+
+    def test_save_locks_instead_of_quarantining_if_file_becomes_encrypted(self, tmp_path, monkeypatch):
+        import glob
+        import sys
+        import core.security as sec
+        from data.graph.knowledge_graph import GraphLockedError, KnowledgeGraph
+
+        path = self._write_garbage(b"transient-bad-bytes")
+        with pytest.warns(UserWarning):
+            kg = KnowledgeGraph()
+        kg.add_node("fresh", "CONCEPT")
+
+        # Another process replaces graph.pkl with valid Fernet ciphertext before we save(),
+        # while this process cannot decrypt it (no encryption config / missing keyring).
+        ciphertext = TestEncryptedGraphWithoutKeyring.CIPHERTEXT
+        Path(path).write_bytes(ciphertext)
+        monkeypatch.setattr(sec, "get_storage_config", lambda: (False, "proj"))
+        monkeypatch.setitem(sys.modules, "keyring", None)
+
+        with pytest.raises(GraphLockedError):
+            kg.save()
+        assert Path(path).read_bytes() == ciphertext
+        assert glob.glob(path + ".corrupt-*") == []
 
     def test_save_rebases_onto_a_file_that_healed(self, tmp_path):
         """A reader that lost a race with a writer must not clobber the writer's good graph."""
