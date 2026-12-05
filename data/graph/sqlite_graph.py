@@ -330,6 +330,11 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             self._last_flush = time.monotonic()
         self._publish_deltas()
 
+    def _delta_store(self) -> str:
+        """The store this database lives in (``<store>/graph/graph.sqlite``), not the current context's:
+        ``_idle_commit`` fires on a ``threading.Timer`` thread, which inherits no ``_repo_ctx()``."""
+        return os.path.dirname(os.path.dirname(self._path))
+
     def _arm_idle(self) -> None:
         if self._idle_timer is None:
             self._idle_timer = threading.Timer(IDLE_COMMIT_SECS, self._idle_commit)

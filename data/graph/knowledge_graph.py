@@ -42,7 +42,7 @@ import networkx as nx
 
 
 from core.config.paths import get_path
-from core.config.lock import store_lock
+from core.config.lock import _LOCK_FILENAME as _STORE_LOCK_FILENAME, store_lock
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
 
@@ -654,6 +654,15 @@ class KnowledgeGraph:
             self._deltas = []
         self._deltas.append(delta)
 
+    def _delta_store(self) -> str:
+        """Store directory ``graph.delta`` events and ``graph.seq`` belong to.
+
+        The pickle graph writes synchronously into the current context's store, so that is where
+        its batch becomes durable. ``SqliteGraph`` overrides this: its idle-commit timer runs on a
+        thread that inherits no ``_repo_ctx()``, so it must name the store it was opened against."""
+        from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+        return str(get_cognirepo_dir())
+
     def _publish_deltas(self) -> None:
         """Bump ``graph_seq`` and emit one ``graph.delta`` event for the batch just made durable.
         Best-effort: never raises, so it can never fail a flush or a save (#209)."""
@@ -664,9 +673,8 @@ class KnowledgeGraph:
             return
         try:
             from core import events  # pylint: disable=import-outside-toplevel
-            from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
-            store = str(get_cognirepo_dir())
-            with store_lock():
+            store = self._delta_store()
+            with store_lock(lock_path=os.path.join(store, _STORE_LOCK_FILENAME)):
                 seq = _graph_seq.read(store) + 1
                 if overflow or events.metadata_only():   # node ids reveal code structure: counts only
                     events.emit("graph.delta", store_dir=store, graph_seq=seq, reset=True, op_count=count)
