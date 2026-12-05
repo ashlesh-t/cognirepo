@@ -547,6 +547,48 @@ class TestIndexRun:
         assert graph_seq.read(store) == 1
 
 
+class TestIdleCommitPublishesToItsOwnStore:
+    """#342: the idle-commit timer runs on a thread with no ``_repo_ctx()``, so ``graph.delta`` /
+    ``graph.seq`` must go to the store the graph was opened against, not the context's store then."""
+
+    def _two_stores(self, tmp_path):
+        s1, s2 = tmp_path / "one" / ".cognirepo", tmp_path / "two" / ".cognirepo"
+        for s in (s1, s2):
+            (s / "graph").mkdir(parents=True)
+        return s1, s2
+
+    def test_delayed_idle_commit_does_not_leak_into_the_current_store(self, use, monkeypatch, tmp_path):
+        from core import events
+        monkeypatch.setattr(sg, "IDLE_COMMIT_SECS", 0.2)
+        s1, s2 = self._two_stores(tmp_path)
+        use("sqlite")
+        set_cognirepo_dir(str(s1))
+        g = KnowledgeGraph()
+        g.add_edge("a", "b", EdgeType.CALLS)             # arms the idle timer; never saved or closed here
+        set_cognirepo_dir(str(s2))                       # the context moves on before the timer fires
+        deadline = time.monotonic() + 5
+        while graph_seq.read(str(s1)) == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        try:
+            assert graph_seq.read(str(s1)) == 1, "idle commit must publish into the graph's own store"
+            assert [e["ops"][0]["op"] for e in events.read_since(str(s1), 0, 100)
+                    if e["type"] == "graph.delta"] == ["add_edge"]
+            assert graph_seq.read(str(s2)) == 0
+            assert not [e for e in events.read_since(str(s2), 0, 100) if e["type"] == "graph.delta"]
+        finally:
+            g.close()
+
+    def test_close_in_another_context_publishes_to_the_graphs_own_store(self, use, tmp_path):
+        s1, s2 = self._two_stores(tmp_path)
+        use("sqlite")
+        set_cognirepo_dir(str(s1))
+        g = KnowledgeGraph()
+        g.add_edge("a", "b", EdgeType.CALLS)
+        set_cognirepo_dir(str(s2))
+        g.close()
+        assert graph_seq.read(str(s1)) == 1 and graph_seq.read(str(s2)) == 0
+
+
 class TestBoundedSearches:
     def test_paths_beyond_the_bound_answer_not_connected(self, use, monkeypatch):
         use("sqlite")
