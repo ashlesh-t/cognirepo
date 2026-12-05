@@ -92,6 +92,13 @@ class TestSafeReadHelper:
             return state["calls"] > 1
         assert quarantine_if_stably_corrupt(str(f), readable, settle=0.001) is None and f.exists()
 
+    def test_quarantine_skips_encrypted_ciphertext(self, tmp_path):
+        f = tmp_path / "s.pkl"
+        ciphertext = b"gAAAAA" + b"B" * 64
+        f.write_bytes(ciphertext)
+        assert quarantine_if_stably_corrupt(str(f), lambda: False, settle=0.001) is None
+        assert f.read_bytes() == ciphertext
+
 
 # ── episodic ──────────────────────────────────────────────────────────────────
 
@@ -392,3 +399,56 @@ class TestASTIndexerLoad:
         assert os.path.exists(scratch), "sweep must not delete files without the lock"
         self._idx().load()                               # lock free + old enough → swept
         assert not os.path.exists(scratch)
+
+
+# ── knowledge graph readers (#307 / COG-110) ──────────────────────────────────
+
+class TestGraphReadersLeaveDirectoryUnchanged:
+    """lookup-symbol / graph-stats / who-calls / subgraph on a corrupt graph file change nothing."""
+
+    @staticmethod
+    def _corrupt_graph(backend: str, monkeypatch):
+        from data.graph import backend as gb
+        monkeypatch.setenv(gb.ENV_VAR, backend)
+        if backend == "sqlite":
+            from data.graph.sqlite_graph import sqlite_file
+            path = sqlite_file()
+            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(path).write_bytes(b"not a sqlite database" * 50)
+            return path
+        from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
+        kg = KnowledgeGraph()
+        kg.add_node("symbol::apply_async", "CONCEPT")
+        kg.save()
+        path = _graph_file()
+        with open(path, "r+b") as f:
+            f.truncate(100)
+        return path
+
+    @staticmethod
+    def _snapshot(path):
+        directory = pathlib.Path(path).parent
+        return {
+            p.name: (p.stat().st_size, p.read_bytes())
+            for p in sorted(directory.iterdir(), key=lambda item: item.name)
+        }
+
+    @pytest.mark.filterwarnings("ignore::UserWarning")
+    @pytest.mark.parametrize("backend", ["networkx", "sqlite"])
+    @pytest.mark.parametrize("tool", ["lookup_symbol", "who_calls", "subgraph", "graph_stats"])
+    def test_graph_tools_leave_directory_unchanged(self, backend, tool, monkeypatch):
+        import interface.server.mcp_server as srv
+        path = self._corrupt_graph(backend, monkeypatch)
+        before = self._snapshot(path)
+        # Drop cached MCP singletons so the tool loads fresh from the corrupt file;
+        # conftest._reset_singletons also resets srv._GRAPH/_INDEXER on teardown.
+        srv._evict_singletons()
+        args = {"lookup_symbol": ("apply_async",), "who_calls": ("apply_async",),
+                "subgraph": ("apply_async",), "graph_stats": ()}[tool]
+        fn = getattr(srv, tool)
+        fn = getattr(fn, "fn", fn)                      # FastMCP may wrap the function
+        with mock.patch("core.config.safe_read.time.sleep"):
+            fn(*args)
+        srv._evict_singletons()
+        assert self._snapshot(path) == before
+

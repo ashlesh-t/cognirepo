@@ -12,9 +12,12 @@ Node types  : FILE, FUNCTION, CLASS, CONCEPT, QUERY, SESSION, USER_ACTION
 Edge types  : RELATES_TO, DEFINED_IN, CALLED_BY, QUERIED_WITH, CO_OCCURS
 
 Persistence : pickle to .cognirepo/graph/graph.pkl
-              On load failure (corruption, version drift, etc.) the unreadable file is
-              quarantined to graph.pkl.corrupt-<unix_ts> and an empty graph is started —
-              mirrors ast_indexer.py's ast_index.json .corrupt self-heal.
+              On load failure (corruption, version drift, etc.) a READER never touches the
+              file: it retries briefly, warns, and starts with an empty in-memory graph
+              (COGNIREPO-135 / #307). Only a WRITER quarantines — save() under store_lock
+              moves a file that stays unreadable AND unchanged to graph.pkl.corrupt-<unix_ts>
+              (core.config.safe_read.quarantine_if_stably_corrupt), and refuses to save over
+              one that is merely unreadable right now. Mirrors the other stores.
               Exception: an intact but undecryptable (Fernet) file is never quarantined
               and never overwritten — see GraphLockedError (COGNIREPO-97).
 Journal     : while indexing, mutations are appended to .cognirepo/graph/graph.journal
@@ -43,6 +46,9 @@ import networkx as nx
 
 from core.config.paths import get_path
 from core.config.lock import _LOCK_FILENAME as _STORE_LOCK_FILENAME, store_lock
+from core.config.safe_read import (
+    StoreUnreadableError, looks_encrypted, quarantine_if_stably_corrupt, read_retry,
+)
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
 
@@ -90,8 +96,6 @@ PYTHON_BUILTINS: frozenset[str] = frozenset({
 # writer degrades to last-writer-wins (with a warning) rather than growing without bound.
 _UNSYNCED_OPS_CAP = 200_000
 _UNSYNCED_COST_CAP = 64 << 20  # estimated bytes (see _op_cost) — bounds attr-heavy ops too
-
-_FERNET_PREFIX = b"gAAAAA"  # every Fernet token starts with version byte 0x80, base64'd
 
 
 class GraphLockedError(RuntimeError):
@@ -192,6 +196,7 @@ class KnowledgeGraph:
     _last_flush = 0.0
     _locked = False
     _lock_reason = ""            # why it is locked, in words the user can act on (set by _lock)
+    _load_error: StoreUnreadableError | None = None
     _disk_stamp: tuple | None = None
     _lease: "_journal.WriterLease | None" = None
     _pending_overflow = False
@@ -321,6 +326,7 @@ class KnowledgeGraph:
         # left by an earlier unreadable journal/pickle — _load_base()/replay re-set it.
         self._locked = False
         self._lock_reason = ""
+        self._load_error = None  # set by _load_base() when graph.pkl is unreadable; save() decides
         self.G = nx.DiGraph()
         self._load_base()
         # Seed from the marker pickled inside the graph so segment numbers keep rising
@@ -331,67 +337,120 @@ class KnowledgeGraph:
             self._replay_journal()
         self._disk_stamp = stamp
 
+    @staticmethod
+    def _read_graph_once(path: str) -> "nx.DiGraph":
+        """Read + decrypt + unpickle graph.pkl once. Pure: never writes, renames or deletes.
+
+        Raises ``StoreUnreadableError(locked=True)`` (``__cause__`` = the decrypt failure, if any)
+        for ciphertext we cannot decrypt, and whatever pickle/OS error the bytes produce otherwise.
+        """
+        with open(path, "rb") as f:
+            raw = f.read()
+        from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
+        encrypt, project_id = get_storage_config()
+        decrypt_error: Exception | None = None
+        if encrypt:
+            from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
+            try:
+                raw = decrypt_bytes(raw, get_or_create_key(project_id))
+            except Exception as exc:  # pylint: disable=broad-except
+                # The file may have been written unencrypted (e.g. by a
+                # process that resolved the wrong config context before
+                # the _CTX_DIR fix). Fall through and try plaintext —
+                # it will be encrypted on the next save().
+                decrypt_error = exc
+        if looks_encrypted(raw):
+            # Still ciphertext: decryption is unavailable (no keyring in
+            # this interpreter) or the key is wrong. The file is intact.
+            raise StoreUnreadableError(path, "encrypted, cannot decrypt", locked=True) from decrypt_error
+        return pickle.loads(raw)  # nosec B301
+
     def _load_base(self) -> None:
-        """Load graph from disk; decrypt if needed."""
-        if not os.path.exists(_graph_file()):
+        """Load graph from disk; decrypt if needed.
+
+        A reader NEVER mutates the store (COGNIREPO-135, #307): an unreadable graph.pkl may be a
+        writer mid-swap or a missing key, so it is retried, warned about and left exactly where it
+        is. Quarantine is the writer's decision — see ``_resolve_load_error_locked``.
+        """
+        path = _graph_file()
+        if not os.path.exists(path):
             self._disk_stamp = None
             return
-        stamp = self._stat_stamp(_graph_file())
+        stamp = self._stat_stamp(path)
         try:
-            with open(_graph_file(), "rb") as f:
-                raw = f.read()
-            from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
-            encrypt, project_id = get_storage_config()
-            decrypt_error: Exception | None = None
-            if encrypt:
-                from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
-                try:
-                    raw = decrypt_bytes(raw, get_or_create_key(project_id))
-                except Exception as exc:  # pylint: disable=broad-except
-                    # The file may have been written unencrypted (e.g. by a
-                    # process that resolved the wrong config context before
-                    # the _CTX_DIR fix). Fall through and try plaintext —
-                    # it will be encrypted on the next save().
-                    decrypt_error = exc
-            if raw.startswith(_FERNET_PREFIX):
-                # Still ciphertext: decryption is unavailable (no keyring in
-                # this interpreter) or the key is wrong. The file is intact —
-                # do NOT quarantine it (COGNIREPO-97) and do NOT let save()
-                # overwrite it with the empty graph we start with here.
+            # Any error is worth a retry (UnpicklingError/EOFError are not ValueErrors); a
+            # locked-ciphertext StoreUnreadableError is final and propagates at once.
+            self.G = read_retry(path, lambda: self._read_graph_once(path), retry_on=(Exception,))
+            self._locked = False
+            self._disk_stamp = stamp
+        except FileNotFoundError:   # removed between exists() and open(): same as absent
+            self._disk_stamp = None
+        except StoreUnreadableError as exc:
+            self.G = nx.DiGraph()
+            self._disk_stamp = stamp
+            if exc.locked:
                 from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
                 self._lock(
-                    f"{_graph_file()} is encrypted and cannot be decrypted: "
-                    f"{explain_key_failure(decrypt_error)} Refusing to overwrite it with an empty graph."
+                    f"{path} is encrypted and cannot be decrypted: "
+                    f"{explain_key_failure(exc.__cause__)} Refusing to overwrite it with an empty graph."
                 )
-                self.G = nx.DiGraph()
-                self._disk_stamp = stamp
                 warnings.warn(
                     f"KnowledgeGraph: {self._lock_reason} The file was left untouched; starting with "
                     "an empty in-memory graph.",
                     stacklevel=2,
                 )
                 return
-            self._locked = False
-            self.G = pickle.loads(raw)  # nosec B301
-            self._disk_stamp = stamp
-        except Exception as exc:  # pylint: disable=broad-except
-            quarantine_path = f"{_graph_file()}.corrupt-{int(time.time())}"
-            try:
-                os.replace(_graph_file(), quarantine_path)
-            except OSError:
-                quarantine_path = None
+            # Unreadable, not provably corrupt. Remember it so save() (the writer) can re-check under
+            # the lock and quarantine only if it stays unreadable AND unchanged.
+            self._load_error = exc
             warnings.warn(
-                f"KnowledgeGraph: could not load {_graph_file()} ({exc}). "
-                + (
-                    f"Quarantined the corrupt file to {quarantine_path}. "
-                    if quarantine_path
-                    else ""
-                )
-                + "Starting with an empty graph. Re-run `cognirepo index-repo` to rebuild.",
+                f"KnowledgeGraph: could not load {path} ({exc.reason}). The file was left untouched; "
+                "starting with an empty in-memory graph. A later write quarantines it only if it stays "
+                "unreadable; re-run `cognirepo index-repo` to rebuild.",
                 stacklevel=2,
             )
-            self.G = nx.DiGraph()
-            self._disk_stamp = None
+
+    def _resolve_load_error_locked(self) -> None:
+        """Writer-side gate, called by save() under store_lock (COGNIREPO-135, #307).
+
+        The in-memory fallback is empty; saving it over a file that was only *momentarily* unreadable
+        would destroy a good graph. So: readable now -> reload and rebase onto it; unreadable but
+        still changing -> raise; unreadable and unchanged -> quarantine (bytes kept in
+        ``graph.pkl.corrupt-<ts>``) and let the save proceed with the fresh state.
+        """
+        err = self._load_error
+        if err is None:
+            return
+        path = _graph_file()
+
+        def _readable() -> bool:
+            try:
+                self._read_graph_once(path)
+                return True
+            except StoreUnreadableError as locked_exc:
+                if locked_exc.locked:
+                    raise
+                return False
+            except Exception:  # pylint: disable=broad-except
+                return False        # pickle can raise nearly anything on bad bytes; quarantine re-checks stability
+
+        try:
+            if not os.path.exists(path) or _readable():
+                self._rebase()          # healed, or gone: pick up whatever is on disk now (clears the error)
+                return
+            if quarantine_if_stably_corrupt(path, _readable) is None:
+                raise err
+        except StoreUnreadableError as locked_exc:
+            if not locked_exc.locked:
+                raise
+            from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
+            self._lock(
+                f"{path} is encrypted and cannot be decrypted: "
+                f"{explain_key_failure(locked_exc.__cause__)} Refusing to overwrite it with an empty graph."
+            )
+            raise self._locked_error() from locked_exc
+        self._load_error = None
+        self._disk_stamp = None     # the file we were synced to is gone; nothing left to compare against
 
     def load(self) -> None:
         """Public alias for reloading the graph from disk."""
@@ -716,6 +775,9 @@ class KnowledgeGraph:
             from core.security.encryption import get_or_create_key  # pylint: disable=import-outside-toplevel
             enc_key = get_or_create_key(project_id)
         with store_lock():
+            self._resolve_load_error_locked()   # may rebase, quarantine, or raise: see its docstring
+            if self._locked:
+                raise self._locked_error()
             # Compare-and-swap: if graph.pkl / graph.journal changed since we last synced,
             # rebase onto the fresh state instead of overwriting it (COGNIREPO-139).
             if self._disk_stamp is not None and self._full_stamp() != self._disk_stamp:
