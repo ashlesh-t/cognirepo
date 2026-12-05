@@ -29,7 +29,7 @@ pip install cognirepo[languages]     # all supported languages
 | Go | `.go` | Stable | tree-sitter-go |
 | Rust | `.rs` | Stable | tree-sitter-rust |
 | Ruby | `.rb` | Stable | tree-sitter-ruby |
-| C / C++ | `.c` `.cpp` `.cc` `.h` | Stable | tree-sitter-cpp |
+| C++ | `.cpp` `.cc` `.h` `.hpp` | Stable | tree-sitter-cpp |
 | PHP | `.php` | Stable | tree-sitter-php |
 
 **Python is always available.** Even without `tree-sitter-python` installed, CogniRepo
@@ -56,6 +56,10 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
 `ast_index.json` reverse index (symbol name → list of `(file, line)` locations).
 
 ### Language-specific notes
+
+- **C++** — lookup finds free functions, inline methods, and out-of-line methods with a return
+  type by their unqualified name. It reports the line containing that name. Standalone
+  prototypes stay out of the index.
 
 - **C#** — constructors (instance and static) are FUNCTION symbols named `Order.constructor` and a
   finalizer is named as declared (`~Order`). A property whose accessors have bodies

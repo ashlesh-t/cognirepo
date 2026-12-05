@@ -20,6 +20,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import sys
 from unittest.mock import MagicMock
 
 import psutil
@@ -270,6 +271,17 @@ def isolated_cognirepo(tmp_path, monkeypatch):
         json.dump(config, f)
 
     yield tmp_path
+
+    # A SqliteGraph a test mutated without save()/close() holds an open transaction and a 5s idle-commit
+    # timer; left alone it fires during a later test in the same xdist worker (#342). Only touch the
+    # module if something imported it — don't pay for (or trigger) the import otherwise.
+    _sqlite_graph = sys.modules.get("data.graph.sqlite_graph")
+    if _sqlite_graph is not None:
+        for _g in list(_sqlite_graph._OPEN):  # pylint: disable=protected-access
+            try:
+                _g.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
 
 
 @pytest.fixture

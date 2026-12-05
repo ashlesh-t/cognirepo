@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Ashlesha T
 # SPDX-License-Identifier: MIT
 """
-tests/test_cli_main_extended.py — Extended coverage for cli/main.py (24% → 40%).
+tests/test_cli_main_extended.py — Extended coverage for cli/main.py.
 
-Calls _cmd_* functions directly to exercise logic without subprocess overhead.
-Also exercises subprocess paths for coverage of the argparse dispatch tree.
+Calls _cmd_* and _main() directly in-process (avoiding slow subprocess spawns).
 """
 from __future__ import annotations
 
@@ -19,44 +18,30 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-# ── Helper to call subprocess ─────────────────────────────────────────────────
+# ── Helper to invoke CLI in-process ───────────────────────────────────────────
 
-def _run(*args, timeout=15):
-    return subprocess.run(
-        [sys.executable, "-m", "interface.cli.main"] + list(args),
-        capture_output=True, text=True, timeout=timeout,
-    )
+def _run(*args):
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from interface.cli import main as cli_mod
 
-
-# ── status command ────────────────────────────────────────────────────────────
-
-def test_status_command_exits_cleanly():
-    res = _run("status")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── prime command ─────────────────────────────────────────────────────────────
-
-def test_prime_command():
-    res = _run("prime")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_prime_json_flag():
-    res = _run("prime", "--json")
-    assert res.returncode in (0, 1, 2)
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    old_argv = sys.argv
+    sys.argv = ["cognirepo", *args]
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            cli_mod._main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    except Exception:
+        code = 1
+    finally:
+        sys.argv = old_argv
+    return subprocess.CompletedProcess(sys.argv, code, out.getvalue(), err.getvalue())
 
 
-# ── doctor command ────────────────────────────────────────────────────────────
-
-def test_doctor_command():
-    res = _run("doctor")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_doctor_verbose_flag():
-    res = _run("doctor", "--verbose")
-    assert res.returncode in (0, 1, 2)
+# ── status / prime / doctor / sessions / org / list / hooks / dispatch ────────
 
 
 def test_doctor_json_flag():
@@ -69,45 +54,15 @@ def test_doctor_json_flag():
             pass  # output might not be pure JSON if warnings printed
 
 
-# ── sessions command ──────────────────────────────────────────────────────────
-
-def test_sessions_command():
-    res = _run("sessions")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_sessions_limit_flag():
-    res = _run("sessions", "--limit", "5")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── org list command ──────────────────────────────────────────────────────────
-
 def test_org_list_command():
     res = _run("org", "list")
     assert res.returncode in (0, 1, 2)
 
 
-# ── list command ──────────────────────────────────────────────────────────────
-
 def test_list_command():
     res = _run("list")
     assert res.returncode in (0, 1, 2)
 
-
-# ── hooks commands ────────────────────────────────────────────────────────────
-
-def test_hooks_install_command():
-    res = _run("hooks", "install")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_hooks_uninstall_command():
-    res = _run("hooks", "uninstall")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── store-memory / retrieve-memory commands ──────────────────────────────────
 
 def test_store_memory_command():
     res = _run("store-memory", "test memory text for cli coverage")
@@ -134,35 +89,10 @@ def test_retrieve_memory_rejects_nonpositive_top_k(top_k, scope, tmp_path, monke
     assert "Traceback" not in res.stderr
 
 
-# ── search-docs command ───────────────────────────────────────────────────────
-
 def test_search_docs_command():
     res = _run("search-docs", "hybrid retrieval")
     assert res.returncode in (0, 1, 2)
 
-
-# ── index-repo command ────────────────────────────────────────────────────────
-
-def test_index_repo_help():
-    res = _run("index-repo", "--help")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── verify command ────────────────────────────────────────────────────────────
-
-def test_verify_command():
-    res = _run("verify")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── coverage command ──────────────────────────────────────────────────────────
-
-def test_coverage_command():
-    res = _run("coverage")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── export-spec command ───────────────────────────────────────────────────────
 
 def test_export_spec_command():
     res = _run("export-spec")

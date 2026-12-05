@@ -110,6 +110,14 @@ def quarantine_if_stably_corrupt(
     time.sleep(settle)
     if _stat_key(path) != first or is_readable():
         return None  # it moved or healed under us: not corrupt, leave it alone
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError:
+        return None
+    if looks_encrypted(head):
+        # Intact ciphertext we cannot decrypt is locked, never corrupt (COGNIREPO-97).
+        return None
     dest = f"{path}.corrupt-{int(time.time())}"
     try:
         os.replace(path, dest)

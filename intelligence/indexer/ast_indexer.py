@@ -899,6 +899,26 @@ _PROPERTY_SYMBOL_BUILDERS = {
 }
 
 
+def _ts_cpp_function_name(node):
+    """Find the unqualified name in a C++ function definition's declarator."""
+    if node.child_by_field_name("type") is None:
+        # In particular, a constructor would otherwise share its class's graph ID.
+        return None
+
+    declarator = node.child_by_field_name("declarator")
+    while declarator is not None and not declarator.is_missing:
+        if declarator.type in ("identifier", "field_identifier", "operator_name"):
+            return declarator
+        if declarator.type in ("qualified_identifier", "template_function", "template_method"):
+            declarator = declarator.child_by_field_name("name")
+        elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
+            # These grammar nodes wrap the declarator without a named field.
+            declarator = next((child for child in declarator.named_children if not child.is_extra), None)
+        else:
+            declarator = declarator.child_by_field_name("declarator")
+    return None
+
+
 def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] | None" = None) -> None:
     """Walk a tree-sitter tree and append symbol dicts to *out*."""
     # `decorated_definition` wraps a decorator list + the actual function/class.
@@ -915,7 +935,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
     if prop_builder is not None:
         out.extend(prop_builder(node, source, lang))
     elif node.type in _TS_FUNCTION_TYPES or node.type in _TS_LANG_FUNCTION_TYPES.get(lang, ()):
-        name_node = node.child_by_field_name("name")
+        is_cpp_definition = lang == "cpp" and node.type == "function_definition"
+        name_node = _ts_cpp_function_name(node) if is_cpp_definition else node.child_by_field_name("name")
         if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
             # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
             # keyword token
@@ -947,6 +968,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 docstring=_ts_docstring(node, source, ext),
                 decorators=fn_decs,
                 dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
+                # A leading annotation macro can start the C++ definition above its name.
+                span=(name_node, node) if is_cpp_definition else None,
             ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
         name_node = node.child_by_field_name("name")

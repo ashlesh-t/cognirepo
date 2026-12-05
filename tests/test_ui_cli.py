@@ -11,6 +11,7 @@ import os
 import socket
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -197,6 +198,28 @@ class TestGracefulShutdown:
         assert not sess_file.exists(), "stale session token left on disk"
         audit = (tmp_path / "g" / "ui" / "audit.log").read_text()
         assert "server_start" in audit and "server_stop" in audit
+
+
+    def test_sigterm_right_after_session_written_is_graceful(self, tmp_path, monkeypatch):
+        """#343: a SIGTERM landing between write_session() and uvicorn's own handler install must
+        still be handled gracefully (no default-handler kill, no stale session, server_stop audited)."""
+        import os as _os
+        import signal
+        from interface.ui import server as ui_server
+        from core.config.paths import get_global_dir
+        gdir = Path(get_global_dir())  # conftest pins this to a per-test dir
+        real_write = ui_server.write_session
+
+        def write_then_sigterm(*args, **kwargs):
+            real_write(*args, **kwargs)
+            _os.kill(_os.getpid(), signal.SIGTERM)  # worst-case timing: right after readiness
+
+        monkeypatch.setattr(ui_server, "write_session", write_then_sigterm)
+        before = signal.getsignal(signal.SIGTERM)
+        assert ui_server.serve(str(tmp_path), port=0) == 0
+        assert signal.getsignal(signal.SIGTERM) is before, "handler not restored"
+        assert not (gdir / "ui" / "session.json").exists()
+        assert "server_stop" in (gdir / "ui" / "audit.log").read_text()
 
 
 def test_run_ui_points_at_the_extra_when_deps_missing(monkeypatch, capsys):

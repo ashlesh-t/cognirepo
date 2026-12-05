@@ -34,6 +34,9 @@ Call this **before reading any source file**.
 `status` is always one of: `"ok"` | `"no_confident_match"` | `"index_empty"`.
 When `status == "no_confident_match"` the response also includes `"best_score"` and `"suggestion"`.
 
+> **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
+
+
 **`delegation_hints`** (optional, COGNIREPO-502): present only when the packed code hits span
 ≥2 structurally-independent groups — no `IMPORTS`/`CALLS`/`CALLED_BY`/`DEFINED_IN` path between
 them (per-hit `component_id`, computed in `intelligence/retrieval/hybrid.py`, COGNIREPO-501).
@@ -174,6 +177,7 @@ Full-text search across all `.md` documentation files with snippets.
   }
 ]
 ```
+> **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
 ---
 

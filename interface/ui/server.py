@@ -32,10 +32,18 @@ def _make_server_class():
         process before our ``finally`` runs — leaving a stale token file and no audit record.
         Take over SIGINT/SIGTERM: just request a graceful exit and let ``serve()`` clean up."""
 
+        _signal_depth = 0
+
         @contextlib.contextmanager
         def capture_signals(self):  # type: ignore[override]
-            if threading.current_thread() is not threading.main_thread():
-                yield
+            """Re-entrant: ``serve()`` enters it before exposing ``session.json``/the port, and uvicorn
+            enters it again inside ``serve()``. Only the outermost entry installs/restores handlers."""
+            if threading.current_thread() is not threading.main_thread() or self._signal_depth:
+                self._signal_depth += 1
+                try:
+                    yield
+                finally:
+                    self._signal_depth -= 1
                 return
             previous = {}
 
@@ -44,9 +52,11 @@ def _make_server_class():
 
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, _graceful)
+            self._signal_depth = 1
             try:
                 yield
             finally:
+                self._signal_depth = 0
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
 
@@ -111,11 +121,14 @@ def serve(repo_root: str, host: str = "127.0.0.1", port: int | None = None, unsa
         print(f"cognirepo ui: cannot start: {exc}", file=sys.stderr)
         return 1
     pid = os.getpid()
-    write_session(built.token, built.host, built.port, pid, os.path.abspath(repo_root))
-    built.audit.log("server_start", host=built.host, port=built.port, repo=os.path.abspath(repo_root),
-                    unsafe_bind=unsafe_bind, pid=pid)
     try:
-        built.server.run(sockets=[built.sock])
+        # Handlers go in BEFORE session.json/the listening port are observable (#343): a SIGTERM that
+        # lands right after readiness must set should_exit, not hit the default handler and skip cleanup.
+        with built.server.capture_signals():
+            write_session(built.token, built.host, built.port, pid, os.path.abspath(repo_root))
+            built.audit.log("server_start", host=built.host, port=built.port, repo=os.path.abspath(repo_root),
+                            unsafe_bind=unsafe_bind, pid=pid)
+            built.server.run(sockets=[built.sock])
     finally:
         built.audit.log("server_stop", pid=pid)
         clear_session(only_pid=pid)

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from unittest import mock
 
 import pytest
 
@@ -359,14 +360,119 @@ class TestSharedDatabase:
         a.save()
         assert b.successors("x") == ["y", "z"]
 
-    def test_corrupt_database_is_quarantined_and_a_fresh_one_started(self, use):
+    def test_loading_a_corrupt_database_leaves_it_untouched(self, use):
         use("sqlite")
         path = _store() / "graph" / "graph.sqlite"
-        path.write_bytes(b"this is not a database" * 100)
-        with pytest.warns(UserWarning, match="Quarantined"):
+        garbage = b"this is not a database" * 100
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
             g = KnowledgeGraph()
+        assert isinstance(g, SqliteGraph)
         assert g.node_count() == 0
-        assert list(path.parent.glob("graph.sqlite.corrupt-*"))
+        assert g.reload_if_changed() is False
+        assert path.read_bytes() == garbage
+        assert not list(path.parent.glob("graph.sqlite.corrupt-*"))
+        g.close()
+
+    def test_save_quarantines_a_stably_corrupt_database_then_writes(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        garbage = b"this is not a database" * 100
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("fresh", NodeType.CONCEPT)
+        with mock.patch("core.config.safe_read.time.sleep"):
+            g.save()
+        quarantined = list(path.parent.glob("graph.sqlite.corrupt-*"))
+        assert len(quarantined) == 1
+        assert quarantined[0].read_bytes() == garbage
+        g.close()
+        reopened = KnowledgeGraph()
+        assert reopened.node_exists("fresh")
+        reopened.close()
+
+    def test_save_refuses_when_corrupt_database_is_still_changing(self, use):
+        from core.config.safe_read import StoreUnreadableError
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        garbage = b"partial sqlite" * 20
+        path.write_bytes(garbage)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("fresh", NodeType.CONCEPT)
+        with mock.patch("data.graph.sqlite_graph.quarantine_if_stably_corrupt", return_value=None):
+            with pytest.raises(StoreUnreadableError):
+                g.save()
+        assert path.read_bytes() == garbage
+        g.close()
+
+    def test_save_reopens_a_database_that_healed(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            reader = KnowledgeGraph()
+        path.unlink()
+        writer = KnowledgeGraph()
+        writer.add_node("from-writer", NodeType.CONCEPT)
+        writer.save()
+        writer.close()
+
+        reader.add_node("from-reader", NodeType.CONCEPT)
+        reader.save()
+        reader.close()
+
+        assert not list(path.parent.glob("graph.sqlite.corrupt-*"))
+        final = KnowledgeGraph()
+        assert final.node_exists("from-writer")
+        assert final.node_exists("from-reader")
+        final.close()
+
+    def test_failed_replay_rolls_back_and_keeps_degraded_state(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("a", NodeType.CONCEPT)
+        g.add_node("b", NodeType.CONCEPT)
+        calls = {"n": 0}
+        real_write = g._write
+
+        def flaky(op, pre):
+            calls["n"] += 1
+            if calls["n"] == 2:         # first replayed op lands, the second fails
+                raise RuntimeError("boom")
+            return real_write(op, pre)
+
+        with mock.patch("core.config.safe_read.time.sleep"), mock.patch.object(g, "_write", flaky):
+            with pytest.raises(RuntimeError, match="boom"):
+                g.save()
+        # Nothing half-applied, still degraded, buffered writes retained for the next save().
+        assert g._load_error is not None
+        assert len(g._fallback_ops) == 2
+        assert g.node_exists("a") and g.node_exists("b")
+        with mock.patch("core.config.safe_read.time.sleep"):
+            g.save()
+        g.close()
+        final = KnowledgeGraph()
+        assert final.node_exists("a") and final.node_exists("b")
+        final.close()
+
+    def test_degraded_write_buffer_is_capped(self, use):
+        from core.config.safe_read import StoreUnreadableError
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        with mock.patch("data.graph.sqlite_graph._FALLBACK_OPS_CAP", 2):
+            g.add_node("n1", NodeType.CONCEPT)
+            g.add_node("n2", NodeType.CONCEPT)
+            with pytest.raises(StoreUnreadableError):
+                g.add_node("n3", NodeType.CONCEPT)
+        g.close()
 
     def test_a_newer_schema_is_refused_not_downgraded(self, use):
         use("sqlite")
@@ -439,6 +545,48 @@ class TestIndexRun:
         assert [e["graph_seq"] for e in batches] == [1]
         assert [op["op"] for op in batches[0]["ops"]] == ["add_edge", "update_node", "del_node"]
         assert graph_seq.read(store) == 1
+
+
+class TestIdleCommitPublishesToItsOwnStore:
+    """#342: the idle-commit timer runs on a thread with no ``_repo_ctx()``, so ``graph.delta`` /
+    ``graph.seq`` must go to the store the graph was opened against, not the context's store then."""
+
+    def _two_stores(self, tmp_path):
+        s1, s2 = tmp_path / "one" / ".cognirepo", tmp_path / "two" / ".cognirepo"
+        for s in (s1, s2):
+            (s / "graph").mkdir(parents=True)
+        return s1, s2
+
+    def test_delayed_idle_commit_does_not_leak_into_the_current_store(self, use, monkeypatch, tmp_path):
+        from core import events
+        monkeypatch.setattr(sg, "IDLE_COMMIT_SECS", 0.2)
+        s1, s2 = self._two_stores(tmp_path)
+        use("sqlite")
+        set_cognirepo_dir(str(s1))
+        g = KnowledgeGraph()
+        g.add_edge("a", "b", EdgeType.CALLS)             # arms the idle timer; never saved or closed here
+        set_cognirepo_dir(str(s2))                       # the context moves on before the timer fires
+        deadline = time.monotonic() + 5
+        while graph_seq.read(str(s1)) == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        try:
+            assert graph_seq.read(str(s1)) == 1, "idle commit must publish into the graph's own store"
+            assert [e["ops"][0]["op"] for e in events.read_since(str(s1), 0, 100)
+                    if e["type"] == "graph.delta"] == ["add_edge"]
+            assert graph_seq.read(str(s2)) == 0
+            assert not [e for e in events.read_since(str(s2), 0, 100) if e["type"] == "graph.delta"]
+        finally:
+            g.close()
+
+    def test_close_in_another_context_publishes_to_the_graphs_own_store(self, use, tmp_path):
+        s1, s2 = self._two_stores(tmp_path)
+        use("sqlite")
+        set_cognirepo_dir(str(s1))
+        g = KnowledgeGraph()
+        g.add_edge("a", "b", EdgeType.CALLS)
+        set_cognirepo_dir(str(s2))
+        g.close()
+        assert graph_seq.read(str(s1)) == 1 and graph_seq.read(str(s2)) == 0
 
 
 class TestBoundedSearches:
