@@ -31,12 +31,13 @@ GRPC_PORT_FALLBACK = 50051
 
 
 def _load_manifest() -> list[dict]:
-    # Always regenerate manifest.json from the live @mcp.tool() registry first —
-    # it is the single source of truth; this keeps a stale-but-present manifest
-    # from silently exporting outdated tool specs.
+    # Build the manifest from the live @mcp.tool() registry — it is the single
+    # source of truth; this keeps a stale-but-present manifest from silently
+    # exporting outdated tool specs. Built in memory: nothing is written into
+    # the package directory (an install dir may be read-only).
     try:
-        from interface.server.mcp_server import _write_manifest  # pylint: disable=import-outside-toplevel
-        _write_manifest()
+        from interface.server.mcp_server import _build_manifest  # pylint: disable=import-outside-toplevel
+        return _build_manifest().get("tools", [])
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[openai_spec] could not regenerate manifest: {exc}", file=sys.stderr)
         if not os.path.exists(MANIFEST_PATH):
