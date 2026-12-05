@@ -432,7 +432,7 @@ class KnowledgeGraph:
                     raise
                 return False
             except Exception:  # pylint: disable=broad-except
-                return False
+                return False        # pickle can raise nearly anything on bad bytes; quarantine re-checks stability
 
         try:
             if not os.path.exists(path) or _readable():
@@ -451,7 +451,6 @@ class KnowledgeGraph:
             raise self._locked_error() from locked_exc
         self._load_error = None
         self._disk_stamp = None     # the file we were synced to is gone; nothing left to compare against
-
 
     def load(self) -> None:
         """Public alias for reloading the graph from disk."""

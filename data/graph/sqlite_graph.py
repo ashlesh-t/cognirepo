@@ -53,6 +53,8 @@ from data.graph.knowledge_graph import (
 )
 
 SCHEMA_VERSION = 1
+#: writes buffered for replay while serving the in-memory fallback of an unreadable database (#307)
+_FALLBACK_OPS_CAP = 200_000
 #: adjacency lists kept in memory per direction (ADR 002 §4)
 ADJACENCY_CACHE = 10_000
 #: bounds for path / hop searches; past them the answer is "not connected"
@@ -285,6 +287,7 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         """Writer-side gate: quarantine a corrupt graph.sqlite only if it stays unreadable and unchanged."""
         if self._load_error is None:
             return
+        # Lock order: self._rlock (held by callers) -> store_lock(). Nothing takes them the other way round.
         with store_lock():
             err = self._load_error
             if err is None:
@@ -323,6 +326,7 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
 
             mem = self._conn
             pending_ops = list(self._fallback_ops)
+            saved_deltas = (list(self._deltas), self._delta_count, self._delta_overflow)
             self._conn = None
             self._in_tx = False
             try:
@@ -330,16 +334,33 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             except BaseException:
                 self._conn = mem
                 raise
+            disk = self._conn
             self._load_error = None
             self._fallback_ops = []
+            try:
+                # Replay the degraded-mode writes onto the real database in ONE transaction: all of them
+                # land or none do, and a failure leaves the degraded state intact for the next save().
+                for op in pending_ops:
+                    self._do(op)
+            except BaseException:
+                try:
+                    if self._in_tx:
+                        disk.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                disk.close()
+                self._conn = mem
+                self._in_tx = False
+                self._load_error = err
+                self._fallback_ops = pending_ops
+                self._deltas, self._delta_count, self._delta_overflow = saved_deltas
+                raise
             self._data_version = self._pragma("data_version")
             self._disk_stamp = self._sqlite_stamp()
             for cache in self._adj.values():
                 cache.clear()
             if mem is not None:
                 mem.close()
-            for op in pending_ops:
-                self._do(op)
 
     def close(self) -> None:
         """Commit what is pending and release the connection and any writer lease."""
@@ -573,6 +594,9 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             self._begin()                       # before reading: nobody can change the row between read and write
             pre = self._pre(op)
             if self._load_error is not None:
+                if len(self._fallback_ops) >= _FALLBACK_OPS_CAP:
+                    # The real database is still unreadable; refuse rather than buffer without bound.
+                    raise self._load_error
                 self._write(op, pre)
                 self._fallback_ops.append(op)
                 self._last_activity = time.monotonic()

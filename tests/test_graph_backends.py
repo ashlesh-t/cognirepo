@@ -429,6 +429,51 @@ class TestSharedDatabase:
         assert final.node_exists("from-reader")
         final.close()
 
+    def test_failed_replay_rolls_back_and_keeps_degraded_state(self, use):
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        g.add_node("a", NodeType.CONCEPT)
+        g.add_node("b", NodeType.CONCEPT)
+        calls = {"n": 0}
+        real_write = g._write
+
+        def flaky(op, pre):
+            calls["n"] += 1
+            if calls["n"] == 2:         # first replayed op lands, the second fails
+                raise RuntimeError("boom")
+            return real_write(op, pre)
+
+        with mock.patch("core.config.safe_read.time.sleep"), mock.patch.object(g, "_write", flaky):
+            with pytest.raises(RuntimeError, match="boom"):
+                g.save()
+        # Nothing half-applied, still degraded, buffered writes retained for the next save().
+        assert g._load_error is not None
+        assert len(g._fallback_ops) == 2
+        assert g.node_exists("a") and g.node_exists("b")
+        with mock.patch("core.config.safe_read.time.sleep"):
+            g.save()
+        g.close()
+        final = KnowledgeGraph()
+        assert final.node_exists("a") and final.node_exists("b")
+        final.close()
+
+    def test_degraded_write_buffer_is_capped(self, use):
+        from core.config.safe_read import StoreUnreadableError
+        use("sqlite")
+        path = _store() / "graph" / "graph.sqlite"
+        path.write_bytes(b"torn" * 100)
+        with mock.patch("core.config.safe_read.time.sleep"), pytest.warns(UserWarning, match="left untouched"):
+            g = KnowledgeGraph()
+        with mock.patch("data.graph.sqlite_graph._FALLBACK_OPS_CAP", 2):
+            g.add_node("n1", NodeType.CONCEPT)
+            g.add_node("n2", NodeType.CONCEPT)
+            with pytest.raises(StoreUnreadableError):
+                g.add_node("n3", NodeType.CONCEPT)
+        g.close()
+
     def test_a_newer_schema_is_refused_not_downgraded(self, use):
         use("sqlite")
         g = KnowledgeGraph()
