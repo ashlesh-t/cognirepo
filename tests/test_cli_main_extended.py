@@ -408,3 +408,34 @@ def test_init_unwritable_home_prints_path_without_traceback(tmp_path, monkeypatc
     err = capsys.readouterr().err
     assert "permission denied" in err and str(home) in err
     assert not (repo / ".cognirepo").exists()
+
+
+# ── lookup-symbol: not-found message names the next command (COG-35) ─────────
+
+class TestLookupSymbolNotFoundHint:
+    """COG-35: a bare "No definition found" read like a confirmed absence."""
+
+    def test_not_found_names_index_repo_command(self, monkeypatch):
+        """The not-found line names the next command; exit code stays 0."""
+        import interface.server.mcp_server as srv
+
+        def _empty_lookup(name, include_org=False, repo_path=None):  # pylint: disable=unused-argument
+            return []                                          # symbol in a new, unindexed file
+
+        monkeypatch.setattr(srv, "lookup_symbol", _empty_lookup)
+        res = _run("lookup-symbol", "newfn")
+        assert res.returncode == 0
+        assert "No definition found" in res.stdout
+        assert "'newfn'" in res.stdout
+        assert "cognirepo index-repo ." in res.stdout
+
+    def test_not_found_no_extra_tip_line(self, monkeypatch):
+        """The hint lives in the not-found line — no separate cold-start tip follows it."""
+        import interface.cli.main as cli_mod
+
+        called = []
+        monkeypatch.setattr(cli_mod, "_maybe_tip_index_repo", lambda: called.append(1))
+        res = _run("lookup-symbol", "missing_symbol")
+        assert res.returncode == 0
+        assert not called
+        assert res.stdout.count("\n") == 1          # a single line of output
