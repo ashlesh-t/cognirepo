@@ -279,8 +279,6 @@ class TestManifestFormat:
             assert "description" in tool
 
     def test_openai_spec_export(self, tmp_path):
-        # MANIFEST_PATH is resolved from openai_spec.py's own location, not CWD,
-        # so this works regardless of pytest's isolated tmp_path CWD.
         from interface.adapters.openai_spec import export
         paths = export(out_dir=str(tmp_path))
         assert os.path.exists(paths["openai_tools"])
@@ -288,6 +286,25 @@ class TestManifestFormat:
             tools = json.load(f)
         assert isinstance(tools, list)
         assert all(t["type"] == "function" for t in tools)
+
+    def test_openai_spec_export_default_writes_to_cwd_not_package(self, tmp_path, monkeypatch):
+        from interface.adapters import openai_spec
+        pkg_adapters = os.path.dirname(os.path.abspath(openai_spec.__file__))
+        pkg_manifest = os.path.abspath(openai_spec.MANIFEST_PATH)
+        before_tools_mtime = os.path.getmtime(os.path.join(pkg_adapters, "openai_tools.json")) if os.path.exists(os.path.join(pkg_adapters, "openai_tools.json")) else None
+        before_manifest_mtime = os.path.getmtime(pkg_manifest) if os.path.exists(pkg_manifest) else None
+
+        monkeypatch.chdir(tmp_path)
+        paths = openai_spec.export()
+        expected_dir = os.path.join(str(tmp_path), "adapters")
+        assert os.path.dirname(paths["openai_tools"]) == expected_dir
+        assert os.path.dirname(paths["cursor_mcp_config"]) == expected_dir
+        assert os.path.exists(paths["openai_tools"])
+        assert os.path.exists(paths["cursor_mcp_config"])
+        if before_tools_mtime is not None:
+            assert os.path.getmtime(os.path.join(pkg_adapters, "openai_tools.json")) == before_tools_mtime
+        if before_manifest_mtime is not None:
+            assert os.path.getmtime(pkg_manifest) == before_manifest_mtime
 
 
 class TestCavemanSuggestion:

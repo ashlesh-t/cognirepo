@@ -13,9 +13,9 @@ Reads server/manifest.json and writes two files:
 
 Usage
 -----
-    python -m adapters.openai_spec             # writes to adapters/
-    python -m adapters.openai_spec --out-dir . # custom output dir
-    from adapters.openai_spec import export    # programmatic
+    python -m interface.adapters.openai_spec             # writes to ./adapters/
+    python -m interface.adapters.openai_spec --out-dir . # custom output dir
+    from interface.adapters.openai_spec import export    # programmatic
 """
 from __future__ import annotations
 
@@ -25,24 +25,23 @@ import os
 import sys
 
 MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "manifest.json")
-DEFAULT_OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_OUT_DIR = "adapters"
 API_URL_FALLBACK = "http://localhost:8080"
 GRPC_PORT_FALLBACK = 50051
 
 
 def _load_manifest() -> list[dict]:
-    # Always regenerate manifest.json from the live @mcp.tool() registry first —
-    # it is the single source of truth; this keeps a stale-but-present manifest
-    # from silently exporting outdated tool specs.
+    # Prefer the live @mcp.tool() registry in memory so running export-spec
+    # never writes into the installed package directory.
     try:
-        from interface.server.mcp_server import _write_manifest  # pylint: disable=import-outside-toplevel
-        _write_manifest()
+        from interface.server.mcp_server import _build_manifest  # pylint: disable=import-outside-toplevel
+        data = _build_manifest()
     except Exception as exc:  # pylint: disable=broad-except
-        print(f"[openai_spec] could not regenerate manifest: {exc}", file=sys.stderr)
+        print(f"[openai_spec] could not build live manifest: {exc}", file=sys.stderr)
         if not os.path.exists(MANIFEST_PATH):
             return []
-    with open(MANIFEST_PATH, encoding="utf-8") as f:
-        data = json.load(f)
+        with open(MANIFEST_PATH, encoding="utf-8") as f:
+            data = json.load(f)
     return data.get("tools", [])
 
 
@@ -93,11 +92,13 @@ def _to_cursor_mcp_config(api_url: str, tools: list[dict]) -> dict:
     }
 
 
-def export(out_dir: str = DEFAULT_OUT_DIR) -> dict[str, str]:
+def export(out_dir: str | None = None) -> dict[str, str]:
     """
-    Export both JSON files.  Returns dict of {filename: path}.
+    Export both JSON files into ``out_dir`` (default: ``<cwd>/adapters``).
+    Returns dict of {filename: path}.
     """
-    os.makedirs(out_dir, exist_ok=True)
+    target_dir = os.path.abspath(out_dir) if out_dir is not None else os.path.join(os.getcwd(), DEFAULT_OUT_DIR)
+    os.makedirs(target_dir, exist_ok=True)
     cfg = _load_config()
     api_url = cfg.get("api_url", API_URL_FALLBACK)
 
@@ -108,13 +109,13 @@ def export(out_dir: str = DEFAULT_OUT_DIR) -> dict[str, str]:
 
     # ── openai_tools.json ─────────────────────────────────────────────────────
     openai_tools = [_to_openai_tool(e) for e in manifest]
-    tools_path = os.path.join(out_dir, "openai_tools.json")
+    tools_path = os.path.join(target_dir, "openai_tools.json")
     with open(tools_path, "w", encoding="utf-8") as f:
         json.dump(openai_tools, f, indent=2)
 
     # ── cursor_mcp_config.json ────────────────────────────────────────────────
     cursor_cfg = _to_cursor_mcp_config(api_url, openai_tools)
-    cursor_path = os.path.join(out_dir, "cursor_mcp_config.json")
+    cursor_path = os.path.join(target_dir, "cursor_mcp_config.json")
     with open(cursor_path, "w", encoding="utf-8") as f:
         json.dump(cursor_cfg, f, indent=2)
 
@@ -125,7 +126,7 @@ def export(out_dir: str = DEFAULT_OUT_DIR) -> dict[str, str]:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export CogniRepo tool specs")
-    parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
+    parser.add_argument("--out-dir", default=None)
     args = parser.parse_args()
     paths = export(out_dir=args.out_dir)
     if paths:
