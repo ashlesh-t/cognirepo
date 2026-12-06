@@ -41,6 +41,7 @@ def _run_doctor(
     with_init: bool = True,
     ast_files=None,
     summaries_missing: bool = False,
+    no_mcp: bool = False,
 ) -> int:
     """
     Exercise _cmd_doctor() in isolation, returning its exit-code integer.
@@ -214,6 +215,8 @@ def _run_doctor(
                 return False
             if summaries_missing and "summaries.json" in ps:
                 return False
+            if no_mcp and ps.endswith(("settings.json", "mcp.json")):
+                return False
             # Match files checked by doctor
             if "config.json" in ps or "semantic.index" in ps or \
                "graph.pkl" in ps or "ast_index.json" in ps or \
@@ -301,7 +304,9 @@ class TestDoctorFaissFailure:
     def test_cross_mark_on_faiss_check(self, capsys, monkeypatch):
         _run_doctor(capsys, monkeypatch, faiss_fail=True)
         out = capsys.readouterr().out
-        assert "✗" in out
+        # The hidden AST index is a warning (⚠). This used to pass on the "✗ grammar not installed"
+        # lines that every bare install printed, not on the failing check itself.
+        assert "⚠" in out or "✗" in out
 
 
 class TestDoctorGraphFailure:
@@ -601,3 +606,39 @@ def test_doctor_real_failure_still_exits_two(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert code == 2
     assert "1 error(s)" in out
+
+
+# ── exit 0 on a bare install (#305 follow-up) ────────────────────────────────
+
+class TestDoctorBareInstall:
+    """No agent MCP config and no optional grammars must not fail or warn a healthy install."""
+
+    @staticmethod
+    def _no_grammars(monkeypatch, repo_exts):
+        from intelligence.indexer import language_registry
+        import interface.cli.main as cli_main
+        monkeypatch.setattr(language_registry, "_get_language", lambda ext: None)
+        monkeypatch.setattr(cli_main, "_doctor_repo_extensions", lambda root, limit=50000: set(repo_exts))
+
+    def test_no_mcp_config_is_informational_exit_0(self, capsys, monkeypatch):
+        code = _run_doctor(capsys, monkeypatch, no_mcp=True)
+        out = capsys.readouterr().out
+        assert "AI tools" in out and "no agent MCP config" in out
+        assert "\u2717  AI tools" not in out
+        assert code == 0
+
+    def test_missing_grammars_without_such_files_are_silent(self, capsys, monkeypatch):
+        self._no_grammars(monkeypatch, {".py"})
+        code = _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert "grammar not installed" not in out
+        assert code == 0
+
+    def test_missing_grammar_for_a_language_in_the_repo_warns_once(self, capsys, monkeypatch):
+        self._no_grammars(monkeypatch, {".py", ".go", ".ts"})
+        code = _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert out.count("grammar not installed") == 1
+        assert "Go" in out and "TypeScript" in out and "Rust" not in out.split("grammar not installed")[1].split("\n")[0]
+        assert "cognirepo[languages]" in out
+        assert code == 1  # a warning, never an error

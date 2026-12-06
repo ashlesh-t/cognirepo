@@ -23,6 +23,11 @@ dependencies = [
     # core
     "faiss-cpu==1.13.2",
     "numpy==2.4.4",
+    # Default semantic-memory backend (storage.vector_backend = "chroma", the value `init` writes
+    # and the fallback when the key is absent). Must be declared here: requirements.txt is not
+    # installed with the wheel, so a plain `pip install cognirepo` failed `doctor` (#305).
+    # Keep the pin in step with requirements.txt.
+    "chromadb==1.5.9",
     # ONNX-based embeddings — no PyTorch/CUDA. ~50 MB install vs ~2 GB.
     # Same model (all-MiniLM-L6-v2, dim=384) as before.
     "fastembed>=0.3.6",

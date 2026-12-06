@@ -955,12 +955,23 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _missing_langs.append((_lang_name, _pkg_hints.get(_ext, "")))
 
         _ok(f"Language support — indexable: {', '.join(_supported_langs)}")
-        for _mlang, _mpkg in _missing_langs:
-            _fail(
-                f"Language support — {_mlang}: grammar not installed",
-                f"Run: pip install {_mpkg}" if _mpkg else "",
+        # A missing grammar is only a problem when this repo has files in that language: a
+        # Python-only project needs none of them, so it must not be warned about all eleven.
+        _ext_by_lang = dict(_lang_checks)
+        _repo_exts = _doctor_repo_extensions(os.getcwd()) if _missing_langs else set()
+        _needed = [(n, p) for n, p in _missing_langs if _ext_by_lang[n] in _repo_exts]
+        _unneeded = [n for n, _p in _missing_langs if _ext_by_lang[n] not in _repo_exts]
+        if _needed:
+            _warn(
+                "Language support — grammar not installed for "
+                + ", ".join(n for n, _p in _needed)
+                + " (files of these languages in this repo are not indexed)",
+                "Run: pip install 'cognirepo[languages]'  (or only: pip install "
+                + " ".join(p for _n, p in _needed if p) + ")",
             )
-            # optional grammars are warnings, not hard failures
+        if _unneeded and verbose:
+            print(f"  \u25cb  Language support — no grammar for {', '.join(_unneeded)} "
+                  "(no such files in this repo)")
     except Exception as exc:  # pylint: disable=broad-except
         _ok(f"Language support — Python (built-in) [{exc}]")
 
@@ -1528,8 +1539,16 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             print(f"  ○  {_tool_name} — not configured (run: cognirepo init)")
 
     if not _any_tool_configured:
-        _fail("AI tools — no MCP configs found", "Run: cognirepo init (select your AI tools)")
-        issues += 1
+        # Informational only: CogniRepo is fully usable from the CLI without an agent, and a
+        # missing config is not a fault in the install (#305 follow-up).
+        _results.append({
+            "status": "info",
+            "message": "AI tools — no agent MCP config in this repo",
+            "hint": "Optional: run cognirepo init and select your AI tools to wire one up",
+        })
+        if not as_json:
+            print("  \u25cb  AI tools \u2014 no agent MCP config in this repo "
+                  "(optional; run: cognirepo init to add one)")
 
     # ── Optional verbose extras ───────────────────────────────────────────────
     if verbose:
@@ -1578,6 +1597,26 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     if warnings > 0:
         return 1
     return 0
+
+
+def _doctor_repo_extensions(root: str, limit: int = 50000) -> "set[str]":
+    """File extensions present in the repo at *root* (lower-case, with the dot).
+
+    Tracked files from git when available (same source the indexer uses), else a bounded walk that
+    prunes the usual dependency/VCS directories. Used by ``doctor`` to warn only about grammars the
+    repo actually needs.
+    """
+    from intelligence.indexer.ast_indexer import _git_tracked_files  # pylint: disable=import-outside-toplevel
+    paths = _git_tracked_files(root)
+    if paths is None:
+        paths = set()
+        _prune = {".git", ".cognirepo", "node_modules", "venv", ".venv", "__pycache__", "dist", "build"}
+        for _dp, _dn, _fn in os.walk(root):
+            _dn[:] = [d for d in _dn if d not in _prune]
+            paths.update(_fn)
+            if len(paths) >= limit:
+                break
+    return {os.path.splitext(p)[1].lower() for p in paths if os.path.splitext(p)[1]}
 
 
 def _cmd_status() -> None:

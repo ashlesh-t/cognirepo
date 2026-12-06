@@ -142,4 +142,6 @@ once symbols are extracted.
 cognirepo doctor --verbose
 # Shows: Language support — Python, JS, TS, Java, C#, Go, Rust, Ruby, C++, Swift, Kotlin, PHP
 # (or only "Python (built-in)" if cognirepo[languages] not installed)
+# A missing grammar is a warning only when the repo has files in that language (doctor exits 1);
+# otherwise it is listed under -v and does not affect the exit code.
 ```

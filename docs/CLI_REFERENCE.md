@@ -151,6 +151,8 @@ cognirepo doctor [OPTIONS]
 | `--json` | `False` | Output the diagnostics as JSON (machine-readable); combine with `--resources` for the resource report |
 | `--resources` | `False` | Instead of the health checks, print where memory and disk go: every cognirepo process (resident memory, age, repo, stale flag), the size of each `.cognirepo/` subdirectory with its largest files, and set-aside/left-over files (quarantines, `.stale`, scratch). Read-only; add `--json` for scripts. See [RESOURCES.md](RESOURCES.md) |
 
+**Exit code:** `0` healthy, `1` warnings only, `2` any error. A clean `pip install cognirepo`, `init` and `index-repo` exits `0`. Two things never count: no agent MCP config in the repo (shown as `○ AI tools`, since CogniRepo works from the CLI without one) and a missing tree-sitter grammar for a language the repo has no files in. A missing grammar for a language the repo *does* have is one warning (exit `1`) naming those languages, with `pip install 'cognirepo[languages]'`; `-v` also lists the grammars that are absent but unused.
+
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
