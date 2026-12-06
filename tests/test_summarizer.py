@@ -79,3 +79,70 @@ def test_run_full_summarization(isolated_cognirepo, tmp_path):  # pylint: disabl
             with open(save_path, "r") as f:
                 saved_data = json.load(f)
                 assert "repo" in saved_data
+
+def test_summarize_embed_only_respects_scope(isolated_cognirepo, tmp_path, monkeypatch, capsys):
+    import sys
+    from interface.cli import main as cli_main
+
+    scoped_dir = tmp_path / "pkg" / "sub"
+    other_dir = tmp_path / "pkg" / "other"
+    scoped_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+
+    cognirepo_index = tmp_path / ".cognirepo" / "index"
+    cognirepo_index.mkdir(parents=True, exist_ok=True)
+    summaries_payload = {
+        "repo": "test",
+        "directories": {},
+        "files": {},
+        "_structured": {
+            "files": {
+                "pkg/sub/a.py": {"path": "pkg/sub/a.py", "purpose": "Sub A", "classes": [], "functions": ["fn_a"]},
+                "pkg/other/b.py": {"path": "pkg/other/b.py", "purpose": "Other B", "classes": [], "functions": ["fn_b"]},
+            },
+            "directories": {},
+        },
+    }
+    (cognirepo_index / "summaries.json").write_text(json.dumps(summaries_payload), encoding="utf-8")
+
+    embedded_batches: list[dict] = []
+
+    def fake_embed_summaries(self, indexer, file_summaries):
+        embedded_batches.append(dict(file_summaries))
+
+    mock_indexer = MagicMock()
+    mock_indexer.load = MagicMock()
+    mock_indexer.save = MagicMock()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(SummarizationEngine, "_embed_summaries", fake_embed_summaries)
+    monkeypatch.setattr("intelligence.indexer.ast_indexer.ASTIndexer", lambda graph=None: mock_indexer)
+    monkeypatch.setattr("data.graph.knowledge_graph.KnowledgeGraph", lambda: MagicMock())
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--embed-only", "--scope", "pkg/sub"])
+
+    cli_main.main()
+
+    assert len(embedded_batches) == 1
+    assert list(embedded_batches[0].keys()) == ["pkg/sub/a.py"]
+    assert "pkg/other/b.py" not in embedded_batches[0]
+    out = capsys.readouterr().out
+    assert "1 files" in out
+
+
+def test_summarize_nonexistent_scope_exits_nonzero(isolated_cognirepo, tmp_path, monkeypatch, capsys):
+    import sys
+    from interface.cli import main as cli_main
+
+    monkeypatch.chdir(tmp_path)
+
+    for extra_args in ([], ["--embed-only"]):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["cognirepo", "summarize", "--scope", "does/not/exist", *extra_args],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main.main()
+        assert exc_info.value.code != 0
+        err = capsys.readouterr().err.lower()
+        assert "does not exist" in err or "scope" in err

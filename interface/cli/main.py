@@ -5304,25 +5304,47 @@ def _main():
         sys.exit(_cmd_verify_index(verbose=args.verbose))
 
     if args.command == "summarize":
-        from intelligence.indexer.summarizer import SummarizationEngine  # pylint: disable=import-outside-toplevel
+        from intelligence.indexer.summarizer import (  # pylint: disable=import-outside-toplevel
+            SummarizationEngine,
+            _normalize_scope_prefix,
+        )
         from interface.tools.bg_progress import TaskProgress, launch_progress_ui  # pylint: disable=import-outside-toplevel
+
         engine = SummarizationEngine(
             progress_factory=TaskProgress, launch_progress_ui_fn=launch_progress_ui,
         )
         scope = getattr(args, "scope", None)
         embed_only = getattr(args, "embed_only", False)
+
+        if scope is not None:
+            norm_scope = scope.replace("\\", "/").strip("/")
+            scope_dir = os.path.join(engine.project_root, *norm_scope.split("/")) if norm_scope else engine.project_root
+            if not os.path.isdir(scope_dir):
+                print(f"Error: scope directory does not exist: {scope}", file=sys.stderr)
+                sys.exit(1)
+
         if embed_only:
-            # Background pass: load existing summaries.json and embed into FAISS only.
             import json as _json  # pylint: disable=import-outside-toplevel
             from core.config.paths import get_path as _gp  # pylint: disable=import-outside-toplevel
+
             _sum_path = _gp("index/summaries.json")
             if os.path.exists(_sum_path):
                 with open(_sum_path, encoding="utf-8") as _sf:
                     _existing = _json.load(_sf)
                 _file_sums = _existing.get("_structured", {}).get("files", {})
+                if scope is not None:
+                    prefix = _normalize_scope_prefix(scope)
+                    _file_sums = {
+                        k: v for k, v in _file_sums.items()
+                        if k.replace("\\", "/").startswith(prefix)
+                    }
+                    if not _file_sums:
+                        print(f"Error: no summaries found under scope: {scope}", file=sys.stderr)
+                        sys.exit(1)
                 if _file_sums:
                     from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
                     from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+
                     _kg = KnowledgeGraph()
                     _idx = ASTIndexer(graph=_kg)
                     _idx.load()
@@ -5332,7 +5354,13 @@ def _main():
             else:
                 print("No summaries.json found — run 'cognirepo summarize' first.")
             return
-        result = engine.run_full_summarization(scope=scope)
+
+        try:
+            result = engine.run_full_summarization(scope=scope)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
         print("\n--- Repository Summary ---")
         print(result["repo"])
         dir_count = len(result.get("directories", {}))

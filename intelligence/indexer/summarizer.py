@@ -49,7 +49,11 @@ _TEST_NAME_SUFFIXES = ("Test", "_test", "Mock", "Tests")
 _TEST_BASE_CLASSES = frozenset({"TestCase", "unittest.TestCase", "SimpleTestCase",
                                  "TransactionTestCase", "LiveServerTestCase"})
 
-
+def _normalize_scope_prefix(scope: str) -> str:
+    """Normalize a scope directory path into a forward-slash prefix ending with '/'."""
+    cleaned = scope.replace("\\", "/").strip("/")
+    return f"{cleaned}/" if cleaned else ""
+    
 def _is_test_path(rel_path: str) -> bool:
     """Return True if rel_path looks like a test/benchmark/example file."""
     p = rel_path.replace("\\", "/").lower()
@@ -528,3 +532,5 @@ class SummarizationEngine:
 
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning("Summary embedding skipped: %s", exc)
+
+    
