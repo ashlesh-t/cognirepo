@@ -599,3 +599,144 @@ class TestSalienceDecay:
         with open(rh._config_file(), "w", encoding="utf-8") as f:
             json.dump({"behaviour_decay": {"half_life_days": 7}}, f)
         assert rh._load_decay_half_life_days() == 7.0
+
+class TestLoadWeightsValidation:
+    """COG-120: invalid retrieval_weights fall back to DEFAULT_WEIGHTS with a clear warning."""
+
+    @staticmethod
+    def _write_cfg(tmp_path, monkeypatch, payload):
+        import json
+        import intelligence.retrieval.hybrid as rh
+
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(rh, "_config_file", lambda: str(cfg_path))
+        return rh
+
+    def test_valid_custom_weights_loaded_without_warning(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 0.6, "graph": 0.25, "behaviour": 0.15}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == {"vector": 0.6, "graph": 0.25, "behaviour": 0.15}
+        assert not caplog.records
+
+    def test_missing_retrieval_weights_key_uses_defaults_silently(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(tmp_path, monkeypatch, {"project_id": "demo"})
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert not caplog.records
+
+    def test_non_numeric_string_weight_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": "0.5", "graph": 0.3, "behaviour": 0.2}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "retrieval_weights" in msg
+        assert "vector" in msg
+        assert "config.json" in msg
+
+    def test_boolean_weight_rejected_as_non_numeric(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": True, "graph": False, "behaviour": False}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        assert "retrieval_weights" in caplog.records[0].message
+
+    def test_missing_required_key_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 0.7, "graph": 0.3}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "retrieval_weights" in msg
+        assert "missing required key" in msg
+        assert "behaviour" in msg
+
+    def test_unknown_key_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 0.5, "graph": 0.3, "behaviour": 0.1, "behavior": 0.1}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        assert "unknown key" in caplog.records[0].message
+
+    def test_negative_weight_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 1.2, "graph": -0.2, "behaviour": 0.0}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "retrieval_weights" in msg
+        assert "graph" in msg
+        assert ">= 0" in msg
+
+    def test_wrong_sum_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 0.5, "graph": 0.5, "behaviour": 0.5}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "retrieval_weights" in msg
+        assert "sum to 1.0" in msg
+
+    def test_non_dict_retrieval_weights_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": [0.5, 0.3, 0.2]},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        assert "JSON object" in caplog.records[0].message
+
+    def test_non_finite_weight_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        import intelligence.retrieval.hybrid as rh
+
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(
+            '{"retrieval_weights": {"vector": NaN, "graph": 0.5, "behaviour": 0.5}}',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(rh, "_config_file", lambda: str(cfg_path))
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        assert "finite number" in caplog.records[0].message

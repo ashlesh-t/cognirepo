@@ -156,19 +156,70 @@ def _grouping_allowed(graph: KnowledgeGraph) -> bool:
     return allowed
 
 
+_REQUIRED_WEIGHT_KEYS = tuple(DEFAULT_WEIGHTS.keys())
+_WEIGHTS_FIX_HINT = (
+    'set retrieval_weights in .cognirepo/config.json to non-negative numbers '
+    'for "vector", "graph", and "behaviour" summing to 1.0'
+)
+
+
+def _validate_weights(raw: object) -> tuple[dict[str, float] | None, str | None]:
+    """Validate a raw retrieval_weights value from config.json.
+
+    Returns ``(validated_weights, None)`` when valid, or ``(None, reason)``
+    describing what is wrong.
+    """
+    if not isinstance(raw, dict):
+        return None, f"expected a JSON object, got {type(raw).__name__}"
+
+    missing = [k for k in _REQUIRED_WEIGHT_KEYS if k not in raw]
+    unknown = [k for k in raw if k not in DEFAULT_WEIGHTS]
+    if missing or unknown:
+        parts = []
+        if missing:
+            parts.append(f"missing required key(s): {', '.join(missing)}")
+        if unknown:
+            parts.append(f"unknown key(s): {', '.join(unknown)}")
+        return None, "; ".join(parts)
+
+    parsed: dict[str, float] = {}
+    for key, val in raw.items():
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None, f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
+        if val < 0:
+            return None, f"key '{key}' must be >= 0, got {val}"
+        parsed[key] = float(val)
+
+    total = sum(parsed.values())
+    if abs(total - 1.0) > 1e-6:
+        return None, f"weights must sum to 1.0, got {total:.4f}"
+
+    return parsed, None
+
+
 def _load_weights() -> dict[str, float]:
-    if os.path.exists(_config_file()):
-        try:
-            with open(_config_file(), encoding="utf-8") as f:
-                cfg = json.load(f)
-            w = cfg.get("retrieval_weights", DEFAULT_WEIGHTS)
-            total = sum(w.values())
-            if abs(total - 1.0) > 1e-6:
-                raise ValueError(f"retrieval_weights must sum to 1.0, got {total:.4f}")
-            return w
-        except (json.JSONDecodeError, OSError):
-            pass
-    return DEFAULT_WEIGHTS
+    if not os.path.exists(_config_file()):
+        return dict(DEFAULT_WEIGHTS)
+    try:
+        with open(_config_file(), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return dict(DEFAULT_WEIGHTS)
+
+    if not isinstance(cfg, dict) or "retrieval_weights" not in cfg:
+        return dict(DEFAULT_WEIGHTS)
+
+    validated, error = _validate_weights(cfg["retrieval_weights"])
+    if error is not None or validated is None:
+        log.warning(
+            "Invalid retrieval_weights in %s (%s); falling back to defaults %s — %s.",
+            _config_file(),
+            error,
+            DEFAULT_WEIGHTS,
+            _WEIGHTS_FIX_HINT,
+        )
+        return dict(DEFAULT_WEIGHTS)
+    return validated
 
 
 # Reward-modulated salience decay (COGNIREPO-701) — eligibility-trace-inspired: a symbol hit
