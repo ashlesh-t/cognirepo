@@ -34,10 +34,19 @@ def _run_workers(tmp_path, body: str, n: int = 8, timeout: int = 180) -> None:
         f"sys.path.insert(0, {_REPO!r})\n"
         "WORKER = int(sys.argv[1])\n"
     )
-    env = dict(os.environ, COGNIREPO_DIR=str(tmp_path / ".cognirepo"))
+    # Set both COGNIREPO_DIR (project scope) and COGNIREPO_GLOBAL_DIR (global scope for orgs.json)
+    env = dict(os.environ,
+               COGNIREPO_DIR=str(tmp_path / ".cognirepo"),
+               COGNIREPO_GLOBAL_DIR=str(tmp_path / ".cognirepo-global"))
     procs = [
-        subprocess.Popen([sys.executable, "-c", preamble + body, str(i)], cwd=tmp_path, env=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        subprocess.Popen(
+            [sys.executable, "-c", preamble + body, str(i)],
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
         for i in range(n)
     ]
     failures = []
@@ -285,3 +294,105 @@ class TestProjectMemoryStress:
         import faiss
         idx = faiss.read_index(str(base / "vector_db" / "semantic.index"))
         assert idx.ntotal == 40 and len(meta) == 40 and len({m["text"] for m in meta}) == 40
+
+
+class TestOrgRegistryStress:
+    """Stress tests for the orgs.json registry under concurrent access.
+
+    These tests verify that the lock in orgs.py prevents lost updates when
+    multiple processes call link_repo_to_org, create_project, etc. simultaneously.
+    """
+
+    def test_parallel_link_repo_to_org_all_kept(self, isolated_cognirepo):
+        """N parallel link_repo_to_org calls → all N repos appear in list_orgs()."""
+        body = (
+            "import os\n"
+            "from core.config.orgs import create_org, link_repo_to_org\n"
+            # Each worker creates its own org to avoid test interference
+            "create_org('stress-org')\n"
+            "repo_path = os.path.abspath(f'repo-{WORKER}')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+        )
+        _run_workers(isolated_cognirepo, body, n=8)
+
+        from core.config.orgs import list_orgs
+        orgs = list_orgs()
+        repos = orgs["stress-org"]["repos"]
+        assert len(repos) == 8, f"lost {8 - len(repos)} repo registrations"
+        # Since multiple workers race to create the org, repos from all should be present
+        expected = {os.path.abspath(f"repo-{i}") for i in range(8)}
+        assert set(repos) == expected
+
+    def test_parallel_create_project_all_kept(self, isolated_cognirepo):
+        """N parallel create_project calls → all N projects appear."""
+        body = (
+            "from core.config.orgs import create_org\n"
+            "create_org('stress-org')\n"
+            "from core.config.orgs import create_project\n"
+            "create_project('stress-org', f'project-{WORKER}', 'desc')\n"
+        )
+        _run_workers(isolated_cognirepo, body, n=8)
+
+        from core.config.orgs import list_projects
+        projects = list_projects("stress-org")
+        assert len(projects) == 8, f"lost {8 - len(projects)} project creations"
+        assert {f"project-{i}" for i in range(8)} == set(projects.keys())
+
+    def test_mixed_parallel_ops_no_lost_updates(self, isolated_cognirepo):
+        """Mixed parallel links and creates — no lost updates."""
+        # 4 link workers × 2 repos = 8 expected repos
+        # 4 create workers × 2 projects = 8 expected projects
+        link_body = (
+            "import os\n"
+            "from core.config.orgs import create_org, link_repo_to_org\n"
+            "create_org('stress-org')\n"
+            "repo_path = os.path.abspath(f'mixed-link-{WORKER}-0')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+            "repo_path = os.path.abspath(f'mixed-link-{WORKER}-1')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+        )
+        create_body = (
+            "from core.config.orgs import create_org\n"
+            "create_org('stress-org')\n"
+            "from core.config.orgs import create_project\n"
+            "create_project('stress-org', f'mixed-proj-{WORKER}-0', 'desc')\n"
+            "create_project('stress-org', f'mixed-proj-{WORKER}-1', 'desc')\n"
+        )
+
+        env = dict(os.environ,
+                   COGNIREPO_DIR=str(isolated_cognirepo / ".cognirepo"),
+                   COGNIREPO_GLOBAL_DIR=str(isolated_cognirepo / ".cognirepo-global"))
+        pre = f"import sys\nsys.path.insert(0, {_REPO!r})\nWORKER = int(sys.argv[1])\n"
+        procs = []
+
+        # 4 link workers (0-3)
+        for i in range(4):
+            procs.append(subprocess.Popen(
+                [sys.executable, "-c", pre + link_body, str(i)],
+                cwd=isolated_cognirepo, env=env, stderr=subprocess.PIPE, text=True
+            ))
+        # 4 create workers (4-7)
+        for i in range(4, 8):
+            procs.append(subprocess.Popen(
+                [sys.executable, "-c", pre + create_body, str(i)],
+                cwd=isolated_cognirepo, env=env, stderr=subprocess.PIPE, text=True
+            ))
+
+        for p in procs:
+            _, err = p.communicate(timeout=180)
+            assert p.returncode == 0, err[-500:]
+
+        from core.config.orgs import list_orgs, list_projects
+        orgs = list_orgs()
+        repos = orgs["stress-org"]["repos"]
+        # 4 link workers × 2 = 8 expected repos
+        expected_repos = {os.path.abspath(f"mixed-link-{i}-{j}") for i in range(4) for j in range(2)}
+        assert set(repos) == expected_repos, f"expected {expected_repos}, got {set(repos)}"
+
+        projects = list_projects("stress-org")
+        # 4 create workers × 2 = 8 expected projects
+        expected_projects = {f"mixed-proj-{i}-{j}" for i in range(4, 8) for j in range(2)}
+        assert set(projects.keys()) == expected_projects, f"expected {expected_projects}, got {set(projects.keys())}"
