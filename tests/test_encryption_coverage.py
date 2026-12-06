@@ -27,8 +27,52 @@ def test_every_get_path_literal_is_classified():
 def test_security_md_lists_every_unencrypted_store():
     doc = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     for key, (status, _) in STORE_COVERAGE.items():
-        if status == "not_encrypted" and key.startswith(("vector_db/chroma", "index/ast_index")):
-            assert key.split("/")[-1].split(".")[0] in doc
+        if status == "not_encrypted":
+            assert key.split("/")[-1].split(".")[0] in doc, f"{key} missing from SECURITY.md"
+
+
+def test_semantic_gen_and_events_coverage_accurate():
+    from core.security.coverage import NOT_ENCRYPTED
+    assert STORE_COVERAGE["events/events.jsonl"][0] == NOT_ENCRYPTED
+    assert "embeddings only (no text)" not in STORE_COVERAGE["vector_db/semantic.gen"][1]
+
+
+def test_plaintext_writes_are_classified_as_not_encrypted(enc_repo):
+    """Any file under .cognirepo/ containing plaintext after writes must be listed as NOT_ENCRYPTED (#353)."""
+    from core.events import emit
+    from core.security.coverage import NOT_ENCRYPTED
+
+    canary = "ZEBRAFROG_CANARY_353"
+    emit("tool.start", tool="store_memory", args_summary=canary)
+
+    import numpy as np
+    chromadb = pytest.importorskip("chromadb")
+    from core.vector_db.chroma_adapter import ChromaDBAdapter
+    adapter = ChromaDBAdapter(path=str(enc_repo / ".cognirepo" / "vector_db" / "chroma"))
+    adapter.add(np.array([0.1] * 384, dtype="float32"), canary, importance=0.5)
+    # Release Chroma handles if possible (Windows file locking)
+    del adapter, chromadb
+
+    cog_dir = enc_repo / ".cognirepo"
+    unclassified: list[str] = []
+    for path in sorted(cog_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if canary.encode("utf-8") not in raw:
+            continue
+        rel = path.relative_to(cog_dir).as_posix()
+        # Match exact key or any parent directory key in STORE_COVERAGE
+        parts = rel.split("/")
+        candidates = ["/".join(parts[:i]) for i in range(len(parts), 0, -1)]
+        matched = next((c for c in candidates if c in STORE_COVERAGE), None)
+        if matched is None or STORE_COVERAGE[matched][0] != NOT_ENCRYPTED:
+            unclassified.append(f"{rel} (matched={matched})")
+
+    assert not unclassified, f"Unclassified plaintext store(s): {unclassified}"
 
 
 @pytest.fixture
