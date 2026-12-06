@@ -14,8 +14,10 @@ since the MCP server runs over stdio and can't be unit-tested as a process.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sys
 
 
 class TestMCPToolFunctions:
@@ -270,6 +272,26 @@ class TestEmptyGraphWarnings:
         graph.G.remove_node("test::node")
 
 
+def _snapshot_package_specs() -> dict[str, str]:
+    from interface.adapters import openai_spec
+    pkg_adapters = os.path.dirname(os.path.abspath(openai_spec.__file__))
+    pkg_manifest = os.path.abspath(openai_spec.MANIFEST_PATH)
+    files = {
+        f"adapters/{name}": os.path.join(pkg_adapters, name)
+        for name in sorted(os.listdir(pkg_adapters))
+        if os.path.isfile(os.path.join(pkg_adapters, name))
+    }
+    files["server/manifest.json"] = pkg_manifest
+    snapshot: dict[str, str] = {}
+    for key, path in files.items():
+        assert os.path.isfile(path), f"expected packaged file to exist: {path}"
+        with open(path, "rb") as fh:
+            snapshot[key] = hashlib.sha256(fh.read()).hexdigest()
+    assert "adapters/openai_tools.json" in snapshot
+    assert "adapters/cursor_mcp_config.json" in snapshot
+    return snapshot
+
+
 class TestManifestFormat:
     def test_manifest_tools_have_required_fields(self):
         from interface.server.mcp_server import _build_manifest
@@ -289,10 +311,9 @@ class TestManifestFormat:
 
     def test_openai_spec_export_default_writes_to_cwd_not_package(self, tmp_path, monkeypatch):
         from interface.adapters import openai_spec
-        pkg_adapters = os.path.dirname(os.path.abspath(openai_spec.__file__))
-        pkg_manifest = os.path.abspath(openai_spec.MANIFEST_PATH)
-        before_tools_mtime = os.path.getmtime(os.path.join(pkg_adapters, "openai_tools.json")) if os.path.exists(os.path.join(pkg_adapters, "openai_tools.json")) else None
-        before_manifest_mtime = os.path.getmtime(pkg_manifest) if os.path.exists(pkg_manifest) else None
+        from interface.server.mcp_server import _build_manifest
+
+        before_snapshot = _snapshot_package_specs()
 
         monkeypatch.chdir(tmp_path)
         paths = openai_spec.export()
@@ -301,10 +322,35 @@ class TestManifestFormat:
         assert os.path.dirname(paths["cursor_mcp_config"]) == expected_dir
         assert os.path.exists(paths["openai_tools"])
         assert os.path.exists(paths["cursor_mcp_config"])
-        if before_tools_mtime is not None:
-            assert os.path.getmtime(os.path.join(pkg_adapters, "openai_tools.json")) == before_tools_mtime
-        if before_manifest_mtime is not None:
-            assert os.path.getmtime(pkg_manifest) == before_manifest_mtime
+
+        with open(paths["openai_tools"], encoding="utf-8") as fh:
+            exported_tools = json.load(fh)
+        expected_tools = [openai_spec._to_openai_tool(e) for e in _build_manifest()["tools"]]
+        assert exported_tools == expected_tools
+        assert _snapshot_package_specs() == before_snapshot
+
+    def test_cli_export_spec_writes_to_cwd_adapters(self, tmp_path, monkeypatch, capsys):
+        from interface.adapters import openai_spec
+        from interface.cli.main import main
+        from interface.server.mcp_server import _build_manifest
+
+        before_snapshot = _snapshot_package_specs()
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["cognirepo", "export-spec"])
+        main()
+
+        out_dir = tmp_path / "adapters"
+        tools_file = out_dir / "openai_tools.json"
+        cursor_file = out_dir / "cursor_mcp_config.json"
+        assert tools_file.is_file()
+        assert cursor_file.is_file()
+
+        exported_tools = json.loads(tools_file.read_text(encoding="utf-8"))
+        expected_tools = [openai_spec._to_openai_tool(e) for e in _build_manifest()["tools"]]
+        assert exported_tools == expected_tools
+        assert json.loads(capsys.readouterr().out) == exported_tools
+        assert _snapshot_package_specs() == before_snapshot
 
 
 class TestCavemanSuggestion:
@@ -731,8 +777,10 @@ class TestWhoCallsAllPaths:
 # ── folded from a standalone file to keep the FEATURES.md test-file count stable ──
 # pylint: disable=wrong-import-position,ungrouped-imports,import-outside-toplevel,protected-access,missing-function-docstring
 
+import hashlib
 import json
 import os
+import sys
 import subprocess
 import sys
 import threading

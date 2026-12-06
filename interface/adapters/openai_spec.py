@@ -25,7 +25,7 @@ import os
 import sys
 
 MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "manifest.json")
-DEFAULT_OUT_DIR = "adapters"
+DEFAULT_OUT_DIR = "adapters"  # relative to the cwd at call time; see export()
 API_URL_FALLBACK = "http://localhost:8080"
 GRPC_PORT_FALLBACK = 50051
 
@@ -37,7 +37,11 @@ def _load_manifest() -> list[dict]:
         from interface.server.mcp_server import _build_manifest  # pylint: disable=import-outside-toplevel
         data = _build_manifest()
     except Exception as exc:  # pylint: disable=broad-except
-        print(f"[openai_spec] could not build live manifest: {exc}", file=sys.stderr)
+        print(
+            f"[openai_spec] could not build live manifest ({exc}); "
+            "falling back to the packaged manifest",
+            file=sys.stderr,
+        )
         if not os.path.exists(MANIFEST_PATH):
             return []
         with open(MANIFEST_PATH, encoding="utf-8") as f:
