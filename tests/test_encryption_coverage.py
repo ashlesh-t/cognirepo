@@ -24,11 +24,34 @@ def test_every_get_path_literal_is_classified():
         "(encrypted / not_encrypted / no_content) and update SECURITY.md")
 
 
+_SECURITY_MD_SPELLING: dict[str, str] = {
+    "vector_db/chroma": "`vector_db/chroma/`",
+    "vector_db/semantic.index": "`semantic.index`",
+    "vector_db/semantic.gen": "`vector_db/semantic.gen/`",
+    "vector_db": "`.cognirepo/vector_db/`",
+    "memory/episodic_vecs.npy": "`episodic_vecs.npy`",
+    "memory/episodic_vecs_ids.json": "`episodic_vecs_ids.json`",
+    "memory/episodic_archive.json": "`episodic_archive.json`",
+    "index/ast_metadata.json": "`ast_metadata.json`",
+    "index/ast.index": "`ast.index`",
+    "index/ast.gen": "`index/ast.gen/`",
+    "index/manifest.json": "`manifest.json`",
+    "index/doc_ingest.json": "`doc_ingest.json`",
+    "index/endpoints.json": "`endpoints.json`",
+    "index/http_calls.json": "`http_calls.json`",
+    "sessions": "`sessions/`",
+    "errors": "`errors/`",
+    "docs": "`docs/`",
+    "stdlib": "`stdlib/`",
+}
+
+
 def test_security_md_lists_every_unencrypted_store():
     doc = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     for key, (status, _) in STORE_COVERAGE.items():
         if status == "not_encrypted":
-            assert key.split("/")[-1].split(".")[0] in doc, f"{key} missing from SECURITY.md"
+            expected = _SECURITY_MD_SPELLING.get(key, f"`{key}`")
+            assert expected in doc, f"{key} ({expected}) missing from SECURITY.md"
 
 
 def test_semantic_gen_and_events_coverage_accurate():
@@ -38,7 +61,7 @@ def test_semantic_gen_and_events_coverage_accurate():
 
 
 def test_plaintext_writes_are_classified_as_not_encrypted(enc_repo):
-    """Any file under .cognirepo/ containing plaintext after writes must be listed as NOT_ENCRYPTED (#353)."""
+    """Plaintext written by events and Chroma under .cognirepo/ must be classified as NOT_ENCRYPTED (#353)."""
     from core.events import emit
     from core.security.coverage import NOT_ENCRYPTED
 
@@ -46,12 +69,9 @@ def test_plaintext_writes_are_classified_as_not_encrypted(enc_repo):
     emit("tool.start", tool="store_memory", args_summary=canary)
 
     import numpy as np
-    chromadb = pytest.importorskip("chromadb")
     from core.vector_db.chroma_adapter import ChromaDBAdapter
     adapter = ChromaDBAdapter(path=str(enc_repo / ".cognirepo" / "vector_db" / "chroma"))
     adapter.add(np.array([0.1] * 384, dtype="float32"), canary, importance=0.5)
-    # Release Chroma handles if possible (Windows file locking)
-    del adapter, chromadb
 
     cog_dir = enc_repo / ".cognirepo"
     unclassified: list[str] = []
