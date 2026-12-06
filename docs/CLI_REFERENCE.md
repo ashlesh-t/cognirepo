@@ -567,7 +567,7 @@ Why not just purge them: quarantined files are **not necessarily corrupt**. Code
 
 ## cognirepo export-spec
 
-Export OpenAI / Cursor tool specs to `adapters/` and print the OpenAI tools JSON on stdout, so `cognirepo export-spec > spec.json` works.
+Export OpenAI / Cursor tool specs to `./adapters/` in the current working directory and print the OpenAI tools JSON on stdout, so `cognirepo export-spec > spec.json` works.
 
 ```bash
 cognirepo export-spec

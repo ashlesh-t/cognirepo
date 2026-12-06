@@ -261,7 +261,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
 
 1. Create `tools/<name>.py` — wraps existing `memory/` or `graph/` methods, no direct FAISS calls
 2. Add `@mcp.tool()` decorated function in `server/mcp_server.py`
-3. Run `cognirepo export-spec` to regenerate `server/manifest.json`
+3. Run `python scripts/gen_tool_specs.py` to regenerate `interface/server/manifest.json` (plus `glama.json` and `interface/adapters/`)
 
 ---
 
