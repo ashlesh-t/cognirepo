@@ -58,7 +58,11 @@ jobs:
           # Ignore CVE-2026-4539 (Pygments ReDoS in AdlLexer): no fix version available as of 2026-03-28,
           # and CogniRepo does not process untrusted code snippets with that lexer.
           # Ignore CVE-2026-3219 (pip itself): resolved by the pip upgrade above; pip is not a runtime dep.
-          pip-audit --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219
+          # Ignore CVE-2026-45829/-45830/-45831/-45833 (chromadb, now a declared dependency, #305): all four
+          # need chromadb's HTTP server; CogniRepo only uses the embedded PersistentClient. No fix version
+          # exists. Same ignores and reasoning as the requirements.txt step below.
+          pip-audit --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
+            --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833
 
       - name: Run pip-audit (requirements.txt pins)
         run: |
