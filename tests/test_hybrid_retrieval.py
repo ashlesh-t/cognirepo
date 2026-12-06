@@ -740,3 +740,18 @@ class TestLoadWeightsValidation:
         assert weights == rh.DEFAULT_WEIGHTS
         assert len(caplog.records) == 1
         assert "finite number" in caplog.records[0].message
+
+    def test_overflow_integer_weight_warns_and_falls_back(self, tmp_path, monkeypatch, caplog):
+        rh = self._write_cfg(
+            tmp_path,
+            monkeypatch,
+            {"retrieval_weights": {"vector": 10**400, "graph": 0.0, "behaviour": 0.0}},
+        )
+        with caplog.at_level("WARNING", logger=rh.log.name):
+            weights = rh._load_weights()
+        assert weights == rh.DEFAULT_WEIGHTS
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].message
+        assert "retrieval_weights" in msg
+        assert "vector" in msg
+        assert "too large" in msg

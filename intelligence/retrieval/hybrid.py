@@ -184,11 +184,21 @@ def _validate_weights(raw: object) -> tuple[dict[str, float] | None, str | None]
 
     parsed: dict[str, float] = {}
     for key, val in raw.items():
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-            return None, f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
-        if val < 0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None, (
+                f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
+            )
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None, f"key '{key}' is too large to represent as a finite number"
+        if not math.isfinite(fval):
+            return None, (
+                f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
+            )
+        if fval < 0:
             return None, f"key '{key}' must be >= 0, got {val}"
-        parsed[key] = float(val)
+        parsed[key] = fval
 
     total = sum(parsed.values())
     if abs(total - 1.0) > 1e-6:
