@@ -88,9 +88,38 @@ echo
 echo "--- Smoke: cognirepo --help ---"
 "$VENV_DIR/bin/cognirepo" --help | head -5
 
+# A clean install + init + index must leave the default config (vector_backend "chroma") healthy and
+# `doctor` must exit 0. This is the check that would have caught chromadb missing from pyproject
+# dependencies (#305); it used to be `doctor | head -20 || true`, which swallowed everything.
 echo
-echo "--- Smoke: cognirepo doctor ---"
-"$VENV_DIR/bin/cognirepo" doctor --verbose 2>&1 | head -20 || true
+echo "--- Smoke: cognirepo init + index-repo + doctor (must exit 0) ---"
+PROJ_DIR="$_TMPDIR/smoke_project"
+mkdir -p "$PROJ_DIR"
+(
+    cd "$PROJ_DIR"
+    git init -q .
+    printf 'def hello():\n    return 1\n' > app.py
+    git add app.py
+    git -c user.email=ci@example.com -c user.name=ci commit -q -m init
+    export HOME="$_TMPDIR/smoke_home"
+    mkdir -p "$HOME"
+    "$VENV_DIR/bin/cognirepo" init --non-interactive --no-index
+    "$VENV_DIR/bin/cognirepo" index-repo . --no-watch >/dev/null
+    "$VENV_DIR/bin/cognirepo" store-memory "wheel smoke memory" >/dev/null
+    set +e
+    "$VENV_DIR/bin/cognirepo" doctor > "$_TMPDIR/doctor.out" 2>&1
+    echo $? > "$_TMPDIR/doctor.status"
+    set -e
+)
+cat "$_TMPDIR/doctor.out"
+if ! grep -qE "✓ +ChromaDB" "$_TMPDIR/doctor.out"; then
+    echo "ERROR: doctor did not report a healthy ChromaDB check" >&2
+    exit 1
+fi
+if [[ "$(cat "$_TMPDIR/doctor.status")" != "0" ]]; then
+    echo "ERROR: doctor exited $(cat "$_TMPDIR/doctor.status") on a clean install (expected 0)" >&2
+    exit 1
+fi
 
 # ── Step 5: Tier-1 REPL docs Q&A via stdin ────────────────────────────────────
 # Installs [cli] extras so the embedded docs index and REPL are available.
