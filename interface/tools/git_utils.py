@@ -83,8 +83,35 @@ def git_log_patch(
     return _parse_git_log_output(proc.stdout)
 
 
+def validate_since(since: str) -> str:
+    """Validate a --since window ('7d', '12w', '6m', '1y') or YYYY-MM-DD ISO date."""
+    if not isinstance(since, str) or not since.strip():
+        raise ValueError(
+            f"invalid --since value: {since!r} "
+            "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
+        )
+    val = since.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+        try:
+            datetime.strptime(val, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid --since date: {since!r} "
+                "(expected a positive window like '90d', '12w', '6m', '1y', or a valid 'YYYY-MM-DD' date)"
+            ) from exc
+        return val
+    m = re.match(r"^(\d+)([dDwWmMyY])$", val)
+    if m and int(m.group(1)) > 0:
+        return f"{int(m.group(1))}{m.group(2).lower()}"
+    raise ValueError(
+        f"invalid --since value: {since!r} "
+        "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
+    )
+
+
 def _parse_since(since: str) -> str:
     """Convert '7d', '30d', '1y' or ISO date to a git --since= value."""
+    since = validate_since(since)
     # already ISO date
     if re.match(r"^\d{4}-\d{2}-\d{2}", since):
         return since
@@ -94,8 +121,10 @@ def _parse_since(since: str) -> str:
         days = {"d": n, "w": n * 7, "m": n * 30, "y": n * 365}.get(unit, n)
         dt = datetime.now(tz=timezone.utc) - timedelta(days=days)
         return dt.strftime("%Y-%m-%d")
-    # fallback — pass through as-is
-    return since
+    raise ValueError(
+        f"invalid --since value: {since!r} "
+        "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
+    )
 
 
 def _parse_git_log_output(raw: str) -> list[dict]:

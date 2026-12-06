@@ -4071,6 +4071,16 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _valid_since(value: str) -> str:
+    """Validate a positive time window or ISO date for --since."""
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
+
+    try:
+        return validate_since(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main():
     """CLI entry point — parse args and route to commands."""
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
@@ -4603,7 +4613,7 @@ def _main():
 
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
-    p_insights.add_argument("--since", default="90d", help="History window, e.g. 90d (default: 90d)")
+    p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
 
     # status — show live signal weights and cold-start progress (P1-A)
     sub.add_parser("status", help="Show live retrieval signal weights and index health")
