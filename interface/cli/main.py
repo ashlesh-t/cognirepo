@@ -5164,13 +5164,16 @@ def _main():
 
         # ── selective reindex (--files) ──────────────────────────────────────
         if getattr(args, "files", None):
-            # Paths that no longer exist are deletions: _incremental_index tombstones them (#169).
-            _files = [f for f in args.files if not os.path.isdir(os.path.abspath(f))]
-            _indexed, _failed = _incremental_index(_files, "--files", embed=not args.no_embed)
-            print(f"Re-indexed {_indexed} file(s).")
-            _rc = _report_incremental_failures(_failed)
-            if _rc:
-                sys.exit(_rc)
+            try:
+                # Paths that no longer exist are deletions: _incremental_index tombstones them (#169).
+                _files = [f for f in args.files if not os.path.isdir(os.path.abspath(f))]
+                _indexed, _failed = _incremental_index(_files, "--files", embed=not args.no_embed)
+                print(f"Re-indexed {_indexed} file(s).")
+                _rc = _report_incremental_failures(_failed)
+                if _rc:
+                    sys.exit(_rc)
+            finally:
+                _remove_lock_file(getattr(args, "remove_lock", None))
             return
         # ── full repo walk ────────────────────────────────────────────────────
         try:
