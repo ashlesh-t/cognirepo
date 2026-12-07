@@ -77,8 +77,8 @@ cognirepo summarize [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--scope DIR` | whole repo | Restrict summarization to files under this directory prefix (e.g. `pkg/`) |
-| `--embed-only` | `False` | Skip text summarization; only embed the existing `summaries.json` into FAISS. Used automatically by the background pass for large repos |
+| `--scope DIR` | whole repo | Restrict summarization to files under this directory prefix (e.g. `pkg/`); exits with status `1` if `DIR` does not exist or has no matching summaries |
+| `--embed-only` | `False` | Skip text summarization; only embed the existing `summaries.json` into FAISS (honoring `--scope` when provided). Used automatically by the background pass for large repos |
 
 ---
 

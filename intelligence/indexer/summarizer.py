@@ -49,11 +49,13 @@ _TEST_NAME_SUFFIXES = ("Test", "_test", "Mock", "Tests")
 _TEST_BASE_CLASSES = frozenset({"TestCase", "unittest.TestCase", "SimpleTestCase",
                                  "TransactionTestCase", "LiveServerTestCase"})
 
+
 def _normalize_scope_prefix(scope: str) -> str:
     """Normalize a scope directory path into a forward-slash prefix ending with '/'."""
     cleaned = scope.replace("\\", "/").strip("/")
     return f"{cleaned}/" if cleaned else ""
-    
+
+
 def _is_test_path(rel_path: str) -> bool:
     """Return True if rel_path looks like a test/benchmark/example file."""
     p = rel_path.replace("\\", "/").lower()
@@ -320,9 +322,12 @@ class SummarizationEngine:
             return {"repo": "", "directories": {}, "files": {}}
 
         # Apply scope filter if requested
-        scope_prefix = scope.rstrip("/") + "/" if scope else None
-        if scope_prefix:
-            all_files = {k: v for k, v in all_files.items() if k.startswith(scope_prefix)}
+        scope_prefix = _normalize_scope_prefix(scope) if scope is not None else None
+        if scope_prefix is not None:
+            all_files = {
+                k: v for k, v in all_files.items()
+                if k.replace("\\", "/").startswith(scope_prefix)
+            }
             if not all_files:
                 logger.warning("No indexed files under scope '%s'. Check the path.", scope)
                 return {"repo": "", "directories": {}, "files": {}}
@@ -532,5 +537,3 @@ class SummarizationEngine:
 
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning("Summary embedding skipped: %s", exc)
-
-    
