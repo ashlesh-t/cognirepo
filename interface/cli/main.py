@@ -3899,7 +3899,12 @@ def _cmd_delete(args) -> None:
     """Handle the `cognirepo delete` command in all its modes."""
     import shutil  # pylint: disable=import-outside-toplevel
     import pathlib  # pylint: disable=import-outside-toplevel
-    from core.config.orgs import _load_orgs, _save_orgs, list_orgs  # pylint: disable=import-outside-toplevel
+    from core.config.orgs import (  # pylint: disable=import-outside-toplevel
+        delete_org,
+        delete_project,
+        list_orgs,
+        unlink_repo_from_all_orgs,
+    )
     from core.config.paths import get_global_dir  # pylint: disable=import-outside-toplevel
 
     def _confirm(msg: str) -> bool:
@@ -3978,42 +3983,49 @@ def _cmd_delete(args) -> None:
         if not _confirm(f"Delete org '{org_name}' and all its shared memory paths?"):
             print("Aborted.")
             return
-        org_data = orgs[org_name]
-        for proj in org_data.get("projects", {}).values():
-            smp = proj.get("shared_memory_path")
-            if smp:
-                p = pathlib.Path(smp).expanduser()
-                if p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                    print(f"  Deleted {p}")
-        del orgs[org_name]
-        _save_orgs(orgs)
+        # Remove the registry entry under the lock first, then delete folders
+        # after it is released (a failed rmtree must not keep the entry alive).
+        shared_paths = delete_org(org_name)
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
         print(f"Deleted org '{org_name}' from orgs.json.")
         return
 
     # ── named project ─────────────────────────────────────────────────────────
     if args.project_name:
-        orgs = list_orgs()
-        for org_name, org_data in orgs.items():
+        project_org = None
+        for org_name, org_data in list_orgs().items():
             if args.project_name in org_data.get("projects", {}):
-                proj = org_data["projects"][args.project_name]
-                if not _confirm(
-                    f"Delete shared memory for project '{org_name}/{args.project_name}' "
-                    "and unlink all repos?"
-                ):
-                    print("Aborted.")
-                    return
-                smp = proj.get("shared_memory_path")
-                if smp:
-                    p = pathlib.Path(smp).expanduser()
-                    if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-                        print(f"  Deleted {p}")
-                del org_data["projects"][args.project_name]
-                _save_orgs(orgs)
-                print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
-                return
-        print(f"Project '{args.project_name}' not found in any org.")
+                project_org = org_name
+                break
+        if project_org is None:
+            print(f"Project '{args.project_name}' not found in any org.")
+            return
+        if not _confirm(
+            f"Delete shared memory for project '{project_org}/{args.project_name}' "
+            "and unlink all repos?"
+        ):
+            print("Aborted.")
+            return
+        # Remove the registry entry under the lock first, then delete the folder
+        # after it is released (a failed rmtree must not keep the entry alive).
+        # Scope the delete to the org we prompted for, so a project that moved
+        # (or a same-named project in another org) is never removed by mistake.
+        org_name, shared_paths = delete_project(args.project_name, project_org)
+        if org_name is None:
+            print(
+                f"Project '{args.project_name}' not found in org '{project_org}'."
+            )
+            return
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
+        print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
         return
 
     # ── no args: delete local .cognirepo/ + unlink from all orgs ─────────────
@@ -4029,20 +4041,7 @@ def _cmd_delete(args) -> None:
         print(f"No local .cognirepo/ found in {cwd}.")
 
     abs_cwd = os.path.abspath(cwd)
-    orgs = _load_orgs()
-    dirty = False
-    for org_data in orgs.values():
-        repos = org_data.get("repos", [])
-        if abs_cwd in repos:
-            repos.remove(abs_cwd)
-            dirty = True
-        for proj in org_data.get("projects", {}).values():
-            prepos = proj.get("repos", [])
-            if abs_cwd in prepos:
-                prepos.remove(abs_cwd)
-                dirty = True
-    if dirty:
-        _save_orgs(orgs)
+    if unlink_repo_from_all_orgs(abs_cwd):
         print(f"  Unlinked {abs_cwd} from orgs.json.")
 
 
