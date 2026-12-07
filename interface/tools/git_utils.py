@@ -83,48 +83,46 @@ def git_log_patch(
     return _parse_git_log_output(proc.stdout)
 
 
+_SINCE_WINDOW = re.compile(r"(\d+)([dDwWmMyY])")
+_SINCE_HINT = "expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD'"
+
+
+def _relative_cutoff(amount: int, unit: str) -> datetime:
+    days = amount * {"d": 1, "w": 7, "m": 30, "y": 365}[unit]
+    return datetime.now(tz=timezone.utc) - timedelta(days=days)
+
+
 def validate_since(since: str) -> str:
-    """Validate a --since window ('7d', '12w', '6m', '1y') or YYYY-MM-DD ISO date."""
+    """Validate an insights window ('7d', '12w', '6m', '1y') or YYYY-MM-DD date."""
     if not isinstance(since, str) or not since.strip():
-        raise ValueError(
-            f"invalid --since value: {since!r} "
-            "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
-        )
+        raise ValueError(f"invalid --since value: {since!r} ({_SINCE_HINT})")
     val = since.strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
         try:
             datetime.strptime(val, "%Y-%m-%d")
         except ValueError as exc:
-            raise ValueError(
-                f"invalid --since date: {since!r} "
-                "(expected a positive window like '90d', '12w', '6m', '1y', or a valid 'YYYY-MM-DD' date)"
-            ) from exc
+            raise ValueError(f"invalid --since date: {since!r} ({_SINCE_HINT})") from exc
         return val
-    m = re.match(r"^(\d+)([dDwWmMyY])$", val)
-    if m and int(m.group(1)) > 0:
-        return f"{int(m.group(1))}{m.group(2).lower()}"
-    raise ValueError(
-        f"invalid --since value: {since!r} "
-        "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
-    )
+    match = _SINCE_WINDOW.fullmatch(val)
+    if match:
+        unit = match.group(2).lower()
+        try:
+            amount = int(match.group(1))
+            if amount > 0:
+                _relative_cutoff(amount, unit)
+                return f"{amount}{unit}"
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"invalid --since value: {since!r} ({_SINCE_HINT})") from exc
+    raise ValueError(f"invalid --since value: {since!r} ({_SINCE_HINT})")
 
 
 def _parse_since(since: str) -> str:
-    """Convert '7d', '30d', '1y' or ISO date to a git --since= value."""
-    since = validate_since(since)
-    # already ISO date
-    if re.match(r"^\d{4}-\d{2}-\d{2}", since):
-        return since
-    m = re.match(r"^(\d+)([dDwWmMyY])$", since)
-    if m:
-        n, unit = int(m.group(1)), m.group(2).lower()
-        days = {"d": n, "w": n * 7, "m": n * 30, "y": n * 365}.get(unit, n)
-        dt = datetime.now(tz=timezone.utc) - timedelta(days=days)
-        return dt.strftime("%Y-%m-%d")
-    raise ValueError(
-        f"invalid --since value: {since!r} "
-        "(expected a positive window like '90d', '12w', '6m', '1y', or an ISO date 'YYYY-MM-DD')"
-    )
+    """Convert a short relative window, leaving other Git date expressions intact."""
+    match = _SINCE_WINDOW.fullmatch(since)
+    if match:
+        cutoff = _relative_cutoff(int(match.group(1)), match.group(2).lower())
+        return cutoff.date().isoformat()
+    return since
 
 
 def _parse_git_log_output(raw: str) -> list[dict]:

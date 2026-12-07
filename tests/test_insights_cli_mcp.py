@@ -61,7 +61,7 @@ class TestCLIInsightsCommand:
         htmls = list(out_dir.glob("*-insights.html"))
         assert len(htmls) == 1
 
-    @pytest.mark.parametrize("bad_since", ["bogus", "0d", "-5d"])
+    @pytest.mark.parametrize("bad_since", ["bogus", "0d", "-5d", "999999w", "99999999y"])
     def test_rejects_invalid_since(self, isolated_repo, bad_since):
         # Values starting with "-" must be passed as --since=-5d; otherwise
         # argparse treats them as a new option ("expected one argument").
@@ -70,6 +70,8 @@ class TestCLIInsightsCommand:
         assert res.returncode != 0
         err = res.stderr.lower()
         assert "90d" in err and "yyyy-mm-dd" in err
+        assert "traceback" not in err
+        assert "overflowerror" not in err
         out_dir = isolated_repo / ".claude" / "insights"
         assert not out_dir.exists() or not list(out_dir.glob("*-insights.html"))
 
@@ -99,7 +101,7 @@ class TestGenerateInsightsMCPTool:
             n_tokens = len(json.dumps(result)) // 4  # rough fallback
         assert n_tokens < 120
 
-    @pytest.mark.parametrize("bad_since", ["bogus", "0d", "-5d"])
+    @pytest.mark.parametrize("bad_since", ["bogus", "0d", "-5d", "999999w", "99999999y"])
     def test_rejects_invalid_since(self, isolated_repo, monkeypatch, bad_since):
         monkeypatch.setenv("COGNIREPO_GLOBAL_DIR", str(isolated_repo.parent / "global"))
         from interface.server.mcp_server import generate_insights
