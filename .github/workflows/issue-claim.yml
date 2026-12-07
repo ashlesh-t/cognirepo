@@ -1,0 +1,33 @@
+name: Issue claim reply
+
+# Runs from the DEFAULT branch (main) — GitHub does not run issue_comment
+# workflows from other branches. Never checks out PR code.
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: claim-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    # Cheap pre-filter: issues only (not PR comments), never bots.
+    if: ${{ !github.event.issue.pull_request && github.event.comment.user.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Reply to claim
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_MAX_DELAY_SECONDS: "300"
+        run: python scripts/community_triage.py claim
