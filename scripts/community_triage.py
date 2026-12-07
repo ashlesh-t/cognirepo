@@ -49,23 +49,31 @@ SAME_USER_WINDOW_MINUTES = 10
 
 # ── Claim detection ──────────────────────────────────────────────────────────
 
+# A claim must be `/claim` or a first-person request to take THIS issue. A missed claim costs one
+# manual reply; a wrong one assigns somebody who never asked, so these are deliberately strict.
+_SLASH_CLAIM_RE = re.compile(r"^\s*/claim\b", re.IGNORECASE | re.MULTILINE)
+# What is being claimed, which must end the phrase: "fix this?" yes, "fix this by doing X" no.
+_OBJECT = (r"(?:(?:this|it|the)(?: (?:issue|one|bug|task|feature))?(?: up)?(?: for you)?)"
+           r"(?=\s*(?:[^\w\s]|$)|\s+(?:please|pls|if|then)\b|\s+and (?:raise|open|submit|send))")
+_VERB = r"(?:work on|take up|take on|take|pick up|pick|tackle|fix|solve|try|handle|contribute to)"
 _CLAIM_PATTERNS = [
-    r"^\s*/claim\b",
-    r"\b(can|could|may|might) i (please )?(work on|take|pick|try|tackle|have|get|be assigned|contribute)",
-    r"\bassign (this|it|me)\b",
-    r"\bplease assign\b",
-    r"\bi('d| would)? (really )?(like|love|want) to (work on|take|pick|tackle|fix|contribute|solve|do)",
-    r"\bi('ll| will| can| could)( like to)? (work on|take|pick up|tackle|fix|solve)\b",
-    r"\bi('m| am) (going to|gonna|interested in) (work|take|pick|tackle|fix|solve)",
-    r"\bi('m| am) (working on|taking|picking up) (this|it)\b",
-    r"\blet me (work on|take|try|pick up|fix)\b",
-    r"\bworking on (this|it)\b",
+    rf"\b(?:can|could|may) i (?:please |also )?{_VERB} {_OBJECT}",
+    rf"\bi(?:'d| would)? (?:really )?(?:like|love|want) to {_VERB} {_OBJECT}",
+    rf"\bi(?:'ll| will| can| could) {_VERB} {_OBJECT}",
+    rf"\bi(?:'m| am) (?:working on|taking|picking up) {_OBJECT}",
+    rf"\bi(?:'m| am) interested in (?:working on|taking|fixing) {_OBJECT}",
+    rf"\blet me {_VERB} {_OBJECT}",
+    r"^\W*claiming (?:this|it)\b",
+    r"\bassign (?:me\b|(?:this|it|this issue|the issue) to me\b)",
+    r"\b(?:can|could|may) i (?:please )?be assigned(?: (?:to )?(?:this|it|the)(?: (?:issue|one))?)?(?=\s*(?:[^\w\s]|$))",
 ]
-_CLAIM_RE = re.compile("|".join(f"(?:{p})" for p in _CLAIM_PATTERNS), re.IGNORECASE | re.MULTILINE)
-_NEGATIVE_RE = re.compile(r"\b(unassign|not (going|able) to|can't|cannot|won't|no longer|stop working)\b", re.IGNORECASE)
+_CLAIM_RE = re.compile("|".join(f"(?:{p})" for p in _CLAIM_PATTERNS), re.IGNORECASE)
+_WITHDRAW_RE = re.compile(r"\b(?:unassign|no longer|stop working)\b", re.IGNORECASE)
+_NEGATION_RE = re.compile(r"\b(?:not|never|cannot)\b|n't\b", re.IGNORECASE)
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _CLOSING_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s+(?:[\w.-]+/[\w.-]+)?#(\d+)", re.IGNORECASE)
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s+([\w.-]+/[\w.-]+)?#(\d+)", re.IGNORECASE)
 
 
 def _strip_quotes_and_code(text: str) -> str:
@@ -75,19 +83,30 @@ def _strip_quotes_and_code(text: str) -> str:
 
 def is_claim(text: str) -> bool:
     """True when the comment reads as 'I want to work on this issue'. Biased to precision."""
-    body = _strip_quotes_and_code(text)
-    if not body.strip():
+    body = _strip_quotes_and_code(text).replace("’", "'")
+    if _WITHDRAW_RE.search(body):
         return False
-    if _NEGATIVE_RE.search(body):
-        return False
-    return bool(_CLAIM_RE.search(body))
+    if _SLASH_CLAIM_RE.search(body):
+        return True
+    for sentence in _SENTENCE_RE.split(body):
+        # "If not, can I take it?" is a claim, so that phrase is not a negation.
+        sentence = re.sub(r"\bif not\b,?", " ", sentence, flags=re.IGNORECASE)
+        # Only a negation BEFORE the request cancels it ("I'll take this: the not-found hint").
+        if any(not _NEGATION_RE.search(sentence[:m.start()]) for m in _CLAIM_RE.finditer(sentence)):
+            return True
+    return False
 
 
-def closing_refs(body: str) -> list[int]:
-    """Issue numbers referenced as 'Fixes #N' / 'Closes #N' / 'Resolves #N' (order kept, de-duped)."""
+def closing_refs(body: str, repo: str = "") -> list[int]:
+    """Issue numbers in 'Fixes #N' / 'Closes #N' / 'Resolves #N' (order kept, de-duped).
+
+    `owner/name#N` counts only when it names `repo`: another project's issue is not ours.
+    """
     seen: list[int] = []
     for m in _CLOSING_RE.finditer(_strip_quotes_and_code(body)):
-        n = int(m.group(1))
+        if m.group(1) and m.group(1).lower() != repo.lower():
+            continue
+        n = int(m.group(2))
         if n not in seen:
             seen.append(n)
     return seen
@@ -216,7 +235,7 @@ def decide_claim(commenter: str, assignees: list[str], open_pr: int | None,
 def _open_pr_for_issue(repo: str, number: int) -> int | None:
     prs = gh_api(["repos/" + repo + "/pulls?state=open&per_page=100"]) or []
     for pr in prs:
-        if number in closing_refs(pr.get("body") or ""):
+        if number in closing_refs(pr.get("body") or "", repo):
             return int(pr["number"])
     return None
 
@@ -331,7 +350,7 @@ def run_pr(event: dict, repo: str, max_delay: int) -> str:
 
     base = (pr.get("base") or {}).get("ref", "")
     extra = ""
-    refs = closing_refs(pr.get("body") or "")
+    refs = closing_refs(pr.get("body") or "", repo)
     issue_number = refs[0] if refs else None
     if issue_number is None:
         extra += PR_NO_ISSUE_EXTRA

@@ -36,8 +36,34 @@ def test_is_claim_negative(text):
     assert not ct.is_claim(text)
 
 
+@pytest.mark.parametrize("text", [
+    "Can I work on this issue please", "Could I take this one?", "I would like to work on this. Could you assign it to me?",
+    "Is anyone working on this? If not, I'd like to take it.", "If nobody has it, can I pick this up?",
+    "I can't reproduce it on Mac. Can I work on this?", "I’d love to work on this 🙂",
+    "I will fix this and open a PR", "assign me", "Claiming this. The fix wants to be one helper.",
+    "I'll take this \u2014 the not-found line gets the hint.", "I'm interested in working on this issue.",
+])
+def test_is_claim_more_positive(text):
+    assert ct.is_claim(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Is anyone working on this?", "Is anyone still working on it?", "Are you working on this?",
+    "I'm not working on this anymore", "Can I get more details?", "Can I get more details about this?",
+    "Could I have an example of the output?", "May I try to understand why this happens?",
+    "Can I fix this by setting the env var?", "Can I take a different approach here?",
+    "I will try it on my machine and report back", "Please assign this to @someone",
+    "You could assign this label instead", "I don't think I can take this",
+    "I was working on this last year", "Can I ask a question?",
+])
+def test_is_claim_never_assigns_on_questions(text):
+    assert not ct.is_claim(text)
+
+
 def test_closing_refs():
-    assert ct.closing_refs("Fixes #12 and closes #7, also resolves o/r#12") == [12, 7]
+    assert ct.closing_refs("Fixes #12 and closes #7, also resolves o/r#12", "o/r") == [12, 7]
+    assert ct.closing_refs("Fixes O/R#4", "o/r") == [4]
+    assert ct.closing_refs("Fixes someorg/somelib#3", "o/r") == []
     assert ct.closing_refs("related to #5") == []
     assert ct.closing_refs("> fixes #9") == []
 
