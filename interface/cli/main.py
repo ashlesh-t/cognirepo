@@ -5743,8 +5743,16 @@ def _main():
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
                 if not _locs:
-                    print(f"No definition found for: {args.name!r}")
-                    _maybe_tip_index_repo()
+                    # COG-35: a bare "not found" reads like a confirmed absence.
+                    # On an indexed repo the usual cause is a brand-new or changed
+                    # file that is not in the index yet — name the next command.
+                    # (The cold-start tip in _maybe_tip_index_repo() is covered by
+                    # this line now, so the lookup-symbol call site no longer
+                    # prints it separately.)
+                    print(
+                        f"No definition found for: {args.name!r}. "
+                        "If it is in a new or changed file, run: cognirepo index-repo ."
+                    )
                 else:
                     for _loc in _locs:
                         if "hint" in _loc:
