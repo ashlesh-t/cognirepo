@@ -3517,8 +3517,6 @@ def _hook_block(event: str = "post-commit") -> str:
             "fi\n"
         )
     run = (
-        "cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
-        if event == "post-commit" else
         "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
         "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
         "      else\n"

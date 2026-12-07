@@ -145,6 +145,22 @@ def test_huge_change_runs_a_full_reindex_instead_of_a_giant_argv(repo, monkeypat
     assert out.startswith("index-repo .") and "--files" not in out
 
 
+def test_post_commit_huge_change_runs_full_reindex(repo, monkeypatch):
+    import interface.cli.main as cli
+    block = cli._hook_block("post-commit")
+    assert f"-gt {cli._HOOK_FULL_REINDEX_FILES}" in block
+    assert "cognirepo index-repo ." in block
+
+    monkeypatch.setattr(cli, "_HOOK_FULL_REINDEX_FILES", 3)
+    assert cli._cmd_install_hooks() == 0
+    for i in range(5):
+        (repo / f"c{i}.py").write_text("x = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "many in one commit")
+    out = _wait_calls(repo)
+    assert out.startswith("index-repo .") and "--files" not in out
+
+
 def test_user_commands_after_our_block_still_run(repo):
     hook = repo / ".git" / "hooks" / "post-checkout"
     marker = repo / "ran_after.txt"

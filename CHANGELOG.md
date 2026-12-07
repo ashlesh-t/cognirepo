@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 ## [Unreleased]
 
 ### Fixed
+- The post-commit hook now applies the 1000-changed-file full-reindex threshold like the other hooks, instead of passing every changed file to `index-repo --files` (#349).
 - `cognirepo insights --since` and the `generate_insights` MCP tool reject invalid windows such as `bogus`, `0d`, and `-5d`, and point at the accepted `90d` / `YYYY-MM-DD` forms (#369).
 
 - **Race condition in org registry (orgs.json).** Concurrent `cognirepo org link` commands no longer lose registrations (#359). The org registry (`orgs.json`) now uses the re-entrant lock from `core/config/lock.py` for all mutating operations (create_org, link_repo_to_org, unlink_repo_from_org, create_project, link_repo_to_project, unlink_repo_from_project, purge_stale_repos). The one-time ID backfill migration is also protected by the lock.
