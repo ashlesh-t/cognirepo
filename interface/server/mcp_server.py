@@ -2388,9 +2388,11 @@ def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
     from intelligence.orchestrator.insights_collector import collect  # pylint: disable=import-outside-toplevel
     from interface.tools import insights as _insights_tool  # pylint: disable=import-outside-toplevel
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
 
+    validated_since = validate_since(since)
     target = os.path.abspath(repo_path) if repo_path else os.getcwd()
-    model = collect(target, since=since)
+    model = collect(target, since=validated_since)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     result = _insights_tool.generate(model, target, now)
     with _repo_ctx(repo_path):

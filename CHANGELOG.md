@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ### Fixed
 - The post-commit hook now applies the 1000-changed-file full-reindex threshold like the other hooks, instead of passing every changed file to `index-repo --files` (#349).
+- `cognirepo insights --since` and the `generate_insights` MCP tool reject invalid windows such as `bogus`, `0d`, and `-5d`, and point at the accepted `90d` / `YYYY-MM-DD` forms (#369).
 
 - **Race condition in org registry (orgs.json).** Concurrent `cognirepo org link` commands no longer lose registrations (#359). The org registry (`orgs.json`) now uses the re-entrant lock from `core/config/lock.py` for all mutating operations (create_org, link_repo_to_org, unlink_repo_from_org, create_project, link_repo_to_project, unlink_repo_from_project, purge_stale_repos). The one-time ID backfill migration is also protected by the lock.
 - **`cognirepo delete` no longer loses concurrent org-registry updates (#359).** `delete --org`, `delete --project-name` and the no-args unlink now remove their entries through locked helpers (`delete_org`, `delete_project`, `unlink_repo_from_all_orgs`) instead of reading and saving `orgs.json` unlocked. `delete --project-name` is scoped to the org shown in the confirmation prompt, so a project that moved to another org between the prompt and the delete is never removed from the wrong org. Confirmation prompts and `rmtree` still run outside the lock; the registry entry is removed first and each folder delete failure is ignored as before.
