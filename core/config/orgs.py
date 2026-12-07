@@ -96,6 +96,7 @@ def _load_orgs() -> dict:
 
 
 def _save_orgs(orgs: dict) -> None:
+    """Write orgs.json. Callers must hold _orgs_lock(). This function does not lock on its own."""
     path = get_orgs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
@@ -156,6 +157,51 @@ def unlink_repo_from_org(repo_path: str, org_name: str) -> bool:
             _save_orgs(orgs)
             return True
         return False
+
+
+def delete_org(org_name: str) -> list[str]:
+    """Remove an org from the registry under the lock.
+
+    Returns the shared_memory_path values of its projects so the caller can
+    delete those directories after the lock is released. Returns [] if the org
+    is not found. No folders are removed while the lock is held.
+    """
+    with _orgs_lock():
+        orgs = _load_orgs_raw()
+        org_data = orgs.pop(org_name, None)
+        if org_data is None:
+            return []
+        paths = [
+            proj["shared_memory_path"]
+            for proj in org_data.get("projects", {}).values()
+            if proj.get("shared_memory_path")
+        ]
+        _save_orgs(orgs)
+        return paths
+
+
+def unlink_repo_from_all_orgs(abs_path: str) -> bool:
+    """Remove abs_path from every org and project repos list under the lock.
+
+    Returns True if anything changed (and orgs.json was saved).
+    """
+    abs_path = os.path.abspath(abs_path)
+    with _orgs_lock():
+        orgs = _load_orgs_raw()
+        changed = False
+        for org_data in orgs.values():
+            repos = org_data.get("repos", [])
+            if abs_path in repos:
+                repos.remove(abs_path)
+                changed = True
+            for proj in org_data.get("projects", {}).values():
+                proj_repos = proj.get("repos", [])
+                if abs_path in proj_repos:
+                    proj_repos.remove(abs_path)
+                    changed = True
+        if changed:
+            _save_orgs(orgs)
+        return changed
 
 
 def get_repo_org(repo_path: str) -> str | None:
@@ -230,6 +276,35 @@ def unlink_repo_from_project(repo_path: str, org_name: str, project_name: str) -
             _save_orgs(orgs)
             return True
         return False
+
+
+def delete_project(
+    project_name: str, org_name: str | None = None
+) -> tuple[str | None, list[str]]:
+    """Remove a project from the registry under the lock.
+
+    When ``org_name`` is given, only that org is checked. This keeps a delete
+    scoped to the org shown in the confirmation prompt: if the project vanishes
+    (or the same name appears in another org) while the user is confirming, the
+    other org is never touched.
+
+    Without ``org_name``, the first match wins, preserving the old behaviour for
+    callers that have not resolved an org first.
+
+    Returns (org_name, [shared_memory_path]) or (None, []) if not found. No
+    folders are removed while the lock is held.
+    """
+    with _orgs_lock():
+        orgs = _load_orgs_raw()
+        names = [org_name] if org_name is not None else list(orgs)
+        for name in names:
+            projects = orgs.get(name, {}).get("projects", {})
+            if project_name in projects:
+                proj = projects.pop(project_name)
+                _save_orgs(orgs)
+                smp = proj.get("shared_memory_path")
+                return name, [smp] if smp else []
+        return None, []
 
 
 def get_repo_project(repo_path: str) -> tuple[str, str] | None:
