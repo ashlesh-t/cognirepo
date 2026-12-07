@@ -147,7 +147,7 @@ cognirepo doctor [OPTIONS]
 |------|---------|-------------|
 | `--verbose`, `-v` | `False` | Show optional component checks |
 | `--fix` | `False` | Auto-fix FAISS corruption or dimension mismatch |
-| `--release-check` | `False` | Also run release-readiness checks (v0.x references, old tier names in docs) |
+| `--release-check` | `False` | Scan Markdown documentation for legacy release references and deprecated tier names, excluding changelogs, planning documents and migration history |
 | `--json` | `False` | Output the diagnostics as JSON (machine-readable); combine with `--resources` for the resource report |
 | `--resources` | `False` | Instead of the health checks, print where memory and disk go: every cognirepo process (resident memory, age, repo, stale flag), the size of each `.cognirepo/` subdirectory with its largest files, and set-aside/left-over files (quarantines, `.stale`, scratch). Read-only; add `--json` for scripts. See [RESOURCES.md](RESOURCES.md) |
 

@@ -188,7 +188,6 @@ omit = [
     "setup.py",
     # Background / CLI-interactive / org-runtime modules with 0% pytest coverage.
     # These require live network, org setup, or interactive TTY — not unit-testable.
-    "interface/cli/release_check.py",
     "interface/cli/wizard.py",
     "interface/cli/seed.py",
     "intelligence/indexer/doc_ingester.py",
