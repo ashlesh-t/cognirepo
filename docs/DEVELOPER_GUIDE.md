@@ -77,9 +77,9 @@ async def handle_my_new_tool(name: str, arguments: dict) -> list[TextContent]:
 
 Also add the tool definition to `@server.list_tools()`.
 
-### 3. Register in `interface/adapters/openai_spec.py`
+### 3. Regenerate tool specs
 
-Add a JSON schema entry for the tool so it appears in the OpenAI-compatible spec.
+Run `python scripts/gen_tool_specs.py` to regenerate `interface/server/manifest.json`, `glama.json`, and the OpenAI/Cursor specs in `interface/adapters/`.
 
 ### 4. Write tests
 
