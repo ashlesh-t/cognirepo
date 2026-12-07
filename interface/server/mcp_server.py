@@ -16,6 +16,7 @@ import logging
 import os
 import threading
 import time
+from functools import wraps
 from mcp.server.fastmcp import FastMCP
 
 from core.config.logging import setup_logging, new_trace_id
@@ -639,6 +640,13 @@ def _wrap_list_tools_for_client() -> bool:
         return False
 
 
+def _store_busy_result(tool_name: str, exc: LockTimeout) -> dict:
+    """Return the same retryable response for traced and lightweight write tools."""
+    logger.warning("mcp.tool.store_busy tool=%s lock=%s", tool_name,
+                   getattr(exc, "lock_path", None) or getattr(exc, "lock_file", "?"))
+    return {"error": busy_message(exc), "busy": True, "retryable": True, "tool": tool_name}
+
+
 def _traced(tool_name: str, fn, *args, **kwargs):
     """
     Run a tool function with:
@@ -696,11 +704,9 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         # store_lock(), or a raw filelock.Timeout from a lock that has not been moved onto it). Not a
         # crash and not data loss: nothing was written under the lock we could not take. Tell the
         # agent plainly that it can retry, instead of a filelock traceback (COGNIREPO-141).
-        logger.warning("mcp.tool.store_busy tool=%s lock=%s", tool_name,
-                       getattr(exc, "lock_path", None) or getattr(exc, "lock_file", "?"))
         _emit_tool_event("tool.error", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
                          error="StoreBusy", retryable=True)
-        return {"error": busy_message(exc), "busy": True, "retryable": True, "tool": tool_name}
+        return _store_busy_result(tool_name, exc)
     except Exception as exc:
         logger.exception("mcp.tool.error", extra={"tool": tool_name})
         _emit_tool_event("tool.error", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
@@ -708,6 +714,18 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         raise
     finally:
         _TOOL_SEMAPHORE.release()
+
+
+def _handles_store_busy(fn):
+    """Handle lock contention without adding concurrency gates to lightweight writes."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except LockTimeout as exc:
+            return _store_busy_result(fn.__name__, exc)
+
+    return wrapped
 
 
 @mcp.tool()
@@ -742,6 +760,7 @@ def store_memory(text: str, source: str = "", repo_path: str | None = None) -> d
 
 
 @mcp.tool()
+@_handles_store_busy
 def supersede_learning(
     old_id: str,
     new_text: str,
@@ -774,6 +793,9 @@ def supersede_learning(
                 _sm = _SM()
                 _sm.store(new_text)
                 new_chroma_id = str(_sm.db._next_id - 1)
+        except LockTimeout:
+            # A busy vector store is retryable, not a missing learning-store ID.
+            raise
         except Exception:  # pylint: disable=broad-except
             # Not a numeric vector ID — fall through to learning-store path.
             pass
@@ -816,6 +838,7 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_decision(
     summary: str,
     rationale: str = "",
@@ -1028,6 +1051,7 @@ def org_dependencies(depth: int = 2) -> dict:
 
 
 @mcp.tool()
+@_handles_store_busy
 def link_repos(
     src_repo: str,
     dst_repo: str,
@@ -1790,6 +1814,7 @@ def episodic_search(
 
 
 @mcp.tool()
+@_handles_store_busy
 def log_episode(
     event: str,
     metadata: dict | None = None,
@@ -2363,9 +2388,11 @@ def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
     from intelligence.orchestrator.insights_collector import collect  # pylint: disable=import-outside-toplevel
     from interface.tools import insights as _insights_tool  # pylint: disable=import-outside-toplevel
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
 
+    validated_since = validate_since(since)
     target = os.path.abspath(repo_path) if repo_path else os.getcwd()
-    model = collect(target, since=since)
+    model = collect(target, since=validated_since)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     result = _insights_tool.generate(model, target, now)
     with _repo_ctx(repo_path):
@@ -2446,6 +2473,7 @@ def get_user_profile(repo_path: str | None = None) -> dict:
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_user_preference(
     preference_key: str,
     preference_value: str,
@@ -2520,6 +2548,7 @@ def get_error_patterns(min_count: int = 1, repo_path: str | None = None) -> list
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_error(
     error_type: str,
     message: str = "",

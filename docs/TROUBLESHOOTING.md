@@ -283,6 +283,9 @@ pip install --upgrade cognirepo
 Another process (often another agent saving a large index) held a store lock for longer than this one
 would wait (15 s for most stores). **Nothing was changed** — retry in a moment. The CLI exits 75
 (`EX_TEMPFAIL`); an MCP tool returns `{"error": …, "busy": true, "retryable": true}`.
+The response also names the `tool`. This applies to write tools including `log_episode`,
+`record_decision`, `supersede_learning`, `record_error`, `record_user_preference`, and `link_repos`,
+as well as the traced memory/retrieval tools. A busy write does not return its success flag.
 
 If it persists, look for something stuck rather than touching lock files (they are OS advisory locks; the
 kernel releases them when a process dies, and deleting the file does nothing useful):

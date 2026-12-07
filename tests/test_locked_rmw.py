@@ -34,10 +34,19 @@ def _run_workers(tmp_path, body: str, n: int = 8, timeout: int = 180) -> None:
         f"sys.path.insert(0, {_REPO!r})\n"
         "WORKER = int(sys.argv[1])\n"
     )
-    env = dict(os.environ, COGNIREPO_DIR=str(tmp_path / ".cognirepo"))
+    # Set both COGNIREPO_DIR (project scope) and COGNIREPO_GLOBAL_DIR (global scope for orgs.json)
+    env = dict(os.environ,
+               COGNIREPO_DIR=str(tmp_path / ".cognirepo"),
+               COGNIREPO_GLOBAL_DIR=str(tmp_path / ".cognirepo-global"))
     procs = [
-        subprocess.Popen([sys.executable, "-c", preamble + body, str(i)], cwd=tmp_path, env=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        subprocess.Popen(
+            [sys.executable, "-c", preamble + body, str(i)],
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
         for i in range(n)
     ]
     failures = []
@@ -285,3 +294,224 @@ class TestProjectMemoryStress:
         import faiss
         idx = faiss.read_index(str(base / "vector_db" / "semantic.index"))
         assert idx.ntotal == 40 and len(meta) == 40 and len({m["text"] for m in meta}) == 40
+
+
+class TestOrgRegistryStress:
+    """Stress tests for the orgs.json registry under concurrent access.
+
+    These tests verify that the lock in orgs.py prevents lost updates when
+    multiple processes call link_repo_to_org, create_project, etc. simultaneously.
+    """
+
+    def test_parallel_link_repo_to_org_all_kept(self, isolated_cognirepo):
+        """N parallel link_repo_to_org calls → all N repos appear in list_orgs()."""
+        body = (
+            "import os\n"
+            "from core.config.orgs import create_org, link_repo_to_org\n"
+            # Each worker creates its own org to avoid test interference
+            "create_org('stress-org')\n"
+            "repo_path = os.path.abspath(f'repo-{WORKER}')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+        )
+        _run_workers(isolated_cognirepo, body, n=8)
+
+        from core.config.orgs import list_orgs
+        orgs = list_orgs()
+        repos = orgs["stress-org"]["repos"]
+        assert len(repos) == 8, f"lost {8 - len(repos)} repo registrations"
+        # Since multiple workers race to create the org, repos from all should be present
+        expected = {os.path.abspath(f"repo-{i}") for i in range(8)}
+        assert set(repos) == expected
+
+    def test_parallel_create_project_all_kept(self, isolated_cognirepo):
+        """N parallel create_project calls → all N projects appear."""
+        body = (
+            "from core.config.orgs import create_org\n"
+            "create_org('stress-org')\n"
+            "from core.config.orgs import create_project\n"
+            "create_project('stress-org', f'project-{WORKER}', 'desc')\n"
+        )
+        _run_workers(isolated_cognirepo, body, n=8)
+
+        from core.config.orgs import list_projects
+        projects = list_projects("stress-org")
+        assert len(projects) == 8, f"lost {8 - len(projects)} project creations"
+        assert {f"project-{i}" for i in range(8)} == set(projects.keys())
+
+    def test_mixed_parallel_ops_no_lost_updates(self, isolated_cognirepo):
+        """Mixed parallel links and creates — no lost updates."""
+        # 4 link workers × 2 repos = 8 expected repos
+        # 4 create workers × 2 projects = 8 expected projects
+        link_body = (
+            "import os\n"
+            "from core.config.orgs import create_org, link_repo_to_org\n"
+            "create_org('stress-org')\n"
+            "repo_path = os.path.abspath(f'mixed-link-{WORKER}-0')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+            "repo_path = os.path.abspath(f'mixed-link-{WORKER}-1')\n"
+            "os.makedirs(repo_path, exist_ok=True)\n"
+            "link_repo_to_org(repo_path, 'stress-org')\n"
+        )
+        create_body = (
+            "from core.config.orgs import create_org\n"
+            "create_org('stress-org')\n"
+            "from core.config.orgs import create_project\n"
+            "create_project('stress-org', f'mixed-proj-{WORKER}-0', 'desc')\n"
+            "create_project('stress-org', f'mixed-proj-{WORKER}-1', 'desc')\n"
+        )
+
+        env = dict(os.environ,
+                   COGNIREPO_DIR=str(isolated_cognirepo / ".cognirepo"),
+                   COGNIREPO_GLOBAL_DIR=str(isolated_cognirepo / ".cognirepo-global"))
+        pre = f"import sys\nsys.path.insert(0, {_REPO!r})\nWORKER = int(sys.argv[1])\n"
+        procs = []
+
+        # 4 link workers (0-3)
+        for i in range(4):
+            procs.append(subprocess.Popen(
+                [sys.executable, "-c", pre + link_body, str(i)],
+                cwd=isolated_cognirepo, env=env, stderr=subprocess.PIPE, text=True
+            ))
+        # 4 create workers (4-7)
+        for i in range(4, 8):
+            procs.append(subprocess.Popen(
+                [sys.executable, "-c", pre + create_body, str(i)],
+                cwd=isolated_cognirepo, env=env, stderr=subprocess.PIPE, text=True
+            ))
+
+        for p in procs:
+            _, err = p.communicate(timeout=180)
+            assert p.returncode == 0, err[-500:]
+
+        from core.config.orgs import list_orgs, list_projects
+        orgs = list_orgs()
+        repos = orgs["stress-org"]["repos"]
+        # 4 link workers × 2 = 8 expected repos
+        expected_repos = {os.path.abspath(f"mixed-link-{i}-{j}") for i in range(4) for j in range(2)}
+        assert set(repos) == expected_repos, f"expected {expected_repos}, got {set(repos)}"
+
+        projects = list_projects("stress-org")
+        # 4 create workers × 2 = 8 expected projects
+        expected_projects = {f"mixed-proj-{i}-{j}" for i in range(4, 8) for j in range(2)}
+        assert set(projects.keys()) == expected_projects, f"expected {expected_projects}, got {set(projects.keys())}"
+
+
+class TestDeleteRace:
+    """`cognirepo delete` must mutate the registry under the same lock as linkers."""
+
+    def test_links_survive_concurrent_delete_org(self, isolated_cognirepo):
+        """Links acknowledged while another process deletes orgs must all survive."""
+        from core.config.orgs import create_org
+
+        create_org("keeper")
+        body = (
+            "import os\n"
+            "from core.config.orgs import create_org, create_project, delete_org\n"
+            "from core.config.orgs import link_repo_to_org\n"
+            "if WORKER == 0:\n"
+            "    acked = []\n"
+            "    for i in range(30):\n"
+            "        path = os.path.abspath(f'keeper-repo-{i}')\n"
+            "        os.makedirs(path, exist_ok=True)\n"
+            "        if link_repo_to_org(path, 'keeper'):\n"
+            "            acked.append(path)\n"
+            "    with open('acked.txt', 'w', encoding='utf-8') as f:\n"
+            "        f.write('\\n'.join(acked))\n"
+            "else:\n"
+            # Recreate the org every iteration so each delete has something to
+            # remove and actually contends with the link writer.
+            "    removed = 0\n"
+            "    for i in range(30):\n"
+            "        create_org('doomed')\n"
+            "        create_project('doomed', f'proj-{i}', 'desc')\n"
+            "        if delete_org('doomed'):\n"
+            "            removed += 1\n"
+            "    with open('removed.txt', 'w', encoding='utf-8') as f:\n"
+            "        f.write(str(removed))\n"
+        )
+        _run_workers(isolated_cognirepo, body, n=2)
+
+        acked = [
+            line for line in (isolated_cognirepo / "acked.txt").read_text().splitlines() if line
+        ]
+        assert len(acked) == 30
+        # Every delete ran against a fresh org, so a skipped delete would be
+        # visible here instead of silently passing.
+        assert int((isolated_cognirepo / "removed.txt").read_text()) == 30
+        from core.config.orgs import list_orgs
+        orgs = list_orgs()
+        assert "doomed" not in orgs, "the final delete did not remove the recreated org"
+        missing = set(acked) - set(orgs["keeper"]["repos"])
+        assert not missing, f"lost {len(missing)} acknowledged links: {sorted(missing)[:5]}"
+
+    def test_delete_project_is_scoped_to_the_prompted_org(self, isolated_cognirepo):
+        """A same-named project in another org must not be the one deleted."""
+        from core.config.orgs import create_project, delete_project, list_projects
+
+        create_project("org-a", "shared-name", "a")
+        create_project("org-b", "shared-name", "b")
+
+        org_name, paths = delete_project("shared-name", "org-a")
+
+        assert org_name == "org-a"
+        assert len(paths) == 1
+        assert list_projects("org-a") == {}
+        assert "shared-name" in list_projects("org-b")
+
+    def test_delete_project_does_not_fall_back_to_another_org(self, isolated_cognirepo):
+        """If the prompted org no longer has the project, do not delete another org's."""
+        from core.config.orgs import create_project, delete_project, list_projects
+
+        create_project("org-b", "shared-name", "b")
+
+        assert delete_project("shared-name", "org-a") == (None, [])
+        assert "shared-name" in list_projects("org-b")
+
+    def test_delete_org_leaves_other_org_and_its_repos(self, isolated_cognirepo):
+        from core.config.orgs import (
+            create_org,
+            create_project,
+            delete_org,
+            link_repo_to_org,
+            list_orgs,
+            list_projects,
+        )
+
+        create_org("keeper")
+        create_org("doomed")
+        repo = os.path.abspath("keeper-repo")
+        os.makedirs(repo, exist_ok=True)
+        link_repo_to_org(repo, "keeper")
+        create_project("doomed", "proj", "desc")
+        doomed_path = list_projects("doomed")["proj"]["shared_memory_path"]
+
+        assert delete_org("doomed") == [doomed_path]
+        orgs = list_orgs()
+        assert "doomed" not in orgs
+        assert orgs["keeper"]["repos"] == [repo]
+
+    def test_delete_missing_org_returns_empty_and_does_not_write(self, isolated_cognirepo):
+        from core.config.orgs import create_org, delete_org
+        from core.config.paths import get_orgs_path
+
+        create_org("keeper")
+        path = pathlib.Path(get_orgs_path())
+        before = path.read_bytes()
+        assert delete_org("missing") == []
+        assert path.read_bytes() == before
+
+    def test_unlink_absent_repo_changes_nothing(self, isolated_cognirepo):
+        from core.config.orgs import create_org, link_repo_to_org, unlink_repo_from_all_orgs
+        from core.config.paths import get_orgs_path
+
+        create_org("keeper")
+        linked = os.path.abspath("linked-repo")
+        os.makedirs(linked, exist_ok=True)
+        link_repo_to_org(linked, "keeper")
+        path = pathlib.Path(get_orgs_path())
+        before = path.read_bytes()
+
+        assert unlink_repo_from_all_orgs(os.path.abspath("absent-repo")) is False
+        assert path.read_bytes() == before
