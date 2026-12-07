@@ -1,0 +1,34 @@
+name: PR welcome
+
+# pull_request_target so fork PRs get a write-capable token for COMMENTS ONLY.
+# SECURITY: this job checks out the BASE branch (the default for this trigger) and
+# must never check out, build, install or execute the PR head. The script only reads
+# the event payload and REST API.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-welcome-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  welcome:
+    if: ${{ github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4   # base branch only; do NOT set `ref:` to the PR head
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Post welcome
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_MAX_DELAY_SECONDS: "300"
+        run: python scripts/community_triage.py pr
