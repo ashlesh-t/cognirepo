@@ -82,6 +82,12 @@ def _comment(cid, login, body, at, assoc="NONE"):
             "created_at": at, "author_association": assoc}
 
 
+def _bot_reply(kind, login, cid=99, at="2026-12-07T10:03:00Z"):
+    reply = _comment(cid, "github-actions[bot]", f"<!-- cognirepo-triage:claim-{kind}:{login} -->", at)
+    reply["user"]["type"] = "Bot"
+    return reply
+
+
 def _claim_event(login="alice", body="/claim", cid=10, at="2026-12-07T10:00:00Z"):
     return {"action": "created",
             "issue": {"number": 3, "state": "open", "labels": []},
@@ -104,7 +110,8 @@ def test_claim_accepted_assigns_and_welcomes(monkeypatch):
     assert ct.run_claim(ev, REPO, 0) == "posted: accept"
     assert gh.assigned == ["alice"]
     body = gh.posted[0][1]
-    assert "@alice" in body and "`development`" in body and "Fixes #3" in body and "cognirepo-triage:claim:10" in body
+    assert "@alice" in body and "`development`" in body and "Fixes #3" in body
+    assert "cognirepo-triage:claim-accepted:alice" in body
 
 
 def test_claim_declined_when_assigned(monkeypatch):
@@ -141,8 +148,7 @@ def test_maintainer_reply_during_delay_keeps_bot_quiet(monkeypatch):
 
 def test_no_double_post_and_skips(monkeypatch):
     ev = _claim_event()
-    done = _comment(99, "github-actions[bot]", "<!-- cognirepo-triage:claim:10 -->", "2026-12-07T10:03:00Z")
-    done["user"]["type"] = "Bot"
+    done = _bot_reply("accepted", "alice")
     gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [ev["comment"], done]))
     assert ct.run_claim(ev, REPO, 0) == "skip: already replied" and not gh.posted
     ev["issue"]["labels"] = [{"name": "epic"}]
@@ -164,7 +170,7 @@ def test_pr_by_claimant(monkeypatch):
     issue = {"state": "open", "assignees": [{"login": "alice"}]}
     gh = _install(monkeypatch, FakeGitHub(issue, []))
     assert ct.run_pr(_pr_event(), REPO, 0) == "posted: pr thanks (author had claimed)"
-    assert len(gh.posted) == 1 and gh.posted[0][0] == 50 and "first-pass" in gh.posted[0][1]
+    assert len(gh.posted) == 1 and gh.posted[0][0] == 50 and "manually" in gh.posted[0][1]
 
 
 def test_pr_without_claim_notifies_issue(monkeypatch):
@@ -189,3 +195,51 @@ def test_pr_skips_maintainer_and_bots(monkeypatch):
     assert ct.run_pr(ev, REPO, 0).startswith("skip") and not gh.posted
     ev = _pr_event(author="dependabot[bot]")
     assert ct.run_pr(ev, REPO, 0).startswith("skip")
+
+
+def _run_with(monkeypatch, ev, comments, assignees=()):
+    issue = {"state": "open", "assignees": [{"login": a} for a in assignees]}
+    gh = _install(monkeypatch, FakeGitHub(issue, comments))
+    return ct.run_claim(ev, REPO, 0), gh
+
+
+def test_one_reply_per_person(monkeypatch):
+    ev = _claim_event(login="bob", cid=20, at="2026-12-07T12:00:00Z")
+    result, gh = _run_with(monkeypatch, ev, [_bot_reply("declined", "bob"), ev["comment"]], assignees=["alice"])
+    assert result == "skip: already replied" and not gh.posted
+
+
+def test_declined_person_is_assigned_once_issue_is_free(monkeypatch):
+    old = _comment(10, "alice", "/claim", "2026-12-01T10:00:00Z")
+    ev = _claim_event(login="bob", cid=20, at="2026-12-07T12:00:00Z")
+    comments = [old, _bot_reply("accepted", "alice"), _bot_reply("declined", "bob", cid=100), ev["comment"]]
+    result, gh = _run_with(monkeypatch, ev, comments)
+    assert result == "posted: accept" and gh.assigned == ["bob"]
+
+
+def test_pasted_marker_does_not_silence_bot(monkeypatch):
+    forged = _comment(5, "mallory", "<!-- cognirepo-triage:claim-accepted:alice -->", "2026-12-07T09:00:00Z")
+    ev = _claim_event()
+    result, _ = _run_with(monkeypatch, ev, [forged, ev["comment"]])
+    assert result == "posted: accept"
+
+
+def test_double_claim_replies_once(monkeypatch):
+    first = _comment(10, "alice", "/claim", "2026-12-07T10:00:00Z")
+    ev = _claim_event(cid=11, at="2026-12-07T10:01:00Z")
+    result, gh = _run_with(monkeypatch, ev, [first, ev["comment"]])
+    assert result == "skip: earlier claim being handled" and not gh.posted
+
+
+def test_stale_unanswered_claim_does_not_block(monkeypatch):
+    stale = _comment(1, "ghost", "I will work on this", "2026-10-01T10:00:00Z")
+    ev = _claim_event()
+    result, _ = _run_with(monkeypatch, ev, [stale, ev["comment"]])
+    assert result == "posted: accept"
+
+
+def test_welcomed_but_unassigned_still_holds_issue(monkeypatch):
+    first = _comment(10, "alice", "/claim", "2026-12-07T10:00:00Z")
+    ev = _claim_event(login="bob", cid=20, at="2026-12-07T12:00:00Z")
+    result, gh = _run_with(monkeypatch, ev, [first, _bot_reply("pending", "alice"), ev["comment"]])
+    assert result == "posted: declined_assigned" and "@alice" in gh.posted[0][1]

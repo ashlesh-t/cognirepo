@@ -11,9 +11,8 @@ permissions:
   issues: write
   pull-requests: read
 
-concurrency:
-  group: claim-${{ github.event.issue.number }}
-  cancel-in-progress: false
+# Deliberately no `concurrency` group: GitHub keeps only one pending run per group, so a
+# later comment would cancel a waiting claim. The script resolves races itself.
 
 jobs:
   reply:

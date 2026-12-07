@@ -44,11 +44,11 @@ criteria, and links the relevant `DEVELOPER_GUIDE.md` recipe. Common categories:
 
 Comment `/claim` (or something like "can I work on this?") on an issue. If nobody else has it
 and no open PR already links to it, a bot assigns it to you and replies within a few minutes.
-If it is taken, the bot tells you who has it. Claims go to the earliest comment. A claim with
-no PR after about 2 weeks may be freed up for others.
+If it is taken, the bot tells you who has it. Claims go to the earliest comment, and the bot
+replies to you once per issue. For anything else, ask on the issue and a maintainer will answer.
 
 When you open a PR, add `Fixes #N` to the description so it links to the issue. The bot posts
-a short acknowledgement; a bot does a first-pass check, then a maintainer reviews and gives the
+a short acknowledgement, then a maintainer reviews it and gives the
 final verdict. The logic lives in `scripts/community_triage.py` (workflows: `issue-claim.yml`,
 `pr-welcome.yml`).
 

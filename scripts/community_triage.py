@@ -18,13 +18,16 @@ Safety properties (do not weaken):
     payload and the GitHub REST API, and only posts comments / assigns issues.
   * Untrusted text (comment bodies, PR bodies) is read from the event JSON file, never
     interpolated into a shell command.
-  * Every reply carries a hidden marker so a re-run never double-posts.
+  * Every reply carries a hidden marker. Only markers in BOT comments are trusted.
+  * One reply per person per issue. The single exception: someone told "taken" who
+    claims again once the issue is free is assigned and welcomed.
   * Replies are delayed by a random 0..TRIAGE_MAX_DELAY_SECONDS so they do not land at
     bot speed, and the state is re-read AFTER the delay so a maintainer reply or a
     competing claim made in the meantime is respected.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import random
@@ -39,6 +42,10 @@ REVIEW_TARGET_BRANCH = "development"
 # Issues carrying one of these labels are not open for claiming.
 NOT_CLAIMABLE_LABELS = frozenset({"epic", "wontfix", "invalid", "duplicate", "question"})
 DEFAULT_MAX_DELAY_SECONDS = 300
+# An unanswered claim older than this no longer blocks a newer one.
+CLAIM_HOLD_DAYS = 14
+# A second claim by the same person within this window belongs to the run already waiting.
+SAME_USER_WINDOW_MINUTES = 10
 
 # ── Claim detection ──────────────────────────────────────────────────────────
 
@@ -112,7 +119,7 @@ If anything is unclear, ask here or on [Discord]({discord}). No question is too 
 
 CLAIM_DECLINED_ASSIGNED = """Thanks for your interest, @{user}! This issue is already being worked on by @{assignee}, so I can't assign it to you right now.
 
-There are other open [`good first issue`]({label_url}) items that might suit you. If @{assignee} goes quiet for about 2 weeks, the issue will be freed up and you're welcome to ask again.
+There are other open [`good first issue`]({label_url}) items that might suit you.
 
 """ + BOT_SIGNATURE
 
@@ -122,7 +129,7 @@ CLAIM_DECLINED_PR = """Thanks, @{user}! There's already an open PR for this: #{p
 
 PR_THANKS = """Thanks for the PR, @{user}! 🙏 I'll review it carefully and update the status here.
 
-Review process: a bot does a quick first-pass check against the issue, then I review manually and give the final verdict. The bot's comment is advisory only.
+I review every PR manually and give the final verdict here.
 {extra}
 """ + BOT_SIGNATURE
 
@@ -174,7 +181,12 @@ def _post_comment(repo: str, number: int, body: str) -> None:
 
 
 def _already_posted(comments: list[dict], mark: str) -> bool:
-    return any(mark in (c.get("body") or "") for c in comments)
+    # Only the bot's own comments count, so nobody can silence it by pasting a marker.
+    return any(mark in (c.get("body") or "") for c in comments if _is_bot(c.get("user") or {}))
+
+
+def _parse_time(stamp: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
 def _is_bot(user: dict) -> bool:
@@ -209,6 +221,36 @@ def _open_pr_for_issue(repo: str, number: int) -> int | None:
     return None
 
 
+# Claim reply kinds: accepted (assigned), pending (welcomed, assignment failed), declined.
+def _replies_to(comments: list[dict], login: str) -> set[str]:
+    return {kind for kind in ("accepted", "pending", "declined")
+            if _already_posted(comments, marker(f"claim-{kind}", login))}
+
+
+def _find_winner(comments: list[dict], comment: dict) -> str:
+    """Who gets the issue: an earlier, still-unanswered recent claim, else this commenter."""
+    commenter = comment["user"]["login"]
+    mine = (comment["created_at"], comment["id"])
+    oldest = _parse_time(comment["created_at"]) - dt.timedelta(days=CLAIM_HOLD_DAYS)
+    for c in sorted(comments, key=lambda c: (c["created_at"], c["id"])):
+        login = (c.get("user") or {}).get("login", "")
+        if ((c["created_at"], c["id"]) < mine and login != commenter and not _is_bot(c.get("user") or {})
+                and c.get("author_association") != "OWNER" and _parse_time(c["created_at"]) >= oldest
+                and is_claim(c.get("body") or "") and not _replies_to(comments, login)):
+            return login
+    return commenter
+
+
+def _handled_by_earlier_run(comments: list[dict], comment: dict) -> bool:
+    """True when the same person claimed moments ago and that run has not replied yet."""
+    start = _parse_time(comment["created_at"]) - dt.timedelta(minutes=SAME_USER_WINDOW_MINUTES)
+    return any(
+        (c.get("user") or {}).get("login") == comment["user"]["login"]
+        and (c["created_at"], c["id"]) < (comment["created_at"], comment["id"])
+        and _parse_time(c["created_at"]) >= start and is_claim(c.get("body") or "")
+        for c in comments)
+
+
 def run_claim(event: dict, repo: str, max_delay: int) -> str:
     issue, comment = event.get("issue") or {}, event.get("comment") or {}
     commenter = (comment.get("user") or {}).get("login", "")
@@ -228,23 +270,29 @@ def run_claim(event: dict, repo: str, max_delay: int) -> str:
     if fresh.get("state") != "open":
         return "skip: issue closed meanwhile"
     comments = _list_comments(repo, number)
-    mark = marker("claim", comment["id"])
-    if _already_posted(comments, mark):
+    replied = _replies_to(comments, commenter)
+    if replied & {"accepted", "pending"}:
         return "skip: already replied"
+    if not replied and _handled_by_earlier_run(comments, comment):
+        return "skip: earlier claim being handled"
 
     assignees = [a["login"] for a in fresh.get("assignees") or []]
     claimed_at = comment["created_at"]
     maintainer_replied = any(
         c.get("author_association") == "OWNER" and not _is_bot(c.get("user") or {})
         and c.get("created_at", "") > claimed_at for c in comments)
-    winner = next((c["user"]["login"] for c in sorted(comments, key=lambda c: (c["created_at"], c["id"]))
-                   if not _is_bot(c.get("user") or {}) and c.get("author_association") != "OWNER"
-                   and is_claim(c.get("body") or "")), None)
+    # Someone welcomed but not yet assigned (assignment failed) still holds the issue.
+    holder = next((login for login in (c["user"]["login"] for c in comments)
+                   if "pending" in _replies_to(comments, login)), None)
+    winner = holder or _find_winner(comments, comment)
 
     action, d = decide_claim(commenter, assignees, _open_pr_for_issue(repo, number), winner, maintainer_replied)
+    if "declined" in replied and action != "accept":
+        return "skip: already replied"
     links = _links(repo)
     if action == "quiet":
         return "quiet: maintainer replied or already assigned"
+    kind = "declined"
     if action == "declined_assigned":
         body = CLAIM_DECLINED_ASSIGNED.format(user=commenter, assignee=d["assignee"], **links)
     elif action == "declined_pr":
@@ -255,11 +303,12 @@ def run_claim(event: dict, repo: str, max_delay: int) -> str:
             ok = commenter in [a["login"] for a in res.get("assignees") or []]
         except RuntimeError:
             ok = False
+        kind = "accepted" if ok else "pending"
         assign_line = (f"I've assigned #{number} to you." if ok
                        else f"#{number} is yours. I'll assign it to you shortly.")
         body = CLAIM_ACCEPTED.format(user=commenter, n=number, assign_line=assign_line,
                                      branch=REVIEW_TARGET_BRANCH, **links)
-    _post_comment(repo, number, f"{mark}\n{body}")
+    _post_comment(repo, number, f"{marker('claim-' + kind, commenter)}\n{body}")
     return f"posted: {action}"
 
 
@@ -304,7 +353,7 @@ def run_pr(event: dict, repo: str, max_delay: int) -> str:
         (c.get("user") or {}).get("login") == author and is_claim(c.get("body") or "") for c in issue_comments)
     if author_claimed:
         return "posted: pr thanks (author had claimed)"
-    issue_mark = marker("issue-pr", number)
+    issue_mark = marker("issue-pr", author)
     if _already_posted(issue_comments, issue_mark):
         return "posted: pr thanks (issue already notified)"
     note = ""

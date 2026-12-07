@@ -65,21 +65,31 @@ def my_new_tool(query: str, top_k: int = 5) -> list[dict]:
 
 ### 2. Register in `interface/server/mcp_server.py`
 
-```python
-from interface.tools.my_tools import my_new_tool
+Add a function decorated with `@mcp.tool()` (FastMCP). Its signature and docstring **are** the tool
+schema, so write both carefully:
 
-@server.call_tool()
-async def handle_my_new_tool(name: str, arguments: dict) -> list[TextContent]:
-    if name == "my_new_tool":
-        result = my_new_tool(**arguments)
-        return [TextContent(type="text", text=json.dumps(result))]
+```python
+from interface.tools.my_tools import my_new_tool as _my_new_tool
+
+@mcp.tool()
+def my_new_tool(query: str, top_k: int = 5, repo_path: str | None = None) -> list:
+    """
+    Brief description of what this tool does.
+
+    repo_path: optional absolute path to the target repository.
+    """
+    with _repo_ctx(repo_path):
+        return _traced("my_new_tool", _my_new_tool, query, top_k)
 ```
 
-Also add the tool definition to `@server.list_tools()`.
+### 3. Regenerate the tool specs
 
-### 3. Regenerate tool specs
+Do not edit the JSON schema files by hand. They are generated from the `@mcp.tool()` functions:
 
-Run `python scripts/gen_tool_specs.py` to regenerate `interface/server/manifest.json`, `glama.json`, and the OpenAI/Cursor specs in `interface/adapters/`.
+```bash
+python scripts/gen_tool_specs.py           # regenerate manifest.json, glama.json and adapter specs
+python scripts/gen_tool_specs.py --check   # the CI drift gate
+```
 
 ### 4. Write tests
 
