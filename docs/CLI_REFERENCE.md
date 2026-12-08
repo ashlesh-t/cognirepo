@@ -598,7 +598,7 @@ cognirepo mcp-setup [OPTIONS]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--target {claude,gemini,cursor,vscode}` | `claude` | Repeatable — pass multiple times to configure more than one target |
-| `--global` | `False` | Also register the server user-wide, not just this project |
+| `--global` | `False` | Also register the server user-wide, not just this project. Supported for `claude`, `gemini` (`~/.gemini/settings.json`) and `cursor` (`~/.cursor/mcp.json`, other servers kept). Not supported for `vscode`: the command says so and writes only the project `.vscode/mcp.json` |
 
 ---
 
