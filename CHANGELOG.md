@@ -12,6 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 
 ### Fixed
+- `cognirepo doctor --release-check` now scans tracked Markdown files in source checkouts and skips historical documentation (#350).
 - **Respect `--scope` in `cognirepo summarize --embed-only` and reject missing scopes (#368).** `summarize --embed-only --scope <dir>` now filters file summaries to `<dir>` instead of embedding every entry in `summaries.json`, scope prefix normalization (`_normalize_scope_prefix`) is shared across summarization and embedding, and passing a nonexistent `--scope` (or one with no matching summaries on `--embed-only`) prints an error and exits with code 1.
 - The post-commit hook now applies the 1000-changed-file full-reindex threshold like the other hooks, instead of passing every changed file to `index-repo --files` (#349).
 - `cognirepo insights --since` and the `generate_insights` MCP tool reject invalid windows such as `bogus`, `0d`, and `-5d`, and point at the accepted `90d` / `YYYY-MM-DD` forms (#369).

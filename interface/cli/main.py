@@ -1569,12 +1569,16 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         try:
             from interface.cli.release_check import run_release_checks  # pylint: disable=import-outside-toplevel
             _rc_violations = run_release_checks()
-            if not _rc_violations:
+
+            if _rc_violations is None:
+                print("  ○  Docs — not applicable (run from a CogniRepo source checkout)")
+            elif not _rc_violations:
                 _ok("Docs — no legacy version refs or old tier names found")
             else:
                 for _v in _rc_violations:
                     _fail(f"Release: {_v}")
                 issues += len(_rc_violations)
+
         except Exception as _exc:  # pylint: disable=broad-except
             _fail(f"Release check failed to run: {_exc}")
             issues += 1
