@@ -98,7 +98,7 @@ gpu = [
     # GPU-accelerated embeddings via sentence-transformers + PyTorch CUDA.
     # Install: pip install 'cognirepo[gpu]'
     # Then: pip install torch --index-url https://download.pytorch.org/whl/cu121
-    "sentence-transformers==5.3.0",
+    "sentence-transformers==5.6.0",
     "torch>=2.0",
 ]
 dev = [
