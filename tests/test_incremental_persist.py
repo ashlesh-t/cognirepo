@@ -119,6 +119,43 @@ class TestFilesPersistsAstIndex:
         assert not (tmp_path / ".cognirepo" / "index" / "ast_index.json").exists()
         assert "not updating the graph" in capsys.readouterr().err
 
+    def test_files_remove_lock_deleted(self, indexed_repo, monkeypatch):
+        """--files --remove-lock deletes the sentinel after a successful reindex."""
+        lock = indexed_repo / "idx.lock"
+        lock.write_text("")
+        (indexed_repo / "hookfile.py").write_text("def only_via_hook():\n    return 42\n")
+        _run_cli(
+            monkeypatch,
+            "index-repo",
+            "--files",
+            "hookfile.py",
+            "--no-watch",
+            "--no-embed",
+            "--remove-lock",
+            str(lock),
+        )
+        assert not lock.exists()
+
+    def test_files_remove_lock_deleted_when_guard_exits(
+            self, isolated_cognirepo, tmp_path, monkeypatch):
+        """The sentinel is removed when --files exits before indexing (no base graph)."""
+        lock = tmp_path / "idx.lock"
+        lock.write_text("")
+        (tmp_path / "new.py").write_text("def brand_new():\n    return 1\n")
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(
+                monkeypatch,
+                "index-repo",
+                "--files",
+                "new.py",
+                "--no-watch",
+                "--no-embed",
+                "--remove-lock",
+                str(lock),
+            )
+        assert exc.value.code == 2
+        assert not lock.exists()
+
 
 class TestChangedOnly:
     def _git_repo(self, tmp_path):

@@ -4525,9 +4525,13 @@ def _main():
 
         # ── selective reindex (--files) ──────────────────────────────────────
         if getattr(args, "files", None):
-            _files = [f for f in args.files if os.path.isfile(os.path.abspath(f))]
-            _indexed = _incremental_index(_files, "--files", embed=not args.no_embed)
-            print(f"Re-indexed {_indexed} file(s).")
+            _remove_lock = getattr(args, "remove_lock", None)
+            try:
+                _files = [f for f in args.files if os.path.isfile(os.path.abspath(f))]
+                _indexed = _incremental_index(_files, "--files", embed=not args.no_embed)
+                print(f"Re-indexed {_indexed} file(s).")
+            finally:
+                _remove_lock_file(_remove_lock)
             return
         # ── full repo walk ────────────────────────────────────────────────────
         try:
