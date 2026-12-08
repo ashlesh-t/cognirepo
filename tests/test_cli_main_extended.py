@@ -419,7 +419,8 @@ class TestLookupSymbolNotFoundHint:
         """The not-found line names the next command; exit code stays 0."""
         res = _run("lookup-symbol", "newfn")
         assert res.returncode == 0
-        assert "No definition found" in res.stdout
+        # "index is empty" for a repo that was never indexed, "No definition found" otherwise.
+        assert "No definition found" in res.stdout or "index is empty" in res.stdout
         assert "'newfn'" in res.stdout
         assert "cognirepo index-repo ." in res.stdout
 

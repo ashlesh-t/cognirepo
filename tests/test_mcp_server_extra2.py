@@ -195,13 +195,75 @@ def test_lookup_symbol_miss_without_repo_path_names_unsupported_language(tmp_pat
     (tmp_path / ".cognirepo").mkdir(exist_ok=True)
     (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
     monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(tmp_path / ".cognirepo"))
-    monkeypatch.setattr(mcp_server, "_graph_is_empty", lambda: True)
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: MagicMock(index_data={"files": {}}))
 
     result = mcp_server.lookup_symbol("KafkaServer")
 
     assert len(result) == 1
     assert "cognirepo index-repo ." in result[0]["hint"]
     assert "Scala is not indexed" in result[0]["hint"]
+
+
+def test_lookup_symbol_on_never_indexed_repo_says_the_index_is_empty(monkeypatch):
+    """"Not found" must not be the answer when there was nothing to search."""
+    from interface.server import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: MagicMock(index_data={"files": {}}))
+
+    hint = mcp_server.lookup_symbol("old_committed_fn")[0]["hint"]
+
+    assert "index is empty" in hint
+    assert "cannot tell whether 'old_committed_fn' exists" in hint
+    assert "No definition found" not in hint
+
+
+def test_lookup_symbol_finds_symbols_when_the_graph_is_empty(monkeypatch):
+    """--no-graph leaves the graph empty but the AST index complete."""
+    from interface.server import mcp_server
+
+    idx = MagicMock(index_data={"files": {"a.py": {"symbols": [{"name": "fn", "start_line": 1, "type": "FUNCTION"}]}}})
+    idx.lookup_symbol.return_value = [{"file": "a.py", "line": 1}]
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: idx)
+    monkeypatch.setattr(mcp_server, "_graph_is_empty", lambda: True)
+
+    assert mcp_server.lookup_symbol("fn") == [{"file": "a.py", "line": 1, "type": "FUNCTION", "repo": "local"}]
+
+
+def test_lookup_symbol_miss_on_other_repo_does_not_bind_the_server_graph(tmp_path, monkeypatch):
+    """Behaviour tracking must not build the graph singleton while pointed at repo_path."""
+    from interface.server import mcp_server
+
+    other = tmp_path / "other repo"
+    (other / ".cognirepo").mkdir(parents=True)
+    (other / ".cognirepo" / "config.json").write_text('{"behaviour_tracking": true}', encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "_GRAPH", None)
+
+    hint = mcp_server.lookup_symbol("far_fn", repo_path=str(other))[0]["hint"]
+
+    graph = mcp_server._GRAPH
+    assert graph is None or str(other) not in str(graph._disk_path)
+    # `index-repo <path>` would write into the caller's own store, so the command changes directory.
+    assert f"cd '{other}' && cognirepo index-repo ." in hint
+
+
+def test_server_repo_root_is_none_for_the_global_store(tmp_path, monkeypatch):
+    """~/.cognirepo is not a repo; a miss must not walk the whole home directory."""
+    from core.config import paths
+    from interface.server import mcp_server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(paths, "get_cognirepo_dir", lambda: str(tmp_path / ".cognirepo"))
+
+    assert mcp_server._server_repo_root() is None
+
+
+def test_result_count_ignores_miss_hints():
+    """Session history must not report a miss as "1 results"."""
+    from interface.server.mcp_server import _result_count
+
+    assert _result_count([{"hint": "No definition found"}]) == 0
+    assert _result_count([{"file": "a.py", "line": 1}]) == 1
 
 
 # ── who_calls ─────────────────────────────────────────────────────────────────
