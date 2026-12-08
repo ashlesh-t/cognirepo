@@ -239,7 +239,7 @@ CogniRepo exposes 35 MCP tools over stdio transport (see [docs/MCP_TOOLS.md](MCP
 | `org_search` | `query, top_k` | *(deprecated — use `org_wide_search`; kept as fallback when index is sparse)* |
 | `org_dependencies`| _(none)_ | List all linked repos in the org |
 | `architecture_overview`| `scope` | High-level architectural summaries |
-| `lookup_symbol` | `name, include_org` | `{file, line, type, repo}` |
+| `lookup_symbol` | `name, include_org` | `{file, line, type, repo}`, or one `{hint}` on a miss |
 | `context_pack` | `query, max_tokens` | Packed code + memory bundle (≤ 2000 tokens by default) |
 | `who_calls` | `function_name` | List of caller locations |
 | `search_docs` | `query, top_k` | Content snippets from .md/.rst files |

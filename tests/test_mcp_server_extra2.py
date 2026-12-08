@@ -136,7 +136,7 @@ def test_lookup_symbol_returns_hint_for_scala_and_c_repo(tmp_path):
     assert "C" in result[0]["hint"]
 
 
-def test_lookup_symbol_returns_empty_for_python_repo_with_stray_sql(tmp_path):
+def test_lookup_symbol_miss_in_python_repo_with_stray_sql_names_no_language(tmp_path):
     from contextlib import contextmanager
     from interface.server import mcp_server
 
@@ -156,10 +156,12 @@ def test_lookup_symbol_returns_empty_for_python_repo_with_stray_sql(tmp_path):
     with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
         result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
 
-    assert result == []
+    assert [set(r) for r in result] == [{"hint"}]
+    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "not indexed" not in result[0]["hint"]
 
 
-def test_lookup_symbol_returns_empty_for_supported_repo_miss(tmp_path):
+def test_lookup_symbol_miss_in_supported_repo_says_to_reindex(tmp_path):
     from contextlib import contextmanager
     from interface.server import mcp_server
 
@@ -180,7 +182,26 @@ def test_lookup_symbol_returns_empty_for_supported_repo_miss(tmp_path):
     with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
         result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
 
-    assert result == []
+    assert [set(r) for r in result] == [{"hint"}]
+    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "not indexed" not in result[0]["hint"]
+
+
+def test_lookup_symbol_miss_without_repo_path_names_unsupported_language(tmp_path, monkeypatch):
+    """Agents normally omit repo_path; the server's own repo must still be checked."""
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / ".cognirepo").mkdir(exist_ok=True)
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(tmp_path / ".cognirepo"))
+    monkeypatch.setattr(mcp_server, "_graph_is_empty", lambda: True)
+
+    result = mcp_server.lookup_symbol("KafkaServer")
+
+    assert len(result) == 1
+    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "Scala is not indexed" in result[0]["hint"]
 
 
 # ── who_calls ─────────────────────────────────────────────────────────────────

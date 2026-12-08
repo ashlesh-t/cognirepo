@@ -1264,12 +1264,31 @@ def _unsupported_language_hint(root: str | None) -> str | None:
     return hint
 
 
-def _empty_lookup_result(name: str, root: str | None) -> list:
-    hint = _unsupported_language_hint(root)
-    if hint:
-        _behaviour_record_query(name, [])
-        return [{"hint": hint}]
-    return []
+def _server_repo_root() -> str | None:
+    """Root of the repo the server was started for; None when its store is not a local .cognirepo/."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+
+    store = os.path.abspath(get_cognirepo_dir())
+    return os.path.dirname(store) if os.path.basename(store) == ".cognirepo" else None
+
+
+def _lookup_miss(name: str, root: str | None) -> list:
+    """
+    The result for a symbol that was not found: one hint entry, never a bare [].
+
+    An empty list reads as "this symbol does not exist"; the usual cause is a file
+    the index has not seen yet, or a language it does not parse.
+    """
+    _behaviour_record_query(name, [])
+    # index-repo reads `git ls-files`, so an untracked new file needs `git add` first.
+    hint = (
+        f"No definition found for: {name!r}. If it is in a new or changed file, run: cognirepo index-repo . "
+        "(in a git repository, `git add` a new file first or it is skipped)."
+    )
+    unsupported = _unsupported_language_hint(root or _server_repo_root())
+    if unsupported:
+        hint += f" Also, {unsupported}."
+    return [{"hint": hint}]
 
 
 @mcp.tool()
@@ -1277,6 +1296,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     """
     Return all locations where a symbol is defined or called,
     with file, line, and type.
+    A miss returns [{"hint": ...}] (no "file" key) saying what to do next.
     If include_org=True, also searches sibling repositories in the same organization.
     Do NOT call for broad concepts — only exact or near-exact symbol names.
     For concept queries use semantic_search_code instead.
@@ -1287,13 +1307,13 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     with _repo_ctx(repo_path) as (_root, g, idx):
         if g is None:
             if _graph_is_empty():
-                logger.info("lookup_symbol: graph empty, returning []")
-                return _empty_lookup_result(name, _root)
+                logger.info("lookup_symbol: graph empty")
+                return _lookup_miss(name, _root)
             idx = _get_indexer()
         else:
             if g.node_count() == 0:
-                logger.info("lookup_symbol: graph empty for repo_path, returning []")
-                return _empty_lookup_result(name, _root)
+                logger.info("lookup_symbol: graph empty for repo_path")
+                return _lookup_miss(name, _root)
 
         locations = idx.lookup_symbol(name)
         if not locations:
@@ -1340,10 +1360,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
                     _CTX_DIR.reset(sib_token)
 
     if not result:
-        hint = _unsupported_language_hint(_root)
-        if hint:
-            _behaviour_record_query(name, result)
-            return [{"hint": hint}]
+        return _lookup_miss(name, _root)
 
     _behaviour_record_query(name, result)
     return result

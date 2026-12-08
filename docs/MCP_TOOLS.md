@@ -79,6 +79,14 @@ Find where a function, class, or variable is defined. O(1) LRU-cached reverse in
 ]
 ```
 
+**When nothing is found** the result is one entry with only a `hint` (no `file` / `line`), never `[]`:
+```json
+[
+  { "hint": "No definition found for: 'newfn'. If it is in a new or changed file, run: cognirepo index-repo . (in a git repository, `git add` a new file first or it is skipped)." }
+]
+```
+If a large share of the repository is in a language CogniRepo does not parse, the same hint names it.
+
 ---
 
 ## who_calls
