@@ -2,9 +2,13 @@ name: Security
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, development]
   pull_request:
     branches: ["**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ── 1. Bandit — Python SAST ────────────────────────────────────────────────

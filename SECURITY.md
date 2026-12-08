@@ -146,7 +146,7 @@ CogniRepo has **no remote API and no user accounts**. (An earlier REST API with 
 
 ## Security Scanning
 
-CogniRepo's CI pipeline runs four automated security tools on every push:
+CogniRepo's CI pipeline runs four automated security tools on every pull request and on pushes to `main` and `development`:
 
 | Tool | What it checks |
 |------|---------------|
