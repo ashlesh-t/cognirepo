@@ -10,7 +10,6 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ### Fixed
 - **Respect `--scope` in `cognirepo summarize --embed-only` and reject missing scopes (#368).** `summarize --embed-only --scope <dir>` now filters file summaries to `<dir>` instead of embedding every entry in `summaries.json`, scope prefix normalization (`_normalize_scope_prefix`) is shared across summarization and embedding, and passing a nonexistent `--scope` (or one with no matching summaries on `--embed-only`) prints an error and exits with code 1.
-- `cognirepo export-spec` now reads the in-memory `@mcp.tool()` registry and writes `openai_tools.json` and `cursor_mcp_config.json` to `./adapters/` in the current working directory rather than mutating the installed package directory (#304).s
 - The post-commit hook now applies the 1000-changed-file full-reindex threshold like the other hooks, instead of passing every changed file to `index-repo --files` (#349).
 - `cognirepo insights --since` and the `generate_insights` MCP tool reject invalid windows such as `bogus`, `0d`, and `-5d`, and point at the accepted `90d` / `YYYY-MM-DD` forms (#369).
 - **Race condition in org registry (orgs.json).** Concurrent `cognirepo org link` commands no longer lose registrations (#359). The org registry (`orgs.json`) now uses the re-entrant lock from `core/config/lock.py` for all mutating operations (create_org, link_repo_to_org, unlink_repo_from_org, create_project, link_repo_to_project, unlink_repo_from_project, purge_stale_repos). The one-time ID backfill migration is also protected by the lock.

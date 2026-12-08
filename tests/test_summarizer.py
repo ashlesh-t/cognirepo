@@ -126,7 +126,18 @@ def test_summarize_embed_only_respects_scope(isolated_cognirepo, tmp_path, monke
     assert list(embedded_batches[0].keys()) == ["pkg/sub/a.py"]
     assert "pkg/other/b.py" not in embedded_batches[0]
     out = capsys.readouterr().out
-    assert "1 files" in out
+    assert "Embedded 1 file summaries" in out
+
+    (tmp_path / "pkg" / "empty").mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["cognirepo", "summarize", "--embed-only", "--scope", "pkg/empty"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main.main()
+    assert exc_info.value.code == 1
+    assert "no summaries found" in capsys.readouterr().err.lower()
 
 
 def test_summarize_nonexistent_scope_exits_nonzero(isolated_cognirepo, tmp_path, monkeypatch, capsys):
@@ -143,6 +154,162 @@ def test_summarize_nonexistent_scope_exits_nonzero(isolated_cognirepo, tmp_path,
         )
         with pytest.raises(SystemExit) as exc_info:
             cli_main.main()
-        assert exc_info.value.code != 0
+        assert exc_info.value.code == 1
         err = capsys.readouterr().err.lower()
         assert "does not exist" in err or "scope" in err
+
+
+def test_summarize_dot_and_dot_slash_scopes(isolated_cognirepo, tmp_path, monkeypatch):  # pylint: disable=unused-argument
+    import sys
+    from core.config.paths import get_path
+    from interface.cli import main as cli_main
+
+    (tmp_path / ".cognirepo").mkdir(exist_ok=True)
+    (tmp_path / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "pkg" / "sub").mkdir(parents=True)
+    (tmp_path / "pkg" / "other").mkdir(parents=True)
+
+    mock_indexer = MagicMock()
+    mock_indexer.index_data = {
+        "files": {
+            "pkg/sub/a.py": {
+                "symbols": [{"name": "fn_a", "type": "FUNCTION", "docstring": "Sub A."}],
+                "language": "python",
+            },
+            "pkg/other/b.py": {
+                "symbols": [{"name": "fn_b", "type": "FUNCTION", "docstring": "Other B."}],
+                "language": "python",
+            },
+        }
+    }
+    mock_indexer.load = MagicMock()
+    mock_indexer.save = MagicMock()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("intelligence.indexer.ast_indexer.ASTIndexer", lambda graph=None: mock_indexer)
+    monkeypatch.setattr("data.graph.knowledge_graph.KnowledgeGraph", lambda: MagicMock())
+
+    # Both normalized spellings must select only pkg/sub/a.py.
+    monkeypatch.setattr(SummarizationEngine, "_embed_summaries", lambda self, idx, sums: None)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", "pkg/sub"])
+    cli_main.main()
+    sums_file = get_path("index/summaries.json")
+    saved = json.loads(open(sums_file, encoding="utf-8").read())
+    assert list(saved["files"].keys()) == ["pkg/sub/a.py"]
+
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", "./pkg/sub"])
+    cli_main.main()
+
+    saved = json.loads(open(sums_file, encoding="utf-8").read())
+    assert list(saved["files"].keys()) == ["pkg/sub/a.py"]
+
+    # A Windows-style separator spelling resolves to the same subdirectory.
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", r"pkg\sub"])
+    cli_main.main()
+    saved_backslash = json.loads(open(sums_file, encoding="utf-8").read())
+    assert list(saved_backslash["files"].keys()) == ["pkg/sub/a.py"]
+
+    # --scope . matches all files in the repository.
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", "."])
+    cli_main.main()
+    saved_all = json.loads(open(sums_file, encoding="utf-8").read())
+    assert sorted(saved_all["files"].keys()) == ["pkg/other/b.py", "pkg/sub/a.py"]
+
+    # --embed-only with --scope ./pkg/sub and --scope .
+    embedded_batches: list[list[str]] = []
+    monkeypatch.setattr(
+        SummarizationEngine,
+        "_embed_summaries",
+        lambda self, idx, sums: embedded_batches.append(sorted(sums.keys())),
+    )
+
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--embed-only", "--scope", "./pkg/sub"])
+    cli_main.main()
+    assert embedded_batches[-1] == ["pkg/sub/a.py"]
+
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--embed-only", "--scope", "."])
+    cli_main.main()
+    assert embedded_batches[-1] == ["pkg/other/b.py", "pkg/sub/a.py"]
+
+
+def test_normalize_scope_rejects_non_directory(isolated_cognirepo, tmp_path):
+    from intelligence.indexer.summarizer import _normalize_scope_prefix
+
+    file_path = tmp_path / "scope.txt"
+    file_path.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not an existing directory"):
+        _normalize_scope_prefix("scope.txt", str(tmp_path))
+
+
+def test_summarize_absolute_and_outside_root_scopes(isolated_cognirepo, tmp_path, monkeypatch, capsys):  # pylint: disable=unused-argument
+    import sys
+    from interface.cli import main as cli_main
+
+    repo = tmp_path / "repo"
+    sub = repo / "pkg" / "sub"
+    outside = tmp_path / "outside"
+    sub.mkdir(parents=True)
+    outside.mkdir(parents=True)
+    (repo / ".cognirepo").mkdir()
+    (repo / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+
+    mock_indexer = MagicMock()
+    mock_indexer.index_data = {
+        "files": {
+            "pkg/sub/a.py": {
+                "symbols": [{"name": "fn_a", "type": "FUNCTION", "docstring": "Sub A."}],
+                "language": "python",
+            },
+        }
+    }
+    mock_indexer.load = MagicMock()
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("intelligence.indexer.ast_indexer.ASTIndexer", lambda graph=None: mock_indexer)
+    monkeypatch.setattr("data.graph.knowledge_graph.KnowledgeGraph", lambda: MagicMock())
+    monkeypatch.setattr(SummarizationEngine, "_embed_summaries", lambda self, idx, sums: None)
+
+    # Valid absolute path inside repo root succeeds
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", str(sub)])
+    cli_main.main()
+    out = capsys.readouterr().out
+    assert "Files summarized       : 1" in out
+
+    # Path outside repo root (../outside) exits 1
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", "../outside"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main.main()
+    assert exc_info.value.code == 1
+    assert "outside" in capsys.readouterr().err.lower()
+
+
+def test_summarize_empty_existing_scope_exits_one(isolated_cognirepo, tmp_path, monkeypatch, capsys):  # pylint: disable=unused-argument
+    import sys
+    from interface.cli import main as cli_main
+
+    (tmp_path / ".cognirepo").mkdir(exist_ok=True)
+    (tmp_path / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "assets").mkdir()
+
+    mock_indexer = MagicMock()
+    mock_indexer.index_data = {
+        "files": {
+            "pkg/a.py": {
+                "symbols": [{"name": "fn_a", "type": "FUNCTION", "docstring": "A."}],
+                "language": "python",
+            },
+        }
+    }
+    mock_indexer.load = MagicMock()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("intelligence.indexer.ast_indexer.ASTIndexer", lambda graph=None: mock_indexer)
+    monkeypatch.setattr("data.graph.knowledge_graph.KnowledgeGraph", lambda: MagicMock())
+    monkeypatch.setattr(SummarizationEngine, "_embed_summaries", lambda self, idx, sums: None)
+
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "summarize", "--scope", "assets"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main.main()
+    assert exc_info.value.code == 1
+    assert "matched scope" in capsys.readouterr().err.lower()
