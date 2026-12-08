@@ -50,6 +50,39 @@ _TEST_BASE_CLASSES = frozenset({"TestCase", "unittest.TestCase", "SimpleTestCase
                                  "TransactionTestCase", "LiveServerTestCase"})
 
 
+def _normalize_scope_prefix(scope: str, project_root: str = ".") -> str:
+    """Resolve and validate a scope directory against project_root.
+
+    Returns '' when scope resolves to project_root itself (e.g. '.'),
+    or a forward-slash prefix ending with '/' (e.g. 'pkg/sub/').
+    Raises ValueError if the path escapes project_root or is not an existing
+    directory.
+    """
+    root_real = os.path.realpath(project_root)
+    scope_path = scope.replace("\\", os.sep)
+    candidate = (
+        scope_path
+        if os.path.isabs(scope_path)
+        else os.path.join(root_real, scope_path)
+    )
+    target_real = os.path.realpath(candidate)
+
+    try:
+        common_root = os.path.commonpath([root_real, target_real])
+        within_root = os.path.normcase(common_root) == os.path.normcase(root_real)
+    except ValueError:
+        # Different drives on Windows
+        within_root = False
+
+    if not within_root:
+        raise ValueError(f"Scope '{scope}' is outside repository root '{project_root}'.")
+    if not os.path.isdir(target_real):
+        raise ValueError(f"Scope '{scope}' is not an existing directory.")
+
+    rel = os.path.relpath(target_real, root_real).replace("\\", "/")
+    return "" if rel == "." else f"{rel.strip('/')}/"
+
+
 def _is_test_path(rel_path: str) -> bool:
     """Return True if rel_path looks like a test/benchmark/example file."""
     p = rel_path.replace("\\", "/").lower()
@@ -311,21 +344,29 @@ class SummarizationEngine:
         indexer.load()
 
         all_files = indexer.index_data.get("files", {})
+        scope_prefix = (
+            _normalize_scope_prefix(scope, self.project_root)
+            if scope is not None
+            else None
+        )
         if not all_files:
             logger.warning("No indexed files — run 'cognirepo index-repo .' first.")
             return {"repo": "", "directories": {}, "files": {}}
 
         # Apply scope filter if requested
-        scope_prefix = scope.rstrip("/") + "/" if scope else None
-        if scope_prefix:
-            all_files = {k: v for k, v in all_files.items() if k.startswith(scope_prefix)}
+        if scope_prefix is not None:
+            if scope_prefix:
+                all_files = {
+                    k: v
+                    for k, v in all_files.items()
+                    if k.replace("\\", "/").startswith(scope_prefix)
+                }
             if not all_files:
                 logger.warning("No indexed files under scope '%s'. Check the path.", scope)
                 return {"repo": "", "directories": {}, "files": {}}
             print(f"Summarizing {len(all_files)} files under scope '{scope}'…")
         else:
             print(f"Building summaries for {len(all_files)} indexed files (local, no API)…")
-
         try:
             from tqdm import tqdm as _tqdm  # pylint: disable=import-outside-toplevel
         except ImportError:
