@@ -1569,12 +1569,16 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         try:
             from interface.cli.release_check import run_release_checks  # pylint: disable=import-outside-toplevel
             _rc_violations = run_release_checks()
-            if not _rc_violations:
+
+            if _rc_violations is None:
+                print("  ○  Docs — not applicable (run from a CogniRepo source checkout)")
+            elif not _rc_violations:
                 _ok("Docs — no legacy version refs or old tier names found")
             else:
                 for _v in _rc_violations:
                     _fail(f"Release: {_v}")
                 issues += len(_rc_violations)
+
         except Exception as _exc:  # pylint: disable=broad-except
             _fail(f"Release check failed to run: {_exc}")
             issues += 1
@@ -5171,13 +5175,16 @@ def _main():
 
         # ── selective reindex (--files) ──────────────────────────────────────
         if getattr(args, "files", None):
-            # Paths that no longer exist are deletions: _incremental_index tombstones them (#169).
-            _files = [f for f in args.files if not os.path.isdir(os.path.abspath(f))]
-            _indexed, _failed = _incremental_index(_files, "--files", embed=not args.no_embed)
-            print(f"Re-indexed {_indexed} file(s).")
-            _rc = _report_incremental_failures(_failed)
-            if _rc:
-                sys.exit(_rc)
+            try:
+                # Paths that no longer exist are deletions: _incremental_index tombstones them (#169).
+                _files = [f for f in args.files if not os.path.isdir(os.path.abspath(f))]
+                _indexed, _failed = _incremental_index(_files, "--files", embed=not args.no_embed)
+                print(f"Re-indexed {_indexed} file(s).")
+                _rc = _report_incremental_failures(_failed)
+                if _rc:
+                    sys.exit(_rc)
+            finally:
+                _remove_lock_file(getattr(args, "remove_lock", None))
             return
         # ── full repo walk ────────────────────────────────────────────────────
         try:
