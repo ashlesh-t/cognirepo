@@ -120,6 +120,19 @@ def test_default_vector_backend_is_a_declared_dependency():
     assert "chromadb" in deps, "chromadb (the default vector backend) is missing from pyproject dependencies"
 
 
+def test_filelock_floor_excludes_vulnerable_releases():
+    """#365: the wheel must not accept a filelock release with the 2026-12-03 advisories (fixed in 4.3.0)."""
+    from packaging.requirements import Requirement  # pylint: disable=import-outside-toplevel
+    spec = Requirement(_declared_dependencies()["filelock"]).specifier
+    assert not list(spec.filter(["3.12.0", "4.2.4", "4.2.12"])), f"{spec} still accepts a vulnerable filelock"
+    assert spec.contains("4.3.0")
+    lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    pins = [Requirement(ln) for ln in lines if ln.startswith("filelock==")]
+    assert len(pins) == 1, "requirements.txt must pin filelock exactly once"
+    pinned = next(iter(pins[0].specifier)).version
+    assert spec.contains(pinned), f"requirements.txt pins filelock {pinned}, outside pyproject's {spec}"
+
+
 def test_chromadb_pin_matches_requirements_txt():
     """The pyproject pin and requirements.txt must not drift apart."""
     pinned = _declared_dependencies()["chromadb"]

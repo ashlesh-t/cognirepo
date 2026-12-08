@@ -146,7 +146,7 @@ CogniRepo has **no remote API and no user accounts**. (An earlier REST API with 
 
 ## Security Scanning
 
-CogniRepo's CI pipeline runs four automated security tools on every push:
+CogniRepo's CI pipeline runs four automated security tools on every pull request and on pushes to `main` and `development`:
 
 | Tool | What it checks |
 |------|---------------|
@@ -179,12 +179,15 @@ audit and the Docker image run `pip install --no-deps "pillow>=13.0.0"` after in
 `new` and `Resampling`). To get the fix in your own install: `pip install --no-deps "pillow>=13.0.0"` (pip will print a
 dependency warning that can be ignored). Those steps can be removed once `fastembed` lifts the cap.
 
-### `filelock` 4.x
-`requirements.txt` pins `filelock==4.2.4` (earlier 3.x releases have CVE-2026-112907/-112913/-112940, fixed in 4.2.1).
-`pyproject.toml` keeps `filelock>=3.12` so a project that another dependency holds on 3.x can still install CogniRepo;
-a fresh install resolves to the fixed 4.x. CogniRepo's own locks live in directories only the current user can write
-(`.cognirepo/`, the daemon run directory is `0700`), which is the situation the advisory's attack needs the attacker to
-be able to influence. The whole lock-heavy test set (store lock, journal, events, registry, daemon) passes on 4.2.4.
+### `filelock` 4.3.0 or newer
+`pyproject.toml` requires `filelock>=4.3.0`, so an installed wheel cannot end up on a release affected by the
+advisories published on 2026-12-03 (#365), and `requirements.txt` pins an exact newer version for CI and development.
+A project whose other dependencies hold `filelock` below 4.3.0 cannot be installed together with CogniRepo.
+
+**Do not point `COGNIREPO_RUN_DIR` at a shared directory** (such as `/tmp` or a team scratch folder). It holds the
+daemon's sockets and lock files and must be private to one user. CogniRepo refuses a directory owned by another user,
+and sets one that you own to `0700`, which would lock other users out of whatever else is in it. Store locks live next
+to the data they protect (`.cognirepo/`, `~/.cognirepo/`), so keep those directories writable by you alone.
 
 ---
 
