@@ -57,7 +57,7 @@ joblib==1.5.3
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 keyring==25.7.0
-kubernetes==35.0.0
+kubernetes==37.0.3
 loguru==0.7.3
 markdown-it-py==4.0.0
 MarkupSafe==3.0.3
