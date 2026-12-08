@@ -100,9 +100,8 @@ class TestNewMCPTools:
         try:
             result = lookup_symbol("log_event")
             for entry in result:
-                assert "file" in entry
-                assert "line" in entry
-                assert "type" in entry
+                # a miss is a single {"hint"} entry; every location carries all three fields
+                assert set(entry) == {"hint"} or {"file", "line", "type"} <= set(entry)
         finally:
             _unseed_graph_node(g)
 
@@ -229,15 +228,16 @@ class TestNewMCPTools:
 class TestEmptyGraphWarnings:
     """A2.3 — MCP tools return correct shapes when the graph is empty."""
 
-    def test_lookup_symbol_returns_empty_list_when_graph_empty(self):
+    def test_lookup_symbol_returns_hint_when_graph_empty(self):
         from interface.server.mcp_server import lookup_symbol, _get_graph
         # conftest isolates to tmp_path → graph is always empty
         graph = _get_graph()
         assert graph.G.number_of_nodes() == 0, "graph should be empty in test"
         result = lookup_symbol("anything")
-        # T1 fix: lookup_symbol always returns a list ([] when graph empty)
+        # T1 fix: lookup_symbol always returns a list
         assert isinstance(result, list)
-        assert result == []
+        assert [set(r) for r in result] == [{"hint"}]
+        assert "cognirepo index-repo ." in result[0]["hint"]
 
     def test_who_calls_returns_dict_shape_when_graph_empty(self):
         from interface.server.mcp_server import who_calls

@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import threading
 import time
 from functools import wraps
@@ -647,6 +648,11 @@ def _store_busy_result(tool_name: str, exc: LockTimeout) -> dict:
     return {"error": busy_message(exc), "busy": True, "retryable": True, "tool": tool_name}
 
 
+def _result_count(result: list) -> int:
+    """Matches in a list result. A hint-only entry reports a miss, so it is not one."""
+    return sum(1 for r in result if not (isinstance(r, dict) and set(r) == {"hint"}))
+
+
 def _traced(tool_name: str, fn, *args, **kwargs):
     """
     Run a tool function with:
@@ -692,7 +698,7 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         _result_summary = (
             f"status={result.get('status','ok')} tokens={result.get('token_count','')} "
             f"sections={len(result.get('sections', []))}"
-            if isinstance(result, dict) else f"{len(result)} results"
+            if isinstance(result, dict) else f"{_result_count(result)} results"
             if isinstance(result, list) else "done"
         )
         _record_mcp_tool_call(tool_name, str(_query)[:200], _result_summary)
@@ -1264,12 +1270,42 @@ def _unsupported_language_hint(root: str | None) -> str | None:
     return hint
 
 
-def _empty_lookup_result(name: str, root: str | None) -> list:
-    hint = _unsupported_language_hint(root)
-    if hint:
-        _behaviour_record_query(name, [])
-        return [{"hint": hint}]
-    return []
+def _server_repo_root() -> str | None:
+    """Root of the repo the server was started for; None when its store is not a local .cognirepo/."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+
+    store = os.path.abspath(get_cognirepo_dir())
+    if os.path.basename(store) != ".cognirepo":
+        return None
+    root = os.path.dirname(store)
+    # ~/.cognirepo is the global store, not a repo: walking $HOME would stall the call.
+    return None if os.path.realpath(root) == os.path.realpath(os.path.expanduser("~")) else root
+
+
+def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
+    """
+    The result for a symbol that was not found: one hint entry, never a bare [].
+
+    An empty list reads as "this symbol does not exist"; the usual cause is a missing
+    index, a file the index has not seen yet, or a language it does not parse.
+
+    root is the caller's repo_path, None for the server's own repo. Call this outside
+    _repo_ctx(): behaviour tracking loads the server's graph singleton, which would
+    otherwise be bound to that repo.
+    """
+    _behaviour_record_query(name, [])
+    # `index-repo <path>` writes into the current directory's store, so the command has to cd.
+    command = f"cd {shlex.quote(root)} && cognirepo index-repo ." if root else "cognirepo index-repo ."
+    if index_empty:
+        hint = f"The index is empty, so this lookup cannot tell whether {name!r} exists. Run: {command}"
+    else:
+        hint = f"No definition found for: {name!r}. If it is in a new or changed file, run: {command}"
+    # index-repo reads `git ls-files`, so an untracked new file needs `git add` first.
+    hint += " (in a git repository, `git add` new files first or they are skipped)."
+    unsupported = _unsupported_language_hint(root or _server_repo_root())
+    if unsupported:
+        hint += f" Also, {unsupported}."
+    return [{"hint": hint}]
 
 
 @mcp.tool()
@@ -1277,6 +1313,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     """
     Return all locations where a symbol is defined or called,
     with file, line, and type.
+    A miss returns [{"hint": ...}] (no "file" key) saying what to do next.
     If include_org=True, also searches sibling repositories in the same organization.
     Do NOT call for broad concepts — only exact or near-exact symbol names.
     For concept queries use semantic_search_code instead.
@@ -1284,19 +1321,13 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     repo_path: optional absolute path to the target repository. When omitted,
     defaults to the server's configured project directory.
     """
-    with _repo_ctx(repo_path) as (_root, g, idx):
-        if g is None:
-            if _graph_is_empty():
-                logger.info("lookup_symbol: graph empty, returning []")
-                return _empty_lookup_result(name, _root)
+    with _repo_ctx(repo_path) as (_root, _, idx):
+        if idx is None:
             idx = _get_indexer()
-        else:
-            if g.node_count() == 0:
-                logger.info("lookup_symbol: graph empty for repo_path, returning []")
-                return _empty_lookup_result(name, _root)
-
-        locations = idx.lookup_symbol(name)
-        if not locations:
+        # Symbols come from the AST index, not the graph (which is empty after --no-graph).
+        index_empty = not idx.index_data.get("files")
+        locations = [] if index_empty else idx.lookup_symbol(name)
+        if not locations and not index_empty:
             try:
                 from intelligence.indexer.on_demand import expand_on_access_for_symbol  # pylint: disable=import-outside-toplevel
                 if expand_on_access_for_symbol(name, _root, idx):
@@ -1340,10 +1371,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
                     _CTX_DIR.reset(sib_token)
 
     if not result:
-        hint = _unsupported_language_hint(_root)
-        if hint:
-            _behaviour_record_query(name, result)
-            return [{"hint": hint}]
+        return _lookup_miss(name, _root, index_empty)
 
     _behaviour_record_query(name, result)
     return result

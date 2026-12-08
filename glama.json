@@ -451,7 +451,7 @@
     },
     {
       "name": "lookup_symbol",
-      "description": "Return all locations where a symbol is defined or called, with file, line, and type. If include_org=True, also searches sibling repositories in the same organization. Do NOT call for broad concepts \u2014 only exact or near-exact symbol names. For concept queries use semantic_search_code instead.",
+      "description": "Return all locations where a symbol is defined or called, with file, line, and type. A miss returns [{\"hint\": ...}] (no \"file\" key) saying what to do next. If include_org=True, also searches sibling repositories in the same organization. Do NOT call for broad concepts \u2014 only exact or near-exact symbol names. For concept queries use semantic_search_code instead.",
       "inputSchema": {
         "properties": {
           "name": {

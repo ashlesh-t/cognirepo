@@ -5792,24 +5792,12 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
-                if not _locs:
-                    # COG-35: a bare "not found" reads like a confirmed absence.
-                    # On an indexed repo the usual cause is a brand-new or changed
-                    # file that is not in the index yet — name the next command.
-                    # (The cold-start tip in _maybe_tip_index_repo() is covered by
-                    # this line now, so the lookup-symbol call site no longer
-                    # prints it separately.)
-                    print(
-                        f"No definition found for: {args.name!r}. "
-                        "If it is in a new or changed file, run: cognirepo index-repo ."
-                    )
-                else:
-                    for _loc in _locs:
-                        if "hint" in _loc:
-                            print(f"Note: {_loc['hint']}")
-                        else:
-                            print(f"  {_loc.get('file')}:{_loc.get('line')}  "
-                                  f"[{_loc.get('type', 'UNKNOWN')}]")
+                for _loc in _locs:
+                    if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
+                        print(_loc["hint"])
+                    else:
+                        print(f"  {_loc.get('file')}:{_loc.get('line')}  "
+                              f"[{_loc.get('type', 'UNKNOWN')}]")
             elif args.command == "who-calls":
                 _print_results(_srv.who_calls(args.function))
             elif args.command == "subgraph":
