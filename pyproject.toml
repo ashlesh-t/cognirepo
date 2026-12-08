@@ -21,8 +21,8 @@ classifiers = [
 ]
 dependencies = [
     # core
-    "faiss-cpu==1.13.2",
-    "numpy==2.4.4",
+    "faiss-cpu==1.16.1",
+    "numpy==2.4.6",
     # Default semantic-memory backend (storage.vector_backend = "chroma", the value `init` writes
     # and the fallback when the key is absent). Must be declared here: requirements.txt is not
     # installed with the wheel, so a plain `pip install cognirepo` failed `doctor` (#305).
@@ -40,7 +40,7 @@ dependencies = [
     "watchdog>=4.0",
     "tree-sitter>=0.23",
     # shared
-    "pydantic==2.13.3",
+    "pydantic==2.14.4",
     # env loading
     "python-dotenv>=1.0",
     # BM25 keyword retrieval (episodic search)
