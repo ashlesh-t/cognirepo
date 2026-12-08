@@ -125,7 +125,7 @@ and store in FAISS + knowledge graph.
 
 ```bash
 cognirepo index-repo .
-cognirepo index-repo /path/to/other/project
+cognirepo index-repo /path/to/other/project   # writes to that project's own .cognirepo/ (run `cognirepo init` there first)
 
 # Run the file watcher in the background (returns immediately):
 cognirepo index-repo . --daemon
