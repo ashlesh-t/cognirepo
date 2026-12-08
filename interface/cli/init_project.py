@@ -277,10 +277,15 @@ def setup_mcp(
         _setup_gemini_mcp(project_name, project_path, global_scope=global_scope)
 
     if "cursor" in targets:
-        _setup_cursor_mcp(project_name, project_path)
+        _setup_cursor_mcp(project_name, project_path, global_scope=global_scope)
 
     if "vscode" in targets:
         _setup_vscode_mcp(project_name, project_path)
+        if global_scope:
+            # VS Code keeps user-level MCP servers in a per-platform profile
+            # directory, so there is no single file to merge into.
+            print("  --global is not supported for the vscode target; "
+                  "wrote the project-level .vscode/mcp.json only")
 
     if "copilot" in targets:
         _setup_copilot(project_name, project_path)
@@ -471,11 +476,38 @@ def _register_gemini_global(server_name: str, server_entry: dict) -> None:
     print(f"  Registered globally in ~/.gemini/settings.json  (server: {server_name})")
 
 
-def _setup_cursor_mcp(project_name: str, project_path: str) -> None:
+def _register_cursor_global(server_name: str, server_entry: dict) -> None:
+    """Merge the MCP server entry into ~/.cursor/mcp.json (Cursor's user-wide config)."""
+    global_cursor_dir = os.path.expanduser("~/.cursor")
+    global_path = os.path.join(global_cursor_dir, "mcp.json")
+    global_cfg: dict = {}
+    if os.path.exists(global_path):
+        try:
+            with open(global_path, encoding="utf-8") as f:
+                global_cfg = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            # Never overwrite a file we cannot parse: it may hold the user's other servers.
+            print(f"  Could not read {global_path}; left it unchanged "
+                  "(fix or remove it, then re-run with --global)")
+            return
+        if not isinstance(global_cfg, dict):
+            print(f"  {global_path} is not a JSON object; left it unchanged")
+            return
+    os.makedirs(global_cursor_dir, exist_ok=True)
+    global_cfg.setdefault("mcpServers", {})[server_name] = server_entry
+    with open(global_path, "w", encoding="utf-8") as f:
+        json.dump(global_cfg, f, indent=2)
+    print(f"  Registered globally in ~/.cursor/mcp.json  (server: {server_name})")
+
+
+def _setup_cursor_mcp(
+    project_name: str, project_path: str, global_scope: bool = False
+) -> None:
     """
     Write .cursor/mcp.json for Cursor IDE MCP integration.
 
     Cursor reads mcpServers from .cursor/mcp.json in the workspace root.
+    ~/.cursor/mcp.json — global MCP registration (when global_scope=True)
     Config generation is idempotent — re-running updates the server entry.
     """
     cursor_dir = ".cursor"
@@ -499,13 +531,14 @@ def _setup_cursor_mcp(project_name: str, project_path: str) -> None:
     else:
         mcp_cfg = {}
 
-    mcp_cfg.setdefault("mcpServers", {})[server_name] = {
-        "command": cmd,
-        "args": args,
-    }
+    server_entry = {"command": cmd, "args": args}
+    mcp_cfg.setdefault("mcpServers", {})[server_name] = server_entry
     with open(mcp_json_path, "w", encoding="utf-8") as f:
         json.dump(mcp_cfg, f, indent=2)
     print(f"  Wrote {mcp_json_path}  (Cursor MCP server: {server_name})")
+
+    if global_scope:
+        _register_cursor_global(server_name, server_entry)
 
     # ── .cursor/rules/cognirepo.mdc — routing rules for Cursor AI ────────────
     rules_dir = os.path.join(cursor_dir, "rules")
