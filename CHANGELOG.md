@@ -8,6 +8,9 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Security
+- **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory, and Dependabot (`.github/dependabot.yml`) opens Python dependency updates against `development`.
+
 ### Fixed
 - The post-commit hook now applies the 1000-changed-file full-reindex threshold like the other hooks, instead of passing every changed file to `index-repo --files` (#349).
 - `cognirepo insights --since` and the `generate_insights` MCP tool reject invalid windows such as `bogus`, `0d`, and `-5d`, and point at the accepted `90d` / `YYYY-MM-DD` forms (#369).
