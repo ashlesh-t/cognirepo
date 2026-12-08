@@ -120,6 +120,28 @@ class TestFilesPersistsAstIndex:
         assert "not updating the graph" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_files_removes_lock_on_success_and_failure(
+    isolated_cognirepo, tmp_path, monkeypatch, exit_code,
+):
+    from interface.cli import main as cli
+
+    lock = tmp_path / "idx.lock"
+    lock.touch()
+    monkeypatch.setattr(cli, "_incremental_index", lambda *_args, **_kwargs: (0, []))
+    monkeypatch.setattr(cli, "_report_incremental_failures", lambda _failures: exit_code)
+    args = ("index-repo", "--files", "a.py", "--no-embed", "--remove-lock", str(lock))
+
+    if exit_code:
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(monkeypatch, *args)
+        assert exc.value.code == exit_code
+    else:
+        _run_cli(monkeypatch, *args)
+
+    assert not lock.exists()
+
+
 class TestChangedOnly:
     def _git_repo(self, tmp_path):
         subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
