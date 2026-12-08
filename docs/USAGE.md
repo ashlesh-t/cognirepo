@@ -199,7 +199,7 @@ client config files for the tools you name.
 ```bash
 cognirepo mcp-setup                              # Claude Code (default)
 cognirepo mcp-setup --target claude --target cursor
-cognirepo mcp-setup --global                     # also register user-wide
+cognirepo mcp-setup --global                     # also register user-wide (claude, gemini, cursor; not vscode)
 ```
 
 ---
