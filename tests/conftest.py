@@ -17,7 +17,6 @@ Tests never touch a real OS keychain: those that exercise encryption mock
 """
 from __future__ import annotations
 
-import gc
 import json
 import os
 import sys
@@ -100,8 +99,6 @@ def memory_circuit_breaker():
             "Aborting to prevent system crash.",
             returncode=3,
         )
-    yield
-    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -111,8 +108,8 @@ def _reset_singletons():
 
     Each test gets isolated tmp_path storage, but Python module globals
     (FAISS indices, BM25 corpora, hybrid caches, learning store, circuit
-    breaker) persist for the process lifetime. Nulling them here lets
-    CPython and C-extension allocators reclaim memory before the next test.
+    breaker) persist for the process lifetime. Nulling them here drops the
+    references; do not add gc.collect() - per test it was ~2/3 of the suite's run time.
     """
     yield
     _null_attrs = [
@@ -136,8 +133,6 @@ def _reset_singletons():
                 setattr(_mod, _attr, _reset_val)
         except Exception:  # pylint: disable=broad-except
             pass
-
-    gc.collect()
 
 
 # Secrets generated at import time — never stored as literals in source.

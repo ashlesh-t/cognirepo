@@ -3517,8 +3517,6 @@ def _hook_block(event: str = "post-commit") -> str:
             "fi\n"
         )
     run = (
-        "cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
-        if event == "post-commit" else
         "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
         "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
         "      else\n"
@@ -3901,7 +3899,12 @@ def _cmd_delete(args) -> None:
     """Handle the `cognirepo delete` command in all its modes."""
     import shutil  # pylint: disable=import-outside-toplevel
     import pathlib  # pylint: disable=import-outside-toplevel
-    from core.config.orgs import _load_orgs, _save_orgs, list_orgs  # pylint: disable=import-outside-toplevel
+    from core.config.orgs import (  # pylint: disable=import-outside-toplevel
+        delete_org,
+        delete_project,
+        list_orgs,
+        unlink_repo_from_all_orgs,
+    )
     from core.config.paths import get_global_dir  # pylint: disable=import-outside-toplevel
 
     def _confirm(msg: str) -> bool:
@@ -3980,42 +3983,49 @@ def _cmd_delete(args) -> None:
         if not _confirm(f"Delete org '{org_name}' and all its shared memory paths?"):
             print("Aborted.")
             return
-        org_data = orgs[org_name]
-        for proj in org_data.get("projects", {}).values():
-            smp = proj.get("shared_memory_path")
-            if smp:
-                p = pathlib.Path(smp).expanduser()
-                if p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                    print(f"  Deleted {p}")
-        del orgs[org_name]
-        _save_orgs(orgs)
+        # Remove the registry entry under the lock first, then delete folders
+        # after it is released (a failed rmtree must not keep the entry alive).
+        shared_paths = delete_org(org_name)
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
         print(f"Deleted org '{org_name}' from orgs.json.")
         return
 
     # ── named project ─────────────────────────────────────────────────────────
     if args.project_name:
-        orgs = list_orgs()
-        for org_name, org_data in orgs.items():
+        project_org = None
+        for org_name, org_data in list_orgs().items():
             if args.project_name in org_data.get("projects", {}):
-                proj = org_data["projects"][args.project_name]
-                if not _confirm(
-                    f"Delete shared memory for project '{org_name}/{args.project_name}' "
-                    "and unlink all repos?"
-                ):
-                    print("Aborted.")
-                    return
-                smp = proj.get("shared_memory_path")
-                if smp:
-                    p = pathlib.Path(smp).expanduser()
-                    if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-                        print(f"  Deleted {p}")
-                del org_data["projects"][args.project_name]
-                _save_orgs(orgs)
-                print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
-                return
-        print(f"Project '{args.project_name}' not found in any org.")
+                project_org = org_name
+                break
+        if project_org is None:
+            print(f"Project '{args.project_name}' not found in any org.")
+            return
+        if not _confirm(
+            f"Delete shared memory for project '{project_org}/{args.project_name}' "
+            "and unlink all repos?"
+        ):
+            print("Aborted.")
+            return
+        # Remove the registry entry under the lock first, then delete the folder
+        # after it is released (a failed rmtree must not keep the entry alive).
+        # Scope the delete to the org we prompted for, so a project that moved
+        # (or a same-named project in another org) is never removed by mistake.
+        org_name, shared_paths = delete_project(args.project_name, project_org)
+        if org_name is None:
+            print(
+                f"Project '{args.project_name}' not found in org '{project_org}'."
+            )
+            return
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
+        print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
         return
 
     # ── no args: delete local .cognirepo/ + unlink from all orgs ─────────────
@@ -4031,20 +4041,7 @@ def _cmd_delete(args) -> None:
         print(f"No local .cognirepo/ found in {cwd}.")
 
     abs_cwd = os.path.abspath(cwd)
-    orgs = _load_orgs()
-    dirty = False
-    for org_data in orgs.values():
-        repos = org_data.get("repos", [])
-        if abs_cwd in repos:
-            repos.remove(abs_cwd)
-            dirty = True
-        for proj in org_data.get("projects", {}).values():
-            prepos = proj.get("repos", [])
-            if abs_cwd in prepos:
-                prepos.remove(abs_cwd)
-                dirty = True
-    if dirty:
-        _save_orgs(orgs)
+    if unlink_repo_from_all_orgs(abs_cwd):
         print(f"  Unlinked {abs_cwd} from orgs.json.")
 
 
@@ -4069,6 +4066,16 @@ def _positive_int(value: str) -> int:
     if number <= 0:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return number
+
+
+def _valid_since(value: str) -> str:
+    """Validate a positive time window or ISO date for --since."""
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
+
+    try:
+        return validate_since(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main():
@@ -4603,7 +4610,7 @@ def _main():
 
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
-    p_insights.add_argument("--since", default="90d", help="History window, e.g. 90d (default: 90d)")
+    p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
 
     # status — show live signal weights and cold-start progress (P1-A)
     sub.add_parser("status", help="Show live retrieval signal weights and index health")
@@ -5307,40 +5314,75 @@ def _main():
         sys.exit(_cmd_verify_index(verbose=args.verbose))
 
     if args.command == "summarize":
-        from intelligence.indexer.summarizer import SummarizationEngine  # pylint: disable=import-outside-toplevel
-        from interface.tools.bg_progress import TaskProgress, launch_progress_ui  # pylint: disable=import-outside-toplevel
-        engine = SummarizationEngine(
-            progress_factory=TaskProgress, launch_progress_ui_fn=launch_progress_ui,
+        from intelligence.indexer.summarizer import (  # pylint: disable=import-outside-toplevel
+            SummarizationEngine,
+            _normalize_scope_prefix,
         )
+        from interface.tools.bg_progress import TaskProgress, launch_progress_ui  # pylint: disable=import-outside-toplevel
+
         scope = getattr(args, "scope", None)
-        embed_only = getattr(args, "embed_only", False)
-        if embed_only:
-            # Background pass: load existing summaries.json and embed into FAISS only.
-            import json as _json  # pylint: disable=import-outside-toplevel
-            from core.config.paths import get_path as _gp  # pylint: disable=import-outside-toplevel
-            _sum_path = _gp("index/summaries.json")
-            if os.path.exists(_sum_path):
-                with open(_sum_path, encoding="utf-8") as _sf:
-                    _existing = _json.load(_sf)
-                _file_sums = _existing.get("_structured", {}).get("files", {})
-                if _file_sums:
-                    from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
-                    from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
-                    _kg = KnowledgeGraph()
-                    _idx = ASTIndexer(graph=_kg)
-                    _idx.load()
-                    engine._embed_summaries(_idx, _file_sums)
-                    _idx.save()
-                    print(f"Summary embeddings done: {len(_file_sums)} files.")
-            else:
-                print("No summaries.json found — run 'cognirepo summarize' first.")
+        scope_prefix: str | None = None
+        if scope is not None:
+            try:
+                scope_prefix = _normalize_scope_prefix(scope, os.getcwd())
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
+
+        engine = SummarizationEngine(
+            progress_factory=TaskProgress,
+            launch_progress_ui_fn=launch_progress_ui,
+        )
+
+        if getattr(args, "embed_only", False):
+            # Tier-2 background pass: skip text summarization; only embed
+            # existing summaries.json into FAISS.
+            from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+            from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
+            from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+
+            _sums_path = get_path("index/summaries.json")
+            if not os.path.exists(_sums_path):
+                print(
+                    "Error: index/summaries.json not found — run `cognirepo summarize` first.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            with open(_sums_path, encoding="utf-8") as _sf:
+                _existing = json.load(_sf)
+            _file_sums = _existing.get("_structured", {}).get("files", {})
+            if scope_prefix:
+                _file_sums = {
+                    k: v
+                    for k, v in _file_sums.items()
+                    if k.replace("\\", "/").startswith(scope_prefix)
+                }
+            if not _file_sums:
+                if scope is not None:
+                    print(
+                        f"Error: no summaries found under scope '{scope}'.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print("No file summaries found in summaries.json — nothing to embed.")
+                return
+            kg = KnowledgeGraph()
+            indexer = ASTIndexer(graph=kg)
+            indexer.load()
+            engine._embed_summaries(indexer, _file_sums)
+            print(f"Embedded {len(_file_sums)} file summaries into FAISS.")
             return
+
         result = engine.run_full_summarization(scope=scope)
-        print("\n--- Repository Summary ---")
-        print(result["repo"])
-        dir_count = len(result.get("directories", {}))
-        file_count = len(result.get("files", {}))
-        print(f"\nSummarized {file_count} files across {dir_count} directories.")
+        if scope is not None and not result.get("files"):
+            print(
+                f"Error: no indexed files matched scope '{scope}'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"\n{result['repo']}")
+        print(f"\nDirectories summarized : {len(result['directories'])}")
+        print(f"Files summarized       : {len(result['files'])}")
         print("Summaries saved to .cognirepo/index/summaries.json")
         return
 
@@ -5747,8 +5789,16 @@ def _main():
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
                 if not _locs:
-                    print(f"No definition found for: {args.name!r}")
-                    _maybe_tip_index_repo()
+                    # COG-35: a bare "not found" reads like a confirmed absence.
+                    # On an indexed repo the usual cause is a brand-new or changed
+                    # file that is not in the index yet — name the next command.
+                    # (The cold-start tip in _maybe_tip_index_repo() is covered by
+                    # this line now, so the lookup-symbol call site no longer
+                    # prints it separately.)
+                    print(
+                        f"No definition found for: {args.name!r}. "
+                        "If it is in a new or changed file, run: cognirepo index-repo ."
+                    )
                 else:
                     for _loc in _locs:
                         if "hint" in _loc:

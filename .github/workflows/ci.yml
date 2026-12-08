@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, development]
   pull_request:
     branches: ["**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -91,10 +95,11 @@ jobs:
           COGNIREPO_DIR: .cognirepo
 
       - name: Run tests
-        # the suite takes 7-9 min (more with --cov on a busy runner); 10 min was timing out Python 3.11
+        # -n 4 matches the runner's 4 vCPUs (pyproject's -n 2 is for developer machines)
         timeout-minutes: 20
         run: |
           python -m pytest tests/ \
+            -n 4 \
             -q \
             --tb=short \
             --timeout=30 \

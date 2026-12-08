@@ -46,7 +46,8 @@ dependencies = [
     # BM25 keyword retrieval (episodic search)
     "rank-bm25>=0.2.2",
     # cross-process file locking (concurrent agent writes)
-    "filelock>=3.12",
+    # 4.3.0 is the first release without the advisories of 2026-12-03 (CVE-2026-1443xx/-1444xx, #365).
+    "filelock>=4.3.0",
     # token counting — hard dependency, no silent fallback
     "tiktoken>=0.7",
     # system metrics + connectivity
