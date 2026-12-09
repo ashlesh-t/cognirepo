@@ -125,7 +125,7 @@ and store in FAISS + knowledge graph.
 
 ```bash
 cognirepo index-repo .
-cognirepo index-repo /path/to/other/project
+cognirepo index-repo /path/to/other/project   # writes to that project's own .cognirepo/ (run `cognirepo init` there first)
 
 # Run the file watcher in the background (returns immediately):
 cognirepo index-repo . --daemon
@@ -229,7 +229,7 @@ from Repo B if both are linked to the same local organization.
 
 ## MCP Server
 
-CogniRepo exposes 35 MCP tools over stdio transport (see [docs/MCP_TOOLS.md](MCP_TOOLS.md) for the full reference):
+CogniRepo exposes 36 MCP tools over stdio transport (see [docs/MCP_TOOLS.md](MCP_TOOLS.md) for the full reference):
 
 | Tool | Parameters | Returns |
 |---|---|---|
