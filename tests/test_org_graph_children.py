@@ -74,6 +74,36 @@ def test_dependency_edges_are_not_children(org):
     assert sorted(graph.get_children(hub)) == sorted(services)
 
 
+@pytest.mark.parametrize("kind", ["CALLS_API", "IMPORTS", "DISCOVERED"])
+@pytest.mark.parametrize("service_is_src", [True, False], ids=["service-to-parent", "parent-to-service"])
+def test_service_linked_to_its_parent_is_still_a_child(org, kind, service_is_src):
+    """The graph holds one edge per direction, so another link between a service
+    and its parent overwrites the CHILD_OF pair; the node's parent attribute
+    still names the parent."""
+    graph, hub, services = org
+    linked = services[0]
+    if service_is_src:
+        graph.link_repos(linked, hub, kind)
+    else:
+        graph.link_repos(hub, linked, kind)
+    assert graph.G[hub][linked]["kind"] == kind  # the CHILD_OF edge really is gone
+
+    assert graph.get_children(hub) == sorted(services)
+    assert graph.get_children(linked) == []
+    assert sorted(graph.get_siblings(services[1])) == sorted(s for s in services if s != services[1])
+    assert sorted(graph.get_siblings(linked)) == sorted(services[1:])
+
+
+def test_child_of_edge_without_the_parent_attribute_is_still_a_child(org):
+    """link_repos(child, parent, "CHILD_OF") stores the edges but no parent attribute."""
+    graph, hub, services = org
+    extra = os.path.join(os.path.dirname(hub), "extra")
+    graph.link_repos(extra, hub, "CHILD_OF")
+    assert "parent" not in graph.G.nodes[extra]
+
+    assert graph.get_children(hub) == sorted([*services, extra])
+
+
 def test_graph_written_before_the_fix_reads_correctly(tmp_path, monkeypatch, isolated_cognirepo):  # pylint: disable=unused-argument
     """The stored edge layout is unchanged: a pickle with the historical edges
     (child→parent "forward", parent→child "reverse") gives the right answer."""
