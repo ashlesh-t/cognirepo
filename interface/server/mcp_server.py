@@ -947,13 +947,7 @@ def cross_repo_search(query: str, scope: str = "project", top_k: int = 5) -> dic
 
 @mcp.tool()
 def list_org_context() -> dict:
-    """
-    Show what org, project, and sibling repositories the current repo belongs to.
-
-    Claude: call this FIRST when the user asks about cross-service or cross-repo topics.
-    Use the returned context to decide whether to call cross_repo_search,
-    and which scope (project vs org) is appropriate.
-    """
+    """Show org, project and sibling repos of the current repo."""
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -1722,16 +1716,7 @@ def find_symbol_path(
 
 @mcp.tool()
 def get_service_endpoints(repo_path: str = "") -> dict:
-    """
-    Return the HTTP endpoint registry for a service (from endpoints.json).
-
-    Endpoints are populated by cognirepo index-repo and include method,
-    path pattern, handler function name, file, and framework.
-
-    repo_path: absolute path to the target repo (defaults to current project).
-
-    Returns {endpoints, count, scanned_at} or {endpoints: [], count: 0}.
-    """
+    """Return a service's HTTP endpoint registry (endpoints.json)."""
     from intelligence.indexer.endpoint_scanner import load_endpoints  # pylint: disable=import-outside-toplevel
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
 
@@ -1750,11 +1735,7 @@ def get_service_endpoints(repo_path: str = "") -> dict:
 
 @mcp.tool()
 def subgraph(entity: str, depth: int = 2, repo_path: str | None = None) -> dict:
-    """
-    Return the local neighbourhood of a concept or symbol as {nodes, edges}.
-
-    repo_path: optional absolute path to the target repository.
-    """
+    """Return the graph neighbourhood of a concept or symbol."""
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
             if _graph_is_empty():
@@ -1863,11 +1844,7 @@ def log_episode(
 
 @mcp.tool()
 def graph_stats(repo_path: str | None = None) -> dict:
-    """
-    Return a health summary of the current graph state.
-
-    repo_path: optional absolute path to the target repository.
-    """
+    """Return a health summary of the current graph state."""
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
             g = _get_graph()
@@ -2019,12 +1996,7 @@ def explain_change(
     max_commits: int = 10,
     repo_path: str | None = None,
 ) -> dict:
-    """
-    Explain what changed in a file or function recently by cross-referencing
-    git history with episodic memory events mentioning the same target.
-
-    repo_path: optional absolute path to the target repository.
-    """
+    """Explain recent changes to a file or function from git history and episodic memory."""
     with _repo_ctx(repo_path):
         result = _explain_change(target=target, since=since, max_commits=max_commits)
         _auto_store_hook("explain_change", result)
@@ -2053,12 +2025,7 @@ def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
 
 @mcp.tool()
 def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str:
-    """
-    Retrieve pre-computed architectural summaries.
-    scope: 'root' for repo summary, a directory path, or a file path.
-
-    repo_path: optional absolute path to the target repository.
-    """
+    """Retrieve pre-computed architectural summaries."""
     with _repo_ctx(repo_path):
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         summary_path = get_path("index/summaries.json")
@@ -2117,15 +2084,7 @@ def context_pack(
 
 @mcp.tool()
 def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
-    """
-    Return recent conversation session exchanges for context continuity.
-
-    Each entry has: session_id, created_at, message_count, and last_exchange
-    (the final user/assistant pair).  Call at session start to resume context.
-
-    limit: number of most-recent sessions to return (default 10).
-    repo_path: optional absolute path to the target repository.
-    """
+    """Return recent conversation session exchanges."""
     with _repo_ctx(repo_path):
         from data.memory.timeline import _list_session_files, parse_session_file  # pylint: disable=import-outside-toplevel
         session_files = sorted(_list_session_files(), key=os.path.getmtime, reverse=True)

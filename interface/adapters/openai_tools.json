@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "architecture_overview",
-      "description": "Retrieve pre-computed architectural summaries. scope: 'root' for repo summary, a directory path, or a file path.",
+      "description": "Retrieve pre-computed architectural summaries.",
       "parameters": {
         "properties": {
           "scope": {
@@ -203,7 +203,7 @@
     "type": "function",
     "function": {
       "name": "explain_change",
-      "description": "Explain what changed in a file or function recently by cross-referencing git history with episodic memory events mentioning the same target.",
+      "description": "Explain recent changes to a file or function from git history and episodic memory.",
       "parameters": {
         "properties": {
           "target": {
@@ -339,7 +339,7 @@
     "type": "function",
     "function": {
       "name": "get_service_endpoints",
-      "description": "Return the HTTP endpoint registry for a service (from endpoints.json).",
+      "description": "Return a service's HTTP endpoint registry (endpoints.json).",
       "parameters": {
         "properties": {
           "repo_path": {
@@ -373,7 +373,7 @@
     "type": "function",
     "function": {
       "name": "get_session_history",
-      "description": "Return recent conversation session exchanges for context continuity.",
+      "description": "Return recent conversation session exchanges.",
       "parameters": {
         "properties": {
           "limit": {
@@ -470,7 +470,7 @@
     "type": "function",
     "function": {
       "name": "list_org_context",
-      "description": "Show what org, project, and sibling repositories the current repo belongs to.",
+      "description": "Show org, project and sibling repos of the current repo.",
       "parameters": {
         "properties": {},
         "type": "object",
@@ -825,7 +825,7 @@
     "type": "function",
     "function": {
       "name": "subgraph",
-      "description": "Return the local neighbourhood of a concept or symbol as {nodes, edges}.",
+      "description": "Return the graph neighbourhood of a concept or symbol.",
       "parameters": {
         "properties": {
           "entity": {
