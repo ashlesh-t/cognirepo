@@ -1110,6 +1110,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             "get_user_profile", "record_error", "get_error_patterns",
             "record_user_preference", "supersede_learning", "get_agent_bootstrap",
             "find_symbol_path", "get_service_endpoints",
+            "generate_insights", "check_precedent",
         ]
         _registered = getattr(_mcp_mod, "_REGISTERED_TOOLS", None)
         if _registered is not None:
@@ -1120,7 +1121,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                     f"{', '.join(_missing_tools)}",
                 )
             else:
-                _ok(f"MCP tools — all {len(_required_tools)} tools registered")
+                _ok(f"MCP tools — all {len(_registered)} tools registered")
         else:
             _ok("MCP tools — server module importable (tool list not exposed)")
     except Exception as exc:  # pylint: disable=broad-except
