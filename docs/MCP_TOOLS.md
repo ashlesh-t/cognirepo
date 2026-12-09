@@ -90,7 +90,7 @@ Spaces around the name are ignored. A method can be asked for as `Class.method`:
 If a large share of the repository is in a language CogniRepo does not parse, the same hint names it.
 
 If the repository was never indexed, the hint says the index is empty, so the lookup cannot tell whether the
-symbol exists. When `repo_path` is passed, the command in the hint is `cd <repo_path> && cognirepo index-repo .`.
+symbol exists. When `repo_path` is passed, the command in the hint is `cognirepo index-repo <repo_path>`.
 
 ---
 

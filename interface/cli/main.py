@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import time
@@ -2570,6 +2571,30 @@ def _require_complete_base_graph(kg, indexer, mode: str) -> None:
     sys.exit(2)
 
 
+def _enter_index_target(args) -> "str | None":
+    """Run ``index-repo <path>`` as if it had been started inside ``<path>``.
+
+    The store and every relative path are resolved from the current directory, so indexing another
+    path from here would replace this repo's index with that one's. Returns the directory entered,
+    or None when ``<path>`` is the current directory.
+    """
+    target = os.path.abspath(args.path)
+    if not os.path.isdir(target):
+        print(f"Error: index-repo: not a directory: {args.path}", file=sys.stderr)
+        _remove_lock_file(args.remove_lock)
+        sys.exit(1)
+    if os.path.samefile(target, os.getcwd()):
+        return None
+    # Paths given relative to the caller's directory must keep pointing at the same place.
+    if args.remove_lock:
+        args.remove_lock = os.path.abspath(args.remove_lock)
+    if os.environ.get("COGNIREPO_DIR"):
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
+    os.chdir(target)
+    args.path = "."
+    return target
+
+
 def _remove_lock_file(path: "str | None") -> None:
     """Best-effort removal of the ``--remove-lock`` sentinel file."""
     if path and os.path.exists(path):
@@ -4339,7 +4364,7 @@ def _main():
     p_idx = sub.add_parser("index-repo", help="AST-index a codebase for hybrid retrieval")
     p_idx.add_argument(
         "path", nargs="?", default=".",
-        help="Repo root to index (default: current dir)"
+        help="Repo root to index (default: current dir). Uses that directory's .cognirepo/"
     )
     p_idx.add_argument(
         "--no-embed",
@@ -4375,7 +4400,7 @@ def _main():
         metavar="FILE",
         default=None,
         help=(
-            "Re-index specific files only (relative or absolute paths). "
+            "Re-index specific files only (absolute paths, or relative to PATH). "
             "Skips full repo walk — useful for git hooks and CI incremental runs."
         ),
     )
@@ -4901,6 +4926,11 @@ def _main():
     if args.command in _MODEL_STACK_COMMANDS:
         print(_MODEL_STACK_DEPRECATION.format(cmd=args.command), file=sys.stderr)
 
+    # Before the init guard, so that it checks the store of the repo being indexed.
+    _entered = _enter_index_target(args) if args.command == "index-repo" else None
+    _where = _entered or "this directory"
+    _init_cmd = f"cd {shlex.quote(_entered)} && cognirepo init" if _entered else "cognirepo init"
+
     # ── init guard: require .cognirepo/config.json for all storage commands ──
     _INIT_EXEMPT = {"init", "setup", "doctor", "migrate-config", "setup-env", "metrics",
                     "list", "delete", "ui", "repos", "daemon", "agents", "models", None}
@@ -4911,19 +4941,19 @@ def _main():
         if not _cfg.exists():
             # Interactive TTY: ask user if they want to use global cognirepo.
             if sys.stdin.isatty() and args.command != "serve":
-                print("No .cognirepo/ found in this directory.", file=sys.stderr)
+                print(f"No .cognirepo/ found in {_where}.", file=sys.stderr)
                 try:
                     _ans = input("Use global cognirepo? (y/n) [y]: ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     _ans = "n"
                 if _ans in ("n", "no"):
-                    print("Run:  cognirepo init", file=sys.stderr)
+                    print(f"Run:  {_init_cmd}", file=sys.stderr)
                     sys.exit(1)
                 # else: fall through — get_cognirepo_dir() auto-resolves global storage
             elif args.command != "serve":
                 print(
-                    "No .cognirepo/ found in this directory.\n"
-                    "Run:  cognirepo init\n\n"
+                    f"No .cognirepo/ found in {_where}.\n"
+                    f"Run:  {_init_cmd}\n\n"
                     "To use a global store instead: set COGNIREPO_DIR env var.",
                     file=sys.stderr,
                 )

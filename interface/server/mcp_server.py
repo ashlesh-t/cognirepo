@@ -1294,8 +1294,7 @@ def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
     otherwise be bound to that repo.
     """
     _behaviour_record_query(name, [])
-    # `index-repo <path>` writes into the current directory's store, so the command has to cd.
-    command = f"cd {shlex.quote(root)} && cognirepo index-repo ." if root else "cognirepo index-repo ."
+    command = f"cognirepo index-repo {shlex.quote(root) if root else '.'}"
     if index_empty:
         hint = f"The index is empty, so this lookup cannot tell whether {name!r} exists. Run: {command}"
     else:
