@@ -47,6 +47,16 @@ and no open PR already links to it, a bot assigns it to you and replies within a
 If it is taken, the bot tells you who has it. Claims go to the earliest comment, and the bot
 replies to you once per issue. For anything else, ask on the issue and a maintainer will answer.
 
+A claim is a place in line, not a reservation:
+
+- **A draft PR is the strongest claim.** Opening a draft PR that says `Fixes #N` early shows the work has
+  started, and the bot will not assign the issue to anyone else once an open PR links to it.
+- **Assignments can lapse.** If an assigned issue has no linked PR or commit after 7 days, a maintainer may
+  unassign it and put it back up for grabs. Say so on the issue if you need longer.
+- **Maintainers decide.** A maintainer may decline or reassign a claim, for example when a comment looks
+  automated or templated, or the account claims many issues at once without opening PRs. Real questions about
+  an issue are welcome, but a claim needs real work behind it.
+
 When you open a PR, add `Fixes #N` to the description so it links to the issue. The bot posts
 a short acknowledgement, then a maintainer reviews it and gives the
 final verdict. The logic lives in `scripts/community_triage.py` (workflows: `issue-claim.yml`,
