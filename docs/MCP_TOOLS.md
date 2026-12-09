@@ -67,6 +67,8 @@ sequentially — see the tool-routing note in `CLAUDE.md`.
 
 Find where a function, class, or variable is defined. O(1) LRU-cached reverse index.
 
+Spaces around the name are ignored. A method can be asked for as `Class.method`: when the dotted name has no entry of its own, the method is looked up by its bare name and kept only where that class encloses it.
+
 **Input:**
 ```json
 { "name": "retrieve_memory" }
