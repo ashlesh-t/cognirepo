@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ashlesh-t/cognirepo",
   "title": "CogniRepo",
-  "description": "FAISS, call graph, AST, BM25 — 35 MCP tools for AI agents. 30-78% token reduction. Offline.",
+  "description": "FAISS, call graph, AST, BM25 — 36 MCP tools for AI agents. 30-78% token reduction. Offline.",
   "repository": {
     "url": "https://github.com/ashlesh-t/cognirepo",
     "source": "github"
