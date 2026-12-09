@@ -25,6 +25,25 @@ _EMBED_TIMEOUT_SEC = float(os.environ.get("COGNIREPO_EMBED_TIMEOUT_SEC", "30"))
 MODEL = None
 
 
+def disable_onnx_telemetry() -> bool:
+    """Switch off onnxruntime's telemetry client (#354); True if the switch was available and called.
+
+    Must run before the first ``InferenceSession`` is created (fastembed creates one when the model loads), because
+    the telemetry client is set up then. Builds without ``disable_telemetry_events`` (or without onnxruntime) have
+    nothing to disable, so this never raises. The README/SECURITY "no telemetry" claim relies on it.
+    """
+    try:
+        import onnxruntime  # pylint: disable=import-outside-toplevel
+        disable = getattr(onnxruntime, "disable_telemetry_events", None)
+        if disable is None:
+            return False
+        disable()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        logger.debug("could not disable onnxruntime telemetry", exc_info=True)
+        return False
+
+
 def get_model():
     global MODEL  # pylint: disable=global-statement
 
@@ -43,6 +62,7 @@ def get_model():
                 "    if using pipx and fastembed is missing:  pipx inject cognirepo fastembed\n\n"
                 "  Do NOT pip install into system Python on Arch Linux / Debian 12+ / Ubuntu 24.04+."
             ) from exc
+        disable_onnx_telemetry()
         MODEL = TextEmbedding("sentence-transformers/all-MiniLM-L6-v2")
 
     return MODEL
