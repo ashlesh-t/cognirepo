@@ -740,7 +740,8 @@ Questions, feedback, or just want to see what others are building? Join the
 
 Want to contribute? See [CONTRIBUTING.md](CONTRIBUTING.md) — issues labeled
 [`good first issue`](https://github.com/ashlesh-t/cognirepo/labels/good%20first%20issue) are
-scoped for a first PR.
+scoped for a first PR. Comment `/claim` on an issue to take it, and open a draft PR when you start; claims
+with no PR lapse after 7 days.
 
 ---
 
