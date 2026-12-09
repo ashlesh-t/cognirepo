@@ -344,8 +344,11 @@ class OrgGraph:
         """Return direct children (repos registered with parent=repo_path).
 
         add_repo() stores the parent→child edge with direction="reverse"
-        (the child→parent edge carries direction="forward").  We match the
-        correct stored direction here.
+        (the child→parent edge carries direction="forward"), so the children are
+        the "reverse" CHILD_OF successors. Following "forward" led to the node's
+        own parent: a hub showed no children and every service saw the hub as its
+        only sibling (#401). The stored edges are unchanged, so graphs written
+        before the fix read correctly.
         """
         abs_path = os.path.abspath(repo_path)
         if not self.G.has_node(abs_path):
@@ -353,7 +356,7 @@ class OrgGraph:
         return [
             n for n in self.G.successors(abs_path)
             if self.G[abs_path][n].get("kind") == "CHILD_OF"
-            and self.G[abs_path][n].get("direction") == "forward"
+            and self.G[abs_path][n].get("direction") == "reverse"
         ]
 
     def get_parent(self, repo_path: str) -> str | None:
