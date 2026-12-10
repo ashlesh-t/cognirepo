@@ -198,3 +198,85 @@ def test_two_real_processes(isolated_cognirepo, tmp_path):
     go_a.write_text("x"); assert pa.wait(timeout=120) == 0      # then the stale watcher saves
     r, _ = _mk(embed=False); r.load()
     assert sorted(r.index_data["files"]) == ["base.py", "from_a.py", "from_b.py"]
+
+
+def _add_summary_vector(ix, rel):
+    """What SummarizationEngine does: add a file-summary vector + meta, then save()."""
+    ix._ensure_faiss()  # pylint: disable=protected-access
+    vec = next(iter(ix.model.embed([f"summary of {rel}"]))).astype("float32")
+    fid = len(ix.faiss_meta)
+    ix.faiss_index.add_with_ids(vec.reshape(1, -1), np.array([fid], dtype=np.int64))
+    ix.faiss_meta.append({"name": rel, "type": "FILE", "file": rel, "start_line": 1,
+                          "source": "file_summary", "weight": 1.0})
+
+
+def _live_symbol_vectors(ix):
+    n = 0
+    for rec in ix.index_data["files"].values():
+        for sym in rec["symbols"]:
+            fid = sym.get("faiss_id", -1)
+            if 0 <= fid < len(ix.faiss_meta):
+                ix.faiss_index.reconstruct(int(fid))
+                n += 1
+    return n
+
+
+class TestConcurrentEmbedJobs:
+    """COG-133: Tier 2 symbol embedding and the file-summary job both save the index."""
+
+    @pytest.fixture()
+    def unembedded(self, isolated_cognirepo, tmp_path):
+        for i in range(4):
+            _write(tmp_path, f"m{i}.py", f"fn_{i}")
+        s, sg = _mk(embed=False)
+        for i in range(4):
+            s.index_file(f"m{i}.py")
+        s.save()
+        sg.save()
+        return tmp_path
+
+    def test_summary_job_saving_mid_tier2_does_not_drop_symbol_vectors(self, unembedded):
+        tier2, _ = _mk(); tier2.load()
+        tier2._ensure_faiss()  # pylint: disable=protected-access
+        tier2._repopulate_embeds_from_index()  # pylint: disable=protected-access
+        tier2._batch_embed_pending()  # pylint: disable=protected-access   # Tier 2 embeds in memory ...
+        summ, _ = _mk(); summ.load()
+        for i in range(4):
+            _add_summary_vector(summ, f"m{i}.py")
+        summ.save()                                                     # ... the summary job saves first
+        tier2.save()
+        r, _ = _mk(); r.load()
+        assert _live_symbol_vectors(r) == 4
+        _assert_consistent(r)
+        assert sum(m.get("source") == "file_summary" for m in r.faiss_meta) == 4   # theirs kept too
+
+    def test_tier2_saving_first_does_not_drop_the_summary_vectors(self, unembedded):
+        summ, _ = _mk(); summ.load()
+        for i in range(4):
+            _add_summary_vector(summ, f"m{i}.py")
+        tier2, _ = _mk(); tier2.load()
+        tier2._ensure_faiss()  # pylint: disable=protected-access
+        tier2._repopulate_embeds_from_index()  # pylint: disable=protected-access
+        tier2._batch_embed_pending()  # pylint: disable=protected-access
+        tier2.save()
+        summ.save()
+        r, _ = _mk(); r.load()
+        assert _live_symbol_vectors(r) == 4
+        assert sum(m.get("source") == "file_summary" for m in r.faiss_meta) == 4
+        _assert_consistent(r)
+
+    def test_changed_file_vectors_are_not_resurrected(self, unembedded):
+        tmp = unembedded
+        tier2, _ = _mk(); tier2.load()
+        tier2._ensure_faiss()  # pylint: disable=protected-access
+        tier2._repopulate_embeds_from_index()  # pylint: disable=protected-access
+        tier2._batch_embed_pending()  # pylint: disable=protected-access
+        other, _ = _mk(embed=False); other.load()
+        _write(tmp, "m0.py", "fn_0_renamed")
+        other.index_file("m0.py"); other.save()                         # m0 changed on disk
+        tier2.save()
+        r, _ = _mk(); r.load()
+        assert r.lookup_symbol("fn_0_renamed") and not r.lookup_symbol("fn_0")
+        names = {r.faiss_meta[s["faiss_id"]]["name"]
+                 for f in r.index_data["files"].values() for s in f["symbols"] if s.get("faiss_id", -1) >= 0}
+        assert "fn_0" not in names

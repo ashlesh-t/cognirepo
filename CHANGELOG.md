@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 ## [Unreleased]
 
 ### Fixed
+- **Symbol vectors survive overlapping background embedding jobs (COG-133).** When the Tier 2 symbol embedding and the file-summary job both saved the index, the second save rebased onto the first and dropped every vector it had added, silently, leaving file summaries only (seen on k8s and Linux). The rebase now carries over vectors for unchanged files that the on-disk copy lacks, in both directions.
 - **Git-tracked source under `bin/`, `build/`, `logs/`, `env/` is indexed again (COG-132).** #308 applied the full default skip list to git-tracked files, which dropped real source such as `celery/bin/` and `api/types/build/`. Git repos now skip only dependency directories; non-git folders keep the full list.
 - **`index-repo --changed-only` and the full walk remove the `--remove-lock` file on every exit (COG-134)**, including the exit-2 "no base graph" and indexing failures, so a background reindex no longer blocks for 30 minutes.
 
