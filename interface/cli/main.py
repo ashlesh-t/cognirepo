@@ -4926,6 +4926,12 @@ def _main():
     if args.command in _MODEL_STACK_COMMANDS:
         print(_MODEL_STACK_DEPRECATION.format(cmd=args.command), file=sys.stderr)
 
+    # These treat the current directory as the repo root: they must not resolve to a parent repo's
+    # store from a subdirectory (COG-92). Every other command finds the repo's store like git does.
+    if args.command in ("init", "setup", "index-repo"):
+        from core.config.paths import set_upward_search  # pylint: disable=import-outside-toplevel
+        set_upward_search(False)
+
     # Before the init guard, so that it checks the store of the repo being indexed.
     _entered = _enter_index_target(args) if args.command == "index-repo" else None
     _where = _entered or "this directory"

@@ -1,0 +1,99 @@
+# pylint: disable=missing-docstring, redefined-outer-name
+# SPDX-FileCopyrightText: 2026 Ashlesh T
+# SPDX-License-Identifier: MIT
+"""A repo's .cognirepo is found from any subdirectory, like git does (COG-92)."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from core.config import paths
+
+_SRC = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch):
+    monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+    monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)
+    monkeypatch.setattr(paths, "_UPWARD_SEARCH", True)
+
+
+def _repo(root: Path) -> Path:
+    (root / ".git").mkdir(parents=True)
+    (root / ".cognirepo").mkdir()
+    (root / "src" / "pkg").mkdir(parents=True)
+    return root
+
+
+def test_subdirectory_resolves_to_the_repo_store(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    monkeypatch.chdir(repo / "src" / "pkg")
+    assert paths.get_cognirepo_dir() == str(repo / ".cognirepo")
+    assert paths.get_path("config.json") == str(repo / ".cognirepo" / "config.json")
+
+
+def test_nearest_store_wins_for_a_nested_store(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    (repo / "src" / ".cognirepo").mkdir()
+    monkeypatch.chdir(repo / "src" / "pkg")
+    assert paths.get_cognirepo_dir() == str(repo / "src" / ".cognirepo")
+
+
+def test_search_stops_at_the_git_root(tmp_path, monkeypatch):
+    outer = _repo(tmp_path / "outer")
+    inner = outer / "vendored"
+    (inner / ".git").mkdir(parents=True)
+    monkeypatch.chdir(inner)
+    assert paths.find_local_store(str(inner)) is None      # the outer repo's store is not adopted
+
+
+def test_no_git_root_means_no_upward_search(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    (proj / ".cognirepo").mkdir(parents=True)
+    sub = proj / "a" / "b"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    assert paths.find_local_store(str(sub)) is None
+
+
+def test_the_global_home_store_is_never_a_repo_store(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".git").mkdir(parents=True)
+    (home / ".cognirepo").mkdir()
+    (home / "work").mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert paths.find_local_store(str(home / "work")) is None
+
+
+def test_upward_search_can_be_switched_off(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    monkeypatch.chdir(repo / "src")
+    paths.set_upward_search(False)
+    assert paths.find_local_store(str(repo / "src")) is None
+
+
+def test_cli_from_a_subdirectory_uses_the_repo_store(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != "COGNIREPO_DIR"}
+    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(_SRC))
+
+    def cli(cwd, *args):
+        return subprocess.run([sys.executable, "-m", "interface.cli.main", *args], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=180, check=False)
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "a.py").write_text("def top_fn():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    assert cli(repo, "init", "--non-interactive", "--no-index", "--no-link").returncode == 0
+    assert cli(repo, "index-repo", ".", "--no-watch", "--no-embed").returncode == 0
+    res = cli(repo / "src", "lookup-symbol", "top_fn")
+    assert res.returncode == 0 and "a.py" in res.stdout, res.stderr
+    # index-repo from a subdirectory must NOT write into the parent's store
+    before = (repo / ".cognirepo" / "index" / "ast_index.json").read_bytes()
+    cli(repo / "src", "index-repo", ".", "--no-watch", "--no-embed")
+    assert (repo / ".cognirepo" / "index" / "ast_index.json").read_bytes() == before
+    storage = tmp_path / "home" / ".cognirepo" / "storage"        # the old fallback wrote here
+    assert not [p for p in storage.rglob("*") if p.is_file()]      # empty dirs are a get_path side effect

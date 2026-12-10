@@ -82,6 +82,12 @@ docker compose up mcp   # Pure MCP server via stdio
 
 ## CLI Commands
 
+> **Run from anywhere inside a repo.** Like git, every command except `init`, `setup` and `index-repo`
+> finds the repo's `.cognirepo/` by looking in the current directory and then in each parent up to the
+> repo root (the nearest directory with a `.git`). It never looks outside that git work tree and never
+> treats `~/.cognirepo` as a repo store. `init`, `setup` and `index-repo` always use the current
+> directory as the repo root, so indexing a subdirectory cannot overwrite the parent repo's index.
+
 ### `cognirepo init`
 
 Scaffold `.cognirepo/` directory structure and write `config.json`.
