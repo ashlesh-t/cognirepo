@@ -155,6 +155,24 @@ class TestChangedOnly:
         locs = _fresh_process_lookup(indexed_repo, "from_changed_only")
         assert [loc["file"] for loc in locs] == ["fresh.py"]
 
+    def test_git_mv_drops_the_old_paths_symbols(self, indexed_repo, monkeypatch):
+        """COG-34: a rename must leave the same symbol set as a full re-index."""
+        self._git_repo(indexed_repo)
+        _git("mv", "a.py", "a2.py")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(indexed_repo, "existing")
+        assert [loc["file"] for loc in locs] == ["a2.py"]
+
+    def test_edit_add_delete_rename_in_one_change(self, indexed_repo, monkeypatch):
+        self._git_repo(indexed_repo)
+        _git("mv", "b.py", "b2.py")
+        (indexed_repo / "a.py").write_text("def existing():\n    return 2\n\ndef edited():\n    return 3\n")
+        (indexed_repo / "new.py").write_text("def added():\n    return 4\n")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        got = {n: [loc["file"] for loc in _fresh_process_lookup(indexed_repo, n)]
+               for n in ("caller", "edited", "added", "existing")}
+        assert got == {"caller": ["b2.py"], "edited": ["a.py"], "added": ["new.py"], "existing": ["a.py"]}
+
     def test_extension_set_comes_from_language_registry(self, indexed_repo, monkeypatch, capsys):
         self._git_repo(indexed_repo)
         (indexed_repo / "fresh.py").write_text("def p():\n    return 1\n")

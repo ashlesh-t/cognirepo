@@ -49,6 +49,14 @@ _COUNTER_FILE = ".next_id"
 _LOCK_TIMEOUT = 60.0
 
 
+def _as_float(value, default: float) -> float:
+    """``float(value)``, or *default* when it is missing or not a number (as ``search()`` treats it)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class ChromaDBAdapter(VectorStorageAdapter):
     """
     VectorStorageAdapter backed by ChromaDB persistent client.
@@ -283,6 +291,31 @@ class ChromaDBAdapter(VectorStorageAdapter):
             self._col.delete(ids=str_ids)
         except Exception as exc:  # pylint: disable=broad-except
             log.warning("ChromaDBAdapter.remove() failed: %s", exc)
+
+    def list_entries(self) -> list[dict]:
+        """Every stored entry as ``{id, text, importance, source, behaviour_score}`` (no vectors).
+
+        Used by ``cognirepo prune``, which has to score the whole collection. ``id`` is the chroma id
+        (a string); a missing ``importance`` reads as 0.0. Raises if the collection cannot be read,
+        so a failure is never mistaken for an empty store.
+        """
+        got = self._col.get(include=["metadatas", "documents"])
+        out: list[dict] = []
+        for doc_id, meta, doc in zip(got.get("ids") or [], got.get("metadatas") or [], got.get("documents") or []):
+            meta = meta or {}
+            out.append({
+                "id": str(doc_id),
+                "text": meta.get("text") or doc or "",
+                "importance": _as_float(meta.get("importance"), 0.5),
+                "source": meta.get("source", "memory"),
+                "behaviour_score": _as_float(meta.get("behaviour_score"), 0.0),
+            })
+        return out
+
+    def delete_entries(self, ids: list[str]) -> None:
+        """Delete entries by chroma id. Unlike :meth:`remove`, a failure raises."""
+        if ids:
+            self._col.delete(ids=[str(i) for i in ids])
 
     def count(self) -> int:
         """Return total number of vectors in the collection."""

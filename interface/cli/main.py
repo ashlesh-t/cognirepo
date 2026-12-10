@@ -5161,9 +5161,11 @@ def _main():
             _remove_lock = getattr(args, "remove_lock", None)
             try:
                 try:
-                    # staged + unstaged changes relative to HEAD
+                    # staged + unstaged changes relative to HEAD. --no-renames: with rename detection
+                    # (git's default) a `git mv` lists only the NEW path, so the old path's symbols
+                    # were never tombstoned (COG-34). Now it is one deletion plus one addition.
                     _diff = _sp.check_output(
-                        ["git", "diff", "--name-only", "-z", "HEAD"],
+                        ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"],
                         stderr=_sp.DEVNULL,
                     ).decode("utf-8", "surrogateescape").split("\0")
                     # untracked files (new files not yet committed)
