@@ -34,6 +34,10 @@ Call this **before reading any source file**.
 `status` is always one of: `"ok"` | `"no_confident_match"` | `"index_empty"`.
 When `status == "no_confident_match"` the response also includes `"best_score"` and `"suggestion"`.
 
+`no_confident_match` is returned in two cases (code-intent queries only; queries phrased as documentation or architecture questions, such as "how does …" or "explain …", keep the previous behaviour):
+- no code hit clears the confidence floor (`COGNIREPO_MIN_CONFIDENCE`, default `0.20`), or
+- no meaningful word of the query appears in any returned code hit **and** the best `vector_score` is below `COGNIREPO_MIN_VECTOR_CONFIDENCE` (default `0.45`). Words are compared after splitting camelCase and snake_case and ignoring very short or common words, so `ParseConfig` matches `parse_config`. This stops nonsense queries from getting a full set of unrelated sections; fall back to grep when you see it.
+
 > **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
 
