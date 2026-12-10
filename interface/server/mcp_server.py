@@ -2149,7 +2149,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
       architecture  — 600-char architecture summary
       hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
       last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary} from user profile (empty if tracking off)
+      framing       — {depth, vocabulary, hints[, preferences]} from user profile (empty if tracking off;
+                      preferences = explicit_preferences, only when any are set)
       mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
       error_patterns — top 3 recurring errors with prevention hints
       index_health  — {symbols, files, status}
@@ -2234,6 +2235,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     "vocabulary": profile.get("top_terminology", [])[:8],
                     "hints": profile.get("framing_hints", ""),
                 }
+                if profile.get("explicit_preferences"):     # absent when none, so the payload is unchanged (COG-62)
+                    framing["preferences"] = profile["explicit_preferences"]
                 error_patterns = bt.get_error_patterns(min_count=1)[:3]
                 mood = profile.get("mood", mood)
             except Exception:  # pylint: disable=broad-except
