@@ -67,6 +67,8 @@ sequentially — see the tool-routing note in `CLAUDE.md`.
 
 Find where a function, class, or variable is defined. O(1) LRU-cached reverse index.
 
+Returns every location where the symbol is defined or called, with file, line and type. A miss returns `[{"hint": ...}]` (no `file` key) saying what to do next. `include_org=True` also searches sibling repositories in the same organization. `repo_path` (optional, absolute) targets another repository; it defaults to the server's project directory. Use it for exact or near-exact names only; for concept queries use `semantic_search_code`.
+
 Spaces around the name are ignored. A method can be asked for as `Class.method`: when the dotted name has no entry of its own, the method is looked up by its bare name and kept only where that class encloses it.
 
 **Input:**
@@ -447,7 +449,7 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 **Signature:** `record_decision(summary: str, rationale: str = "", affected_files: list = [], repo_path: str = None) → dict`
 
-**When:** Call when a non-obvious architectural or implementation decision is made — when the WHY is not evident from the code. Do NOT call for routine changes.
+**When:** Call when a non-obvious architectural or implementation decision is made — when the WHY is not evident from the code. Do NOT call for routine changes. Also call when a bug root-cause is understood or the user says to "remember" something. Decisions are stored in episodic memory and retrievable via `episodic_search` in later sessions.
 
 **Input:**
 ```json
@@ -518,7 +520,9 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 **Signature:** `search_token(token: str, repo_path: str = None) → list`
 
-**When:** Exact token/string search across all indexed file names, symbol names, and docstrings. Unlike `lookup_symbol` (AST-defined symbols only), `search_token` matches any occurrence of the string.
+**When:** Exact token/string search across all indexed file names, symbol names, and docstrings. Unlike `lookup_symbol` (AST-defined symbols only), `search_token` matches any word in symbol names, docstrings, or inline comments, and returns `{file, line}` entries sorted by file path.
+
+Examples: `search_token("background")` finds files containing "background" in names or docs; `search_token("validate")` finds functions whose docs mention validation; `search_token("github")` finds files that reference GitHub in comments.
 
 **Input:**
 ```json
@@ -694,7 +698,12 @@ self-enables. Dismiss with `record_user_preference("persona_suggestion_dismissed
 
 **Signature:** `record_error(error_type: str, message: str = "", file_path: str = "", query_context: str = "", repo_path: str = None) → dict`
 
-**When:** Call whenever Claude or the user hits an error. Builds the error pattern database that `get_error_patterns` reads.
+**When:** Call whenever Claude or the user hits an error. Builds the error pattern database that `get_error_patterns` reads. Returns the prevention hint for the error type.
+
+- `error_type`: exception class name or short label (e.g. `"TypeError"`, `"build_failed"`).
+- `message`: error text, truncated to 300 characters.
+- `file_path`: source file where the error occurred (optional).
+- `query_context`: the query or action that triggered it (optional).
 
 **Input:**
 ```json
@@ -811,7 +820,7 @@ edge/repo counts), so infrastructure activity shows up in `recent_timeline` /
 
 **Signature:** `supersede_learning(old_id: str, new_text: str, learning_type: str = "fact", repo_path: str = None) → dict`
 
-**When:** Call when `store_memory` returns a `conflicts` list with an outdated/incorrect entry. Deprecates the old entry and replaces it with corrected text. Prevents conflicting memories from co-existing.
+**When:** Call when `store_memory` returns a `conflicts` list with an outdated/incorrect entry. Deprecates the old entry and replaces it with corrected text. Prevents conflicting memories from co-existing. `old_id` is the ChromaDB document ID from the `conflicts` list.
 
 **Input:**
 ```json
