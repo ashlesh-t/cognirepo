@@ -51,7 +51,7 @@ behavior, thread it in as an optional keyword-only callback (e.g. `store_fn`,
 
 ## System Overview
 
-![alt text](cognirepo-workflow.png)
+![CogniRepo workflow diagram](../cognirepo-workflow.png)
 
 ---
 
