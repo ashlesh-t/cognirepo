@@ -133,7 +133,7 @@
     },
     {
       "name": "dependency_graph",
-      "description": "Return import/dependency relationships for a module. direction: \"imports\" | \"imported_by\" | \"both\". depth: transitive traversal depth (1 = direct only).",
+      "description": "Import relationships for a module. direction: \"imports\" | \"imported_by\" | \"both\".",
       "inputSchema": {
         "properties": {
           "module": {
@@ -160,7 +160,7 @@
     },
     {
       "name": "episodic_search",
-      "description": "Return past episodic events matching a keyword query.",
+      "description": "Past episodic events matching a keyword query. include_archived adds rotated-out events.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -273,7 +273,7 @@
     },
     {
       "name": "get_error_patterns",
-      "description": "Return recurring error patterns with prevention hints to avoid repeating mistakes.",
+      "description": "Recurring errors with prevention hints. min_count: minimum occurrences.",
       "inputSchema": {
         "properties": {
           "min_count": {
@@ -427,7 +427,7 @@
     },
     {
       "name": "log_episode",
-      "description": "Log a structured episodic event to the episodic memory store. Use to record what happened: bugs found, code explored, agent actions. Retrievable via episodic_search in future sessions. Do NOT use for architectural decisions \u2014 use record_decision instead.",
+      "description": "Log an episodic event. For decisions use record_decision.",
       "inputSchema": {
         "properties": {
           "event": {
@@ -488,7 +488,7 @@
     },
     {
       "name": "org_search",
-      "description": "FALLBACK ONLY \u2014 use org_wide_search first. Text-match search across org repos when org_wide_search returns nothing. Do NOT call as primary cross-repo search \u2014 org_wide_search has broader coverage.",
+      "description": "FALLBACK: use org_wide_search first; this text-matches org repos when that returns nothing.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -612,7 +612,7 @@
     },
     {
       "name": "retrieve_memory",
-      "description": "Retrieve the top-k memories most similar to the query. If include_org=True, also queries sibling repositories in the same organization.",
+      "description": "Top-k memories most similar to the query. include_org also queries sibling repos.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -639,7 +639,7 @@
     },
     {
       "name": "search_docs",
-      "description": "Search indexed documentation files (*.md, *.rst, *.txt) by semantic similarity. Use for: README explanations, architecture docs, decision logs. Do NOT use for code \u2014 use semantic_search_code instead.",
+      "description": "Semantic search over indexed docs (*.md, *.rst, *.txt). For code use semantic_search_code.",
       "inputSchema": {
         "properties": {
           "query": {

@@ -173,7 +173,7 @@ server's configured project directory.
 
 **Signature:** `search_docs(query: str) → list[dict]`
 
-Full-text search across all `.md` documentation files with snippets.
+Full-text search across all `.md` documentation files with snippets. The index also covers `*.rst` and `*.txt`. Use it for README explanations, architecture docs and decision logs; for code use `semantic_search_code` instead. `top_k` and `repo_path` (optional, absolute) are accepted.
 
 **Input:**
 ```json
@@ -216,7 +216,7 @@ Persist a memory to the FAISS semantic index. Call this after fixing a bug or ma
 
 **Signature:** `log_episode(event: str, metadata: dict = {}) → dict`
 
-Record a significant event to the append-only episodic log.
+Record a significant event to the append-only episodic log: bugs found, code explored, agent actions. Events are retrievable via `episodic_search` in future sessions. Do **not** use it for architectural decisions; use `record_decision` instead. `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -295,7 +295,7 @@ see [USAGE.md](USAGE.md).
 BM25-ranked keyword search in the event history; vector-similarity fallback when BM25
 returns zero results. `include_archived` (COGNIREPO-205) also searches events rotated
 out to `episodic_archive.json` by `episodic_max_events` rotation — default False (live
-store only). Archived hits are tagged `{"archived": true}`.
+store only). Archived hits are tagged `{"archived": true}`. `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -315,7 +315,7 @@ store only). Archived hits are tagged `{"archived": true}`.
 
 **Signature:** `dependency_graph(module: str, direction: str = "both", depth: int = 2) → dict`
 
-Return import/dependency graph for a specific module.
+Return import/dependency graph for a specific module. `direction` is `"imports"`, `"imported_by"` or `"both"`; `depth` is the transitive traversal depth (1 = direct only). `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -681,7 +681,9 @@ self-enables. Dismiss with `record_user_preference("persona_suggestion_dismissed
 
 **Signature:** `get_error_patterns(min_count: int = 1, repo_path: str = None) → list`
 
-**When:** ALWAYS call at session start (step 4) and before proposing a fix. Returns recurring errors with prevention hints so Claude avoids repeating past mistakes.
+**When:** ALWAYS call at session start (step 4) and before proposing a fix. Returns recurring errors with prevention hints so Claude avoids repeating past mistakes. Use it to steer away from solutions that have historically failed.
+
+Each entry has `error_type`, `count`, affected files, `last_seen`, `prevention_hint` and the most recent error message. `min_count` (default 1) only returns errors seen at least that many times; `repo_path` (optional, absolute) targets another repository.
 
 **Output:**
 ```json
@@ -886,7 +888,7 @@ Repository: cognirepo
 
 **Signature:** `org_search(query: str, top_k: int = 5) → list`
 
-**⚠ DEPRECATED** — use `org_wide_search` instead. Text-match fallback search across org repos. Only call when `org_wide_search` returns empty results.
+**⚠ DEPRECATED** — use `org_wide_search` instead. Text-match fallback search across org repos. Only call when `org_wide_search` returns empty results or the index is sparse; it has narrower coverage, so never use it as the primary cross-repo search. Returns a list of results annotated with the source repository.
 
 **Input:**
 ```json
