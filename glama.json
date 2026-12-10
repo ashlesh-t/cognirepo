@@ -26,7 +26,7 @@
     },
     {
       "name": "check_precedent",
-      "description": "Before implementing a non-trivial instruction, check whether it contradicts a recorded decision or a CLAUDE.md invariant (COGNIREPO-704). ALWAYS advisory \u2014 never blocks; a human/agent still makes the final call. Fires only on an actual recorded contradiction (a structured invariant match, or a decision match gated behind a reversal/replacement cue in the instruction itself) \u2014 never a vibe or style preference, and never on an ordinary request with no relevant precedent.",
+      "description": "Before a non-trivial change, check it against recorded decisions and CLAUDE.md invariants. Advisory only. Returns {\"conflicts\": [...], \"advisory\": true}.",
       "inputSchema": {
         "properties": {
           "instruction": {
@@ -45,7 +45,7 @@
     },
     {
       "name": "context_pack",
-      "description": "Budget-pack the most relevant code + episodic context into a token-bounded block ready for injection into the next prompt. Call this BEFORE reading any source file to avoid wasting tokens on raw file reads. Returns at most max_tokens tokens. The budget must be positive (default 2000). Do NOT call for known short files (< 50 lines) \u2014 use Read directly instead.",
+      "description": "Pack relevant code and episodic context into at most max_tokens (positive). Call BEFORE reading source files; skip for files under 50 lines.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -84,7 +84,7 @@
     },
     {
       "name": "cross_repo_search",
-      "description": "Search knowledge from sibling repositories.",
+      "description": "Search sibling repos' memories. scope: \"project\" (default) or \"org\" (broad, use sparingly).",
       "inputSchema": {
         "properties": {
           "query": {
@@ -107,7 +107,7 @@
     },
     {
       "name": "cross_repo_traverse",
-      "description": "Traverse the org dependency graph from a repo or symbol to find cross-service relationships.",
+      "description": "Walk the org dependency graph from start_repo (or the repo owning `symbol`). direction: \"dependencies\" | \"dependents\" | \"both\".",
       "inputSchema": {
         "properties": {
           "symbol": {
@@ -214,7 +214,7 @@
     },
     {
       "name": "find_symbol_path",
-      "description": "Find the shortest call-graph path between two symbols, crossing service boundaries via the org graph when needed.",
+      "description": "Shortest call-graph path between two symbols, crossing services via the org graph. from_repo / to_repo: absolute paths (auto-detected if omitted).",
       "inputSchema": {
         "properties": {
           "from_symbol": {
