@@ -304,7 +304,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 |----------|--------|---------|
 | `README.md` | ✅ | Root |
 | `ARCHITECTURE.md` | ✅ | Root + `docs/ARCHITECTURE.md` |
-| `docs/MCP_TOOLS.md` | ✅ | All 35 MCP tools with signatures and examples |
+| `docs/MCP_TOOLS.md` | ✅ | All 36 MCP tools with signatures and examples |
 | `docs/CLI_REFERENCE.md` | ✅ | All commands with flags |
 | `docs/CONFIGURATION.md` | ✅ | config.json fields, env vars, storage layout |
 | `docs/CONTRIBUTING.md` | ✅ | Dev setup, add-tool and add-language walkthroughs |
@@ -317,7 +317,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 
 ## 15. Test Coverage
 
-178 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
+184 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
 for the current test-function count). This table is representative, not exhaustive — see
 `tests/` for the full list. This count is checked by `tests/test_docs_sync.py`, which fails if it drifts
 more than 5 files from the real glob count (a small tolerance, so concurrent PRs that each add

@@ -1294,8 +1294,7 @@ def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
     otherwise be bound to that repo.
     """
     _behaviour_record_query(name, [])
-    # `index-repo <path>` writes into the current directory's store, so the command has to cd.
-    command = f"cd {shlex.quote(root)} && cognirepo index-repo ." if root else "cognirepo index-repo ."
+    command = f"cognirepo index-repo {shlex.quote(root) if root else '.'}"
     if index_empty:
         hint = f"The index is empty, so this lookup cannot tell whether {name!r} exists. Run: {command}"
     else:
@@ -1335,13 +1334,15 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
             except Exception:  # pylint: disable=broad-except
                 pass
         result = []
+        # the index names a method by its bare name, so `Class.method` and a padded name match on that
+        bare_names = {name.strip(), name.strip().rpartition(".")[2]}
         for loc in locations:
             file_path = loc["file"]
             line = loc["line"]
             sym_type = "UNKNOWN"
             file_data = idx.index_data["files"].get(file_path, {})
             for sym in file_data.get("symbols", []):
-                if sym["name"] == name and sym["start_line"] == line:
+                if sym["name"] in bare_names and sym["start_line"] == line:
                     sym_type = sym["type"]
                     break
             result.append({"file": file_path, "line": line, "type": sym_type, "repo": "local"})
