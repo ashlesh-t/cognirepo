@@ -4928,7 +4928,7 @@ def _main():
 
     # These treat the current directory as the repo root: they must not resolve to a parent repo's
     # store from a subdirectory (COG-92). Every other command finds the repo's store like git does.
-    if args.command in ("init", "setup", "index-repo"):
+    if args.command in ("init", "setup", "index-repo", "watch", "insights", "ui", "daemon"):
         from core.config.paths import set_upward_search  # pylint: disable=import-outside-toplevel
         set_upward_search(False)
 

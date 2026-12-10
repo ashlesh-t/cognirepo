@@ -280,3 +280,36 @@ class TestConcurrentEmbedJobs:
         names = {r.faiss_meta[s["faiss_id"]]["name"]
                  for f in r.index_data["files"].values() for s in f["symbols"] if s.get("faiss_id", -1) >= 0}
         assert "fn_0" not in names
+
+    def test_a_failing_carry_does_not_abort_save_or_misalign_the_index(self, unembedded, monkeypatch):
+        tier2, _ = _mk(); tier2.load()
+        tier2._ensure_faiss()  # pylint: disable=protected-access
+        tier2._repopulate_embeds_from_index()  # pylint: disable=protected-access
+        tier2._batch_embed_pending()  # pylint: disable=protected-access
+        other, _ = _mk(embed=False); other.load(); other.save()          # disk is newer -> rebase on save
+        orig = type(tier2)._carry_local_vectors
+
+        def _boom(self, files, skip, index, meta):
+            orig(self, files, skip, index, meta)                          # appends meta + sets ids ...
+            raise RuntimeError("add failed")                              # ... then fails
+        monkeypatch.setattr(type(tier2), "_carry_local_vectors", _boom)
+        tier2.save()                                                      # must not raise
+        r, _ = _mk(); r.load()
+        assert r.faiss_index.ntotal == len([m for m in r.faiss_meta][:r.faiss_index.ntotal])
+        _assert_consistent(r)
+        assert all(s.get("faiss_id", -1) < 0 for f in r.index_data["files"].values() for s in f["symbols"])
+
+    def test_files_without_a_sha256_are_not_treated_as_unchanged(self, unembedded):
+        tier2, _ = _mk(); tier2.load()
+        tier2._ensure_faiss()  # pylint: disable=protected-access
+        tier2._repopulate_embeds_from_index()  # pylint: disable=protected-access
+        tier2._batch_embed_pending()  # pylint: disable=protected-access
+        for rec in tier2.index_data["files"].values():
+            rec.pop("sha256", None)
+        other, _ = _mk(embed=False); other.load()
+        for rec in other.index_data["files"].values():
+            rec.pop("sha256", None)
+        other.save()
+        tier2.save()
+        r, _ = _mk(); r.load()
+        assert _live_symbol_vectors(r) == 0

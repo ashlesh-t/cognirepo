@@ -3505,8 +3505,21 @@ class ASTIndexer:
                 _transplant(self.faiss_meta[mine_summary[rel][-1]], mine_summary[rel][-1])
             files[rel] = rec
 
-        if vectors_ok:
-            self._carry_local_vectors(files, rels, new_index, new_meta)
+        if vectors_ok and getattr(new_index, "d", None) == getattr(self.faiss_index, "d", None):
+            n_before = len(new_meta)
+            try:        # an enrichment: never let it abort the save
+                self._carry_local_vectors(files, rels, new_index, new_meta)
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning("ast index rebase: could not carry locally embedded vectors (%s)", exc)
+                try:                                          # undo: meta must stay aligned with the index
+                    new_index.remove_ids(np.arange(n_before, len(new_meta), dtype=np.int64))
+                except Exception:  # pylint: disable=broad-except
+                    pass
+                del new_meta[n_before:]
+                for rec in files.values():
+                    for sym in rec.get("symbols", []):
+                        if sym.get("faiss_id", -1) >= n_before:
+                            sym["faiss_id"] = -1
 
         merged = fresh.index_data
         merged["indexed_at"] = self.index_data.get("indexed_at", merged.get("indexed_at"))
@@ -3537,7 +3550,8 @@ class ASTIndexer:
         try:
             live = set(faiss.vector_to_array(new_index.id_map).tolist())
         except Exception:  # pylint: disable=broad-except
-            live = set(range(len(new_meta)))
+            log.debug("ast index rebase: cannot list live vector ids; not carrying local vectors")
+            return 0                # cannot tell which disk vectors are live: carry nothing rather than guess
         theirs_keys = {(m.get("source"), m.get("file")) for i, m in enumerate(new_meta)
                        if i in live and m.get("source") in ("file", "file_summary")}
         pending: list = []        # (new_id, vector) in new_meta order
@@ -3558,7 +3572,8 @@ class ASTIndexer:
             symbol_ids.update(s.get("faiss_id", -1) for s in mine.get("symbols", []))
         for rel, mine in mine_files.items():
             theirs = files.get(rel)
-            if rel in skip_rels or theirs is None or theirs.get("sha256") != mine.get("sha256"):
+            if rel in skip_rels or theirs is None or not mine.get("sha256") \
+                    or theirs.get("sha256") != mine.get("sha256"):
                 continue
             m_syms, t_syms = mine.get("symbols", []), theirs.get("symbols", [])
             if len(m_syms) != len(t_syms):
@@ -3579,7 +3594,7 @@ class ASTIndexer:
         for (source, rel), fid in newest.items():
             theirs, mine = files.get(rel), mine_files.get(rel)
             if (rel in skip_rels or theirs is None or mine is None or (source, rel) in theirs_keys
-                    or theirs.get("sha256") != mine.get("sha256")):
+                    or not mine.get("sha256") or theirs.get("sha256") != mine.get("sha256")):
                 continue
             _take(self.faiss_meta[fid], fid)
         if pending:

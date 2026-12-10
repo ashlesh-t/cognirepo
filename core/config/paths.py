@@ -170,8 +170,8 @@ def get_cognirepo_dir_for_repo(repo_path: str) -> str:
     2. Global ~/.cognirepo/storage/<name>_<hash>/  (fallback)
     """
     abs_path = os.path.abspath(repo_path)
-    local_dir = os.path.join(abs_path, ".cognirepo")
-    if os.path.isdir(local_dir):
+    local_dir = find_local_store(abs_path)      # same resolution as get_cognirepo_dir() (COG-92)
+    if local_dir:
         return local_dir
     project_name = os.path.basename(abs_path)
     project_hash = get_project_hash(abs_path)
