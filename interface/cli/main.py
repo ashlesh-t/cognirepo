@@ -5160,46 +5160,47 @@ def _main():
             _supported_exts = set(supported_extensions())  # COGNIREPO-154: one source of truth
             _remove_lock = getattr(args, "remove_lock", None)
             try:
-                # staged + unstaged changes relative to HEAD
-                _diff = _sp.check_output(
-                    ["git", "diff", "--name-only", "-z", "HEAD"],
-                    stderr=_sp.DEVNULL,
-                ).decode("utf-8", "surrogateescape").split("\0")
-                # untracked files (new files not yet committed)
-                _untracked = _sp.check_output(
-                    ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                    stderr=_sp.DEVNULL,
-                ).decode("utf-8", "surrogateescape").split("\0")
-            except (_sp.CalledProcessError, FileNotFoundError):
-                # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
-                print(
-                    "Error: index-repo --changed-only: cannot list changed files via git "
-                    "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
-                    "  Run `cognirepo index-repo .` for a full reindex.",
-                    file=sys.stderr,
-                )
+                try:
+                    # staged + unstaged changes relative to HEAD
+                    _diff = _sp.check_output(
+                        ["git", "diff", "--name-only", "-z", "HEAD"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                    # untracked files (new files not yet committed)
+                    _untracked = _sp.check_output(
+                        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                except (_sp.CalledProcessError, FileNotFoundError):
+                    # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
+                    print(
+                        "Error: index-repo --changed-only: cannot list changed files via git "
+                        "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
+                        "  Run `cognirepo index-repo .` for a full reindex.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                _changed = [
+                    f for f in _diff + _untracked
+                    if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
+                ]
+                # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
+                _deleted = [
+                    f for f in _diff
+                    if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
+                ]
+                if _changed or _deleted:
+                    _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)
+                    print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
+                          + (" …" if len(_changed) > 5 else ""))
+                else:
+                    _failed = []
+                    print("No changed files detected.")
+                _rc = _report_incremental_failures(_failed)
+                if _rc == 0:    # a run that dropped files must not record this commit as fully indexed
+                    _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
+            finally:
                 _remove_lock_file(_remove_lock)
-                sys.exit(1)
-            _changed = [
-                f for f in _diff + _untracked
-                if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
-            ]
-            # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
-            _deleted = [
-                f for f in _diff
-                if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
-            ]
-            if _changed or _deleted:
-                _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)
-                print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
-                      + (" …" if len(_changed) > 5 else ""))
-            else:
-                _failed = []
-                print("No changed files detected.")
-            _rc = _report_incremental_failures(_failed)
-            if _rc == 0:    # a run that dropped files must not record this commit as fully indexed
-                _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
-            _remove_lock_file(_remove_lock)
             if _rc:
                 sys.exit(_rc)
             return
@@ -5218,31 +5219,29 @@ def _main():
                 _remove_lock_file(getattr(args, "remove_lock", None))
             return
         # ── full repo walk ────────────────────────────────────────────────────
+        # COG-134: the sentinel goes however the run ends, and before the watcher starts.
         try:
-            _skip_graph_arg = True if args.no_graph else None
-            _tier_arg = getattr(args, "tier", None)
-            if _tier_arg is not None:
-                _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
-            summary, kg, indexer = _direct_index(
-                args.path, embed=not args.no_embed,
-                skip_graph=_skip_graph_arg, tier=_tier_arg,
-            )
-        except Exception as exc:  # pylint: disable=broad-except
-            log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
-            print(
-                f"Error: indexing failed — {exc}\n"
-                f"Details logged to {log_path}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        _print_results(summary)
-        _cmd_coverage()
-        _remove_lock = getattr(args, "remove_lock", None)
-        if _remove_lock and os.path.exists(_remove_lock):
             try:
-                os.remove(_remove_lock)
-            except OSError:
-                pass
+                _skip_graph_arg = True if args.no_graph else None
+                _tier_arg = getattr(args, "tier", None)
+                if _tier_arg is not None:
+                    _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
+                summary, kg, indexer = _direct_index(
+                    args.path, embed=not args.no_embed,
+                    skip_graph=_skip_graph_arg, tier=_tier_arg,
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
+                print(
+                    f"Error: indexing failed — {exc}\n"
+                    f"Details logged to {log_path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            _print_results(summary)
+            _cmd_coverage()
+        finally:
+            _remove_lock_file(getattr(args, "remove_lock", None))
         if not args.no_watch:
             _start_watcher(args.path, kg, indexer, daemon=args.daemon)
         return

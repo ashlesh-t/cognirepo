@@ -179,6 +179,38 @@ class TestChangedOnly:
         assert not lock.exists()
 
 
+class TestRemoveLockOnEveryExit:
+    """COG-134: --remove-lock must be honoured however --changed-only / the full walk ends."""
+
+    def test_changed_only_without_base_graph_removes_lock(self, isolated_cognirepo, tmp_path, monkeypatch):
+        (tmp_path / "a.py").write_text("def a():\n    return 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        _git("add", "a.py")
+        _git("commit", "-qm", "init")
+        (tmp_path / "new.py").write_text("def n():\n    return 1\n")
+        lock = tmp_path / "idx.lock"
+        lock.write_text("")
+        with pytest.raises(SystemExit) as exc:      # never indexed: the base-graph guard exits 2
+            _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed",
+                     "--remove-lock", str(lock))
+        assert exc.value.code == 2
+        assert not lock.exists()
+
+    def test_full_walk_failure_removes_lock(self, isolated_cognirepo, tmp_path, monkeypatch):
+        from interface.cli import main as cli
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("index exploded")
+        monkeypatch.setattr(cli, "_direct_index", _boom)
+        lock = tmp_path / "idx.lock"
+        lock.write_text("")
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(monkeypatch, "index-repo", ".", "--no-embed", "--no-watch",
+                     "--remove-lock", str(lock))
+        assert exc.value.code == 1
+        assert not lock.exists()
+
+
 class TestHookExtensions:
     def _regex(self, block: str) -> str:
         line = next(l for l in block.splitlines() if "grep -E" in l)

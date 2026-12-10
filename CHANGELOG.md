@@ -8,6 +8,10 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Fixed
+- **Git-tracked source under `bin/`, `build/`, `logs/`, `env/` is indexed again (COG-132).** #308 applied the full default skip list to git-tracked files, which dropped real source such as `celery/bin/` and `api/types/build/`. Git repos now skip only dependency directories; non-git folders keep the full list.
+- **`index-repo --changed-only` and the full walk remove the `--remove-lock` file on every exit (COG-134)**, including the exit-2 "no base graph" and indexing failures, so a background reindex no longer blocks for 30 minutes.
+
 ### Security
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 

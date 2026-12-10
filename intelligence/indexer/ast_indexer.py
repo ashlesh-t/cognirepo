@@ -198,14 +198,31 @@ _SIMILARITY_SYMBOL_CEILING: int = 20_000
 
 
 
-def _effective_skip_dirs() -> frozenset[str]:
-    """Return _SKIP_DIRS adjusted by .cognirepo/config.json.
+# Directories skipped for git-tracked files (COG-132). `git ls-files` already says what the
+# project owns, so only third-party dependency trees and VCS/internal dirs are dropped. Names
+# like bin/, build/, logs/, env/ or gen/ hold first-party source in real repos (celery/bin,
+# moby api/types/build), so they stay indexed; committed build output such as dist/ can be
+# excluded per repo with `indexing.skip_dirs`. Repos without git use the full _SKIP_DIRS.
+_GIT_TRACKED_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".svn", ".hg", ".cognirepo",
+    "vendor", "third_party", "node_modules", "site-packages",
+    "Pods", "Carthage", "venv", ".venv",
+    "__pypackages__", "bower_components", "jspm_packages", "_vendor",
+})
+
+
+def _effective_skip_dirs(git_tracked: bool = False) -> frozenset[str]:
+    """Return the skip set adjusted by .cognirepo/config.json.
+
+    ``git_tracked=True`` starts from the narrower _GIT_TRACKED_SKIP_DIRS (see above);
+    otherwise from _SKIP_DIRS.
 
     config.json → "indexing": {
         "skip_dirs":   [...],   # extra dirs to skip (merged with defaults)
         "unskip_dirs": [...]    # default-skipped dirs to index anyway
     }
     """
+    base = _GIT_TRACKED_SKIP_DIRS if git_tracked else _SKIP_DIRS
     try:
         with open(get_path("config.json"), encoding="utf-8") as _f:
             _cfg = json.load(_f)
@@ -213,10 +230,10 @@ def _effective_skip_dirs() -> frozenset[str]:
         extra: list[str] = _indexing.get("skip_dirs", [])
         unskip: list[str] = _indexing.get("unskip_dirs", [])
         if extra or unskip:
-            return (_SKIP_DIRS | frozenset(extra)) - frozenset(unskip)
+            return (base | frozenset(extra)) - frozenset(unskip)
     except Exception:  # pylint: disable=broad-except
         pass
-    return _SKIP_DIRS
+    return base
 
 
 def _effective_max_file_bytes() -> int:
@@ -1931,8 +1948,8 @@ class ASTIndexer:
             _tracked = _git_tracked_files(repo_root)
             if _tracked is not None:
                 # git ls-files returns vendored/generated files too; re-apply the
-                # skip-dir rule so git mode and walk mode agree (COG-28 / #308).
-                _tracked = _filter_skip_dirs(_tracked, skip_dirs)
+                # dependency-dir rule (COG-28 / #308); only dependency dirs, see COG-132.
+                _tracked = _filter_skip_dirs(_tracked, _effective_skip_dirs(git_tracked=True))
                 _entries = _find_entry_points(_tracked)
                 if _entries:
                     _bfs_weights = _expand_from_entry_points(_entries, _tracked, repo_root)
