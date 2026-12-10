@@ -8,6 +8,9 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Changed
+- **Issue claims now lapse after 7 days without a PR.** A daily workflow (`claim-expiry.yml`, `scripts/community_triage.py expire`) unassigns issues that the claim bot assigned and that no open PR links to, puts `help wanted` back and posts one notice. Assignments a maintainer made by hand are left alone. The claim welcome and `CONTRIBUTING.md` now lead with `/claim` and ask contributors to open a draft PR when they start. There is no limit on concurrent claims.
+
 ## [2.5.0] — 2026-10-10
 
 ### Highlights

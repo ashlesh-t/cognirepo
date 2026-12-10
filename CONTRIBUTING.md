@@ -42,25 +42,24 @@ criteria, and links the relevant `DEVELOPER_GUIDE.md` recipe. Common categories:
 
 ## Claiming an issue
 
-Comment `/claim` (or something like "can I work on this?") on an issue. If nobody else has it
-and no open PR already links to it, a bot assigns it to you and replies within a few minutes.
-If it is taken, the bot tells you who has it. Claims go to the earliest comment, and the bot
-replies to you once per issue. For anything else, ask on the issue and a maintainer will answer.
+Comment `/claim` on the issue you want. If nobody holds it and no open PR already links to it, a bot
+assigns it to you and replies within a few minutes. If it is taken, the bot tells you who has it. Claims
+go to the earliest comment, and the bot replies to you once per issue. There is no limit on how many
+issues you can claim; please claim what you will actually work on. For anything else, ask on the issue and
+a maintainer will answer.
 
-A claim is a place in line, not a reservation:
-
-- **A draft PR is the strongest claim.** Opening a draft PR that says `Fixes #N` early shows the work has
-  started, and the bot will not assign the issue to anyone else once an open PR links to it.
-- **Assignments can lapse.** If an assigned issue has no linked PR or commit after 7 days, a maintainer may
-  unassign it and put it back up for grabs. Say so on the issue if you need longer.
+- **Open a draft PR when you start working.** A draft PR with `Fixes #N` shows the work is under way and
+  keeps the issue yours. It does not need to be finished or pass CI yet.
+- **Claims lapse after 7 days without a PR.** A daily job unassigns issues the bot assigned that have no
+  open PR linking to them and puts them back up for grabs. You can `/claim` again any time, and you can
+  say on the issue if you need longer.
 - **Maintainers decide.** A maintainer may decline or reassign a claim, for example when a comment looks
-  automated or templated, or the account claims many issues at once without opening PRs. Real questions about
-  an issue are welcome, but a claim needs real work behind it.
+  automated or templated. Assignments a maintainer made by hand are never released automatically.
 
 When you open a PR, add `Fixes #N` to the description so it links to the issue. The bot posts
 a short acknowledgement, then a maintainer reviews it and gives the
 final verdict. The logic lives in `scripts/community_triage.py` (workflows: `issue-claim.yml`,
-`pr-welcome.yml`).
+`pr-welcome.yml`, `claim-expiry.yml`).
 
 ## Before opening a PR
 
