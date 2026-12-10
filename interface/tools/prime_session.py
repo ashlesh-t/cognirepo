@@ -199,6 +199,29 @@ def _detect_blind_spots(index_health: dict) -> list[str]:
     return spots
 
 
+_RECENT_DECISIONS = 3
+
+
+def _recorded_decisions(limit: int) -> list:
+    """The newest ``record_decision`` entries as ``{text, type, ts[, affected_files]}``, newest first."""
+    from data.memory.episodic_memory import get_history  # pylint: disable=import-outside-toplevel
+    out: list = []
+    for ev in reversed(get_history(limit=500)):
+        meta = ev.get("metadata") or {}
+        if meta.get("type") != "decision":
+            continue
+        summary = str(meta.get("summary") or ev.get("event", "")).strip()
+        rationale = str(meta.get("rationale") or "").strip()
+        item = {"text": (f"{summary} — {rationale}" if rationale else summary)[:600],
+                "type": "decision", "ts": ev.get("time", "")}
+        if meta.get("affected_files"):
+            item["affected_files"] = list(meta["affected_files"])[:5]
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def prime_session() -> dict:
     """
     Generate a session bootstrap brief.
@@ -234,6 +257,16 @@ def prime_session() -> dict:
             {"text": lr.get("text", "")[:600], "type": lr.get("type", "")}
             for lr in recent
         ]
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+    # ── decisions recorded with record_decision() (COG-64) ───────────────────
+    # They live in the episodic log, not the learning store above, so they were missing from the
+    # brief. Newest first, ahead of the learnings; the learnings only fill whatever slots remain.
+    try:
+        decisions = _recorded_decisions(limit=_RECENT_DECISIONS)
+        if decisions:
+            brief["recent_decisions"] = (decisions + brief["recent_decisions"])[:_RECENT_DECISIONS]
     except Exception:  # pylint: disable=broad-except
         pass
 
