@@ -153,6 +153,72 @@ class TestMultiProcessAdds:
         assert not corrupt, f"a healthy store was quarantined: {corrupt}"
 
 
+_STALE = "Error executing plan: Internal error: Error creating hnsw segment reader: Nothing found on disk"
+
+
+class TestStaleSegmentRecovery:
+    """A reader that loaded the HNSW segment before a writer in another process put it on disk keeps
+    failing with ``_STALE`` for the life of its client (the racing test above, ~1 in 10 runs). The
+    adapter re-opens the store and retries; any other error still surfaces."""
+
+    def _db(self, tmp_path):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        db = ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        db.add(_vec(1, 0), "only", 0.5)
+        return db
+
+    def test_a_stale_segment_is_reopened_and_the_query_answered(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        db = self._db(tmp_path)
+        stale_col, stale_client = db._col, db._client
+
+        def boom(**_kw):
+            raise InternalError(_STALE)
+        monkeypatch.setattr(stale_col, "query", boom)
+        assert [r["text"] for r in db.search(_vec(1, 0), top_k=1)] == ["only"]
+        assert db._col is not stale_col and db._client is not stale_client
+        assert db.search_with_scores(_vec(1, 0), top_k=1)[0]["text"] == "only"
+
+    def test_other_errors_are_not_swallowed(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        db = self._db(tmp_path)
+        reopened = []
+        monkeypatch.setattr(db, "_reopen", lambda: reopened.append(1))
+
+        def boom(**_kw):
+            raise InternalError("Error executing plan: something else")
+        monkeypatch.setattr(db._col, "query", boom)
+        with pytest.raises(InternalError, match="something else"):
+            db.search(_vec(1, 0), top_k=1)
+        assert not reopened
+
+    def test_a_segment_that_stays_missing_is_raised_after_bounded_retries(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db import chroma_adapter
+        db = self._db(tmp_path)
+        reopened = []
+        monkeypatch.setattr(db, "_reopen", lambda: reopened.append(1))
+
+        def boom(**_kw):
+            raise InternalError(_STALE)
+        monkeypatch.setattr(db._col, "query", boom)
+        with pytest.raises(InternalError, match="Nothing found on disk"):
+            db.search(_vec(1, 0), top_k=1)
+        assert len(reopened) == chroma_adapter._STALE_SEGMENT_TRIES - 1
+
+    def test_reopen_evicts_only_this_store_from_chromas_cache(self, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        db = self._db(tmp_path)
+        other = ChromaDBAdapter(path=str(tmp_path / "other"))
+        other.add(_vec(2, 0), "elsewhere", 0.5)
+        other_system = SharedSystemClient._identifier_to_system[other._client._identifier]
+        db._reopen()
+        assert SharedSystemClient._identifier_to_system[other._client._identifier] is other_system
+        assert other.search(_vec(2, 0), top_k=1)[0]["text"] == "elsewhere"
+        assert db.search(_vec(1, 0), top_k=1)[0]["text"] == "only"
+
+
 class TestIdAllocation:
     def _db(self, tmp_path):
         from core.vector_db.chroma_adapter import ChromaDBAdapter
