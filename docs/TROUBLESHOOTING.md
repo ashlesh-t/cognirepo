@@ -364,6 +364,10 @@ left untouched (never quarantined) and saving is refused. The message says why, 
 | `the key in this keychain does not decrypt this data` | the data was encrypted with another key (another machine, user or keychain); use the keychain it was created in |
 | `storage.encrypt is off ... but this data is encrypted` | set `storage.encrypt` back to `true` in `.cognirepo/config.json` (re-running `setup` used to switch it off before #280) |
 
+`cognirepo store-memory` and `cognirepo log-episode` report any of these as a single line, `cognirepo: nothing
+was written. <path> is unreadable (...)`, and exit 1. `store-memory` validates the episodic log before it touches
+the vector store, so a failed call leaves `.cognirepo/` unchanged and is safe to retry once the key is back.
+
 For the first row, fix the interpreter, no reindex needed:
 ```bash
 pipx inject cognirepo keyring cryptography   # or: pip install 'cognirepo[security]'

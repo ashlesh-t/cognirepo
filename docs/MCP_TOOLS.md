@@ -200,6 +200,8 @@ Full-text search across all `.md` documentation files with snippets.
 
 Persist a memory to the FAISS semantic index. Call this after fixing a bug or making a decision.
 
+The episodic log is validated before anything is written. If it cannot be read (for example it is encrypted under a key that is no longer in the keychain) the call raises `StoreUnreadableError` and nothing under `.cognirepo/` changes; the CLI shows this as one line and exits 1.
+
 **Input:**
 ```json
 { "text": "Fixed: Redis cache_set was not encoding values as JSON", "source": "debug" }
