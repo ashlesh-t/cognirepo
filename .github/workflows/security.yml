@@ -65,8 +65,15 @@ jobs:
           # Ignore CVE-2026-45829/-45830/-45831/-45833 (chromadb, now a declared dependency, #305): all four
           # need chromadb's HTTP server; CogniRepo only uses the embedded PersistentClient. No fix version
           # exists. Same ignores and reasoning as the requirements.txt step below.
+          # Ignore PYSEC-2026-4403/-4404/-4405/-4406 (orjson, CVE-2026-111182/-111186/-111189/-120506):
+          # hash collisions / heap overflow / use-after-free in orjson.loads()/dumps(). orjson is a
+          # transitive dependency only (not in pyproject.toml, never imported by CogniRepo), and
+          # 3.13.0 — the newest release as of 2026-12-11 — is itself the last affected version, so
+          # there is no fix to upgrade to. Revisit when orjson publishes a patched release.
           pip-audit --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
-            --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833
+            --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 \
+            --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 
       - name: Run pip-audit (requirements.txt pins)
         run: |
@@ -84,9 +91,12 @@ jobs:
           # --disable-pip --no-deps: requirements.txt is a complete pinned set, and it deliberately
           # pins pillow 13 past fastembed's pillow<13 cap (see above), which pip's resolver rejects
           # (ResolutionImpossible). Audit the pins as written instead of resolving them.
+          # Also ignore the four orjson PYSEC advisories — see the pyproject step above for why.
           pip-audit --disable-pip --no-deps -r requirements.txt \
             --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
-            --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833
+            --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 \
+            --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 
   # ── 3. Trivy — filesystem scan ────────────────────────────────────────────
   trivy:
