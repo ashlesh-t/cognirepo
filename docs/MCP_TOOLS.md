@@ -462,9 +462,16 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 ## link_repos
 
-**Signature:** `link_repos(src: str, dst: str, relationship: str = "imports", note: str = "", src_service_type: str = None, src_port: int = None, src_api_base_url: str = None) → dict`
+**Signature:** `link_repos(src_repo: str, dst_repo: str, relationship: str = "imports", note: str = "", service_type: str = "", port: int = 0, api_base_url: str = "") → dict`
 
-**When:** Call when you discover one repo imports from or calls another. relationship: `imports` | `calls_api` | `shares_schema` | `discovered` | `child_of`.
+**Parameters:**
+- `src_repo`, `dst_repo`: absolute filesystem paths to the repos.
+- `note`: optional free-text note stored on the edge.
+- `service_type`: optional, one of `rest_api`, `grpc`, `worker`, `frontend`, `library`.
+- `port`: optional, the port the destination service listens on (0 means unset).
+- `api_base_url`: optional, base URL or path prefix for the destination's API.
+
+Do NOT call this for repos not yet registered via `cognirepo init`.
 
 **Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
 **Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
@@ -721,6 +728,12 @@ self-enables. Dismiss with `record_user_preference("persona_suggestion_dismissed
 ```json
 {"key": "response_style", "value": "concise", "recorded": true}
 ```
+
+**Reserved key `"query_rewrite"`:** use when you asked for X but the user says they meant Y. Put the wrong phrasing in `preference_value` and what the user actually means in `context`:
+```json
+{"preference_key": "query_rewrite", "preference_value": "deploy model", "context": "user means: update the ML model weights in production, not software deploy"}
+```
+Stored in the `query_rewrites` list. Agents apply these before retrieval, so similar future queries hit the right code even when the phrasing is off. 
 
 **Reserved key `"persona"`** (COGNIREPO-402): opt-in only, never enable without an explicit
 ask. Valid values: `mentor` / `pair` / `caveman` (see [Personas](USAGE.md#personas) for the
