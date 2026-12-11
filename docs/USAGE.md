@@ -82,6 +82,18 @@ docker compose up mcp   # Pure MCP server via stdio
 
 ## CLI Commands
 
+> **Run from anywhere inside a repo.** Like git, every command except `init`, `setup`, `index-repo`,
+> `watch`, `insights`, `ui` and `daemon` finds the repo's `.cognirepo/` by looking in the current
+> directory and then in each parent up to the repo root (the nearest directory with a `.git`). It never
+> looks outside that git work tree and never treats `~/.cognirepo` as a repo store. Those seven always use
+> the current directory as the repo root, so indexing or watching a subdirectory cannot overwrite the
+> parent repo's index.
+>
+> `cognirepo serve` (the MCP server) started in a subdirectory, or with `--project-dir` pointing at one,
+> serves the enclosing repo from its root: it changes its working directory to the directory that holds
+> the `.cognirepo/` it found, and roots its file watcher there. The index stores paths relative to that
+> root, so a watcher rooted in the subdirectory would see the rest of the repo as deleted.
+
 ### `cognirepo init`
 
 Scaffold `.cognirepo/` directory structure and write `config.json`.
@@ -390,9 +402,13 @@ without a `.env`. The CLI/server resolve `.env` from the project directory upwar
 > **Note:** `staging/` is **not** skipped by default — in Kubernetes-style repos it holds
 > real first-party source. `vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
 >
-> Skip-dirs apply to **git-tracked files too**: a committed `vendor/x.py` or `bin/tool.py` is
-> not indexed, same as in a non-git folder. To index a default-skipped directory on purpose,
-> list its name in `indexing.unskip_dirs`.
+> In a git repo the skip list is narrower: only dependency directories (`vendor/`, `third_party/`,
+> `node_modules/`, `site-packages/`, `Pods/`, `Carthage/`, `venv/`, `.venv/`, `bower_components/`,
+> `jspm_packages/`, `__pypackages__/`, `_vendor/`) are dropped from git-tracked files, at any depth.
+> First-party source in `bin/`, `build/`, `logs/`, `env/` and similar is indexed. Committed build
+> output such as `dist/` is indexed too, so list it in `indexing.skip_dirs`. A tracked first-party
+> submodule under `third_party/` is skipped; opt it in with `indexing.unskip_dirs`. Folders without
+> git use the full default list.
 
 ### Org graph maintenance
 

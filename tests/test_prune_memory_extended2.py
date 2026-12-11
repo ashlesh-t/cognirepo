@@ -16,6 +16,23 @@ import pytest
 
 # ── _days_old ─────────────────────────────────────────────────────────────────
 
+
+@pytest.fixture(autouse=True)
+def _faiss_backend(isolated_cognirepo):
+    """These tests build a local FAISS store; the default backend is chroma (see test_prune_chroma.py)."""
+    import json as _json
+    from core.config.paths import get_path as _gp
+    _p = _gp("config.json")
+    try:
+        with open(_p, encoding="utf-8") as _f:
+            _cfg = _json.load(_f)
+    except (OSError, ValueError):
+        _cfg = {}
+    _cfg.setdefault("storage", {})["vector_backend"] = "faiss"
+    with open(_p, "w", encoding="utf-8") as _f:
+        _json.dump(_cfg, _f)
+
+
 def test_days_old_with_timestamp():
     from ops.cron.prune_memory import _days_old
     ts = datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat()

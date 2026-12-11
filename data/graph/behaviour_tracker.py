@@ -120,6 +120,15 @@ _MOOD_FLOW_WINDOW = timedelta(minutes=20)
 
 # Reserved "persona" preference values (COGNIREPO-402) — opt-in only, never auto-enabled.
 # Each behavior delta must be concrete (retrieval depth / verbosity / tone), never decorative.
+def _global_preferences() -> dict:
+    """Preferences set from the CLI (``cognirepo user-prefs --set``); empty if none or unreadable."""
+    try:
+        from data.memory.user_memory import list_preferences  # pylint: disable=import-outside-toplevel
+        return {k: v for k, v in list_preferences().items() if not str(k).startswith("memory:")}
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+
 _PERSONAS: dict[str, dict[str, str]] = {
     "mentor": {
         "retrieval_depth": "+1 — include episodic context by default",
@@ -770,9 +779,15 @@ class BehaviourTracker:
         return {"key": key, "value": value, "recorded": True}
 
     def get_preferences(self) -> dict:
-        """Return {key: value} for all stored user preferences (latest values only)."""
+        """Return {key: value} for all stored user preferences (latest values only).
+
+        Merges the global preferences set with ``cognirepo user-prefs --set`` (``~/.cognirepo/user/``)
+        under this repo's own (``record_user_preference``), so a repo-level value wins and a value set
+        from the CLI is visible to agents too (COG-62).
+        """
         raw = self.data.get("user_preferences", {})
-        return {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        repo = {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        return {**_global_preferences(), **repo}
 
     def record_query_rewrite(self, original: str, intent: str, context: str = "") -> dict:
         """

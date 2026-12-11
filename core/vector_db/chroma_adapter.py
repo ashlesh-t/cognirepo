@@ -63,6 +63,48 @@ def _is_stale_hnsw_segment(exc: BaseException) -> bool:
     return "hnsw segment reader" in msg and "Nothing found on disk" in msg
 
 
+_BUSY_OPEN_TRIES = 6
+
+
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    """True if *exc*, or an exception it was raised from or while handling, is SQLite's ``database is locked``.
+
+    Opening a store while another process is writing to it can hit SQLITE_BUSY inside chroma's system
+    start. Chroma then either raises the error itself or, while cleaning up, raises an unrelated
+    ``AttributeError`` from stopping the system that never started, with the busy error chained under it.
+    """
+    seen: set[int] = set()
+    cur: "BaseException | None" = exc
+    while cur is not None and id(cur) not in seen:
+        if "database is locked" in str(cur):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _evict_cached_system(path: str) -> None:
+    """Forget chroma's process-wide system for *path* so the next ``PersistentClient(path)`` starts a new one.
+
+    Chroma caches the system under ``str(path)`` *before* starting it, so after a failed start the same
+    process would otherwise get that never-started system back on every later open of the store.
+    """
+    try:
+        from chromadb.api.client import SharedSystemClient  # pylint: disable=import-outside-toplevel
+        SharedSystemClient._identifier_to_system.pop(str(path), None)  # pylint: disable=protected-access
+        SharedSystemClient._identifier_to_refcount.pop(str(path), None)  # pylint: disable=protected-access
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
+def _as_float(value, default: float) -> float:
+    """``float(value)``, or *default* when it is missing or not a number (as ``search()`` treats it)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class ChromaDBAdapter(VectorStorageAdapter):
     """
     VectorStorageAdapter backed by ChromaDB persistent client.
@@ -110,6 +152,11 @@ class ChromaDBAdapter(VectorStorageAdapter):
         one dies with ``InternalError: table collections already exists`` (observed: 1 of 6
         concurrent workers). Creation is serialized behind the store lock; opening an existing
         store takes no lock.
+
+        Opening while another process creates or writes the store can also hit SQLite's
+        ``database is locked`` during chroma's start-up (seen in CI on 4 concurrent openers). That is
+        transient: the open is retried under the store lock with a short backoff, after dropping the
+        half-started system chroma cached for the path.
         """
         os.makedirs(path, exist_ok=True)
         db_exists = os.path.exists(os.path.join(path, "chroma.sqlite3"))
@@ -117,11 +164,22 @@ class ChromaDBAdapter(VectorStorageAdapter):
             try:
                 return self._attempt_open(path, name)
             except Exception as exc:  # pylint: disable=broad-except
-                if "already exists" not in str(exc):
+                if _is_sqlite_busy(exc):
+                    _evict_cached_system(path)
+                elif "already exists" not in str(exc):
                     raise
-                # lost a creation race for the collection itself — retry under the lock below
-        with store_lock(timeout=_LOCK_TIMEOUT, lock_path=self._lock_path):
-            return self._attempt_open(path, name)
+                # lost a creation race, or the store was busy — retry under the lock below
+        for attempt in range(_BUSY_OPEN_TRIES):
+            with store_lock(timeout=_LOCK_TIMEOUT, lock_path=self._lock_path):
+                try:
+                    return self._attempt_open(path, name)
+                except Exception as exc:  # pylint: disable=broad-except
+                    if not _is_sqlite_busy(exc) or attempt == _BUSY_OPEN_TRIES - 1:
+                        raise
+                    _evict_cached_system(path)
+            log.debug("chroma: store busy while opening, retrying (try %d)", attempt + 1)
+            time.sleep(0.1 * (attempt + 1))
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _reopen(self) -> None:
         """Drop this process's cached chroma system for the store and open the store again.
@@ -328,6 +386,31 @@ class ChromaDBAdapter(VectorStorageAdapter):
             self._col.delete(ids=str_ids)
         except Exception as exc:  # pylint: disable=broad-except
             log.warning("ChromaDBAdapter.remove() failed: %s", exc)
+
+    def list_entries(self) -> list[dict]:
+        """Every stored entry as ``{id, text, importance, source, behaviour_score}`` (no vectors).
+
+        Used by ``cognirepo prune``, which has to score the whole collection. ``id`` is the chroma id
+        (a string); a missing ``importance`` reads as 0.0. Raises if the collection cannot be read,
+        so a failure is never mistaken for an empty store.
+        """
+        got = self._col.get(include=["metadatas", "documents"])
+        out: list[dict] = []
+        for doc_id, meta, doc in zip(got.get("ids") or [], got.get("metadatas") or [], got.get("documents") or []):
+            meta = meta or {}
+            out.append({
+                "id": str(doc_id),
+                "text": meta.get("text") or doc or "",
+                "importance": _as_float(meta.get("importance"), 0.5),
+                "source": meta.get("source", "memory"),
+                "behaviour_score": _as_float(meta.get("behaviour_score"), 0.0),
+            })
+        return out
+
+    def delete_entries(self, ids: list[str]) -> None:
+        """Delete entries by chroma id. Unlike :meth:`remove`, a failure raises."""
+        if ids:
+            self._col.delete(ids=[str(i) for i in ids])
 
     def count(self) -> int:
         """Return total number of vectors in the collection."""

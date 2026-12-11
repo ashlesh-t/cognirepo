@@ -2008,7 +2008,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
       architecture  — 600-char architecture summary
       hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
       last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary} from user profile (empty if tracking off)
+      framing       — {depth, vocabulary, hints[, preferences]} from user profile (empty if tracking off;
+                      preferences = explicit_preferences, only when any are set)
       mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
       error_patterns — top 3 recurring errors with prevention hints
       index_health  — {symbols, files, status}
@@ -2093,6 +2094,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     "vocabulary": profile.get("top_terminology", [])[:8],
                     "hints": profile.get("framing_hints", ""),
                 }
+                if profile.get("explicit_preferences"):     # absent when none, so the payload is unchanged (COG-62)
+                    framing["preferences"] = profile["explicit_preferences"]
                 error_patterns = bt.get_error_patterns(min_count=1)[:3]
                 mood = profile.get("mood", mood)
             except Exception:  # pylint: disable=broad-except
@@ -2524,6 +2527,17 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
         # Discard any singleton loaded before the dir was set.
         _evict_singletons()
         logger.info("run_server: project_dir=%s resolved_cognirepo=%s", abs_dir, resolved_dir)
+    # Started in a subdirectory of a repo whose store was found upward (COG-92): serve that repo from
+    # its root, as git does. The index's paths are relative to the root, so the watcher's catch-up
+    # rooted at the subdirectory would see nearly every indexed file as deleted and remove it from the
+    # repo's index; git- and file-reading tools resolve relative paths from the cwd too. One process
+    # serves one repo (the daemon worker also chdirs to its repo), so moving the cwd is safe.
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    _start = os.path.abspath(project_dir) if project_dir else os.getcwd()
+    repo_root = repo_root_for(_start, get_cognirepo_dir())
+    if repo_root != _start:
+        logger.info("run_server: %s is inside the repo at %s; serving from the repo root", _start, repo_root)
+        os.chdir(repo_root)
     # ── auto-start file watcher (background daemon, keeps index fresh) ────────
     try:
         _watch_cfg: dict = {}
@@ -2534,7 +2548,7 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
                 _watch_cfg = json.load(_wf).get("watch", {})
         if _watch_cfg.get("auto_enabled", True):
             from interface.cli.main import _start_watcher_bg  # pylint: disable=import-outside-toplevel
-            _start_watcher_bg(project_dir or os.getcwd())
+            _start_watcher_bg(repo_root)
     except Exception:  # pylint: disable=broad-except
         pass  # watcher is best-effort — never block server startup
     try:  # opt-in (prune.auto_enabled); one prune per interval across processes, archiving (ops/cron/scheduler.py)
@@ -2544,7 +2558,7 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
         pass  # never block server startup
     try:  # so `GET /api/v1/repos` lists every repo an agent actually uses (#210); never blocks startup
         from core.config.repo_registry import register_if_initialised  # pylint: disable=import-outside-toplevel
-        register_if_initialised(project_dir or os.getcwd())
+        register_if_initialised(repo_root)
     except Exception:  # pylint: disable=broad-except
         pass
 
