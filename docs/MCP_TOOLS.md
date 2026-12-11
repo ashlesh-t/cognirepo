@@ -9,7 +9,8 @@
 **Signature:** `context_pack(query: str, max_tokens: int = 2000) → dict`
 
 Bundle the most relevant code, episodic history, and graph context into a token-bounded block.
-Call this **before reading any source file**.
+Call this **before reading any source file**. Do not call it for known short files (under 50 lines); use Read directly.
+`file` scopes retrieval to one relative path; `repo_path` targets another repository (defaults to the server's project).
 
 `max_tokens` must be a positive integer in both query and file mode. Zero and negative budgets return a tool error.
 
@@ -394,6 +395,8 @@ Search knowledge from sibling repositories in the same org or project.
 - Importing from a sibling repo and need context on its internals
 
 Call `list_org_context()` first to verify siblings exist before calling this.
+Requires repos linked via `cognirepo init` (written to the org graph); returns empty results if
+no sibling repos are registered.
 
 **Input:**
 ```json
@@ -501,7 +504,16 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 **Signature:** `cross_repo_traverse(symbol: str = None, start_repo: str = None, direction: str = "both", depth: int = 2) → dict`
 
-**When:** Tracing a symbol, bug, or API change across service boundaries. direction: `dependencies` | `dependents` | `both`.
+**When:** Tracing a symbol, bug, or API change across service boundaries ("which services use X?",
+"what does auth-service depend on?").
+
+- `direction="dependencies"` — what does this repo depend on?
+- `direction="dependents"` — which services depend on this repo?
+- `direction="both"` — both directions (default).
+
+If `symbol` is given, the result also reports where that symbol exists in each traversed repo, and
+`start_repo` defaults to the registered repo that owns it. Requires repos linked via
+`cognirepo init`; returns empty if no sibling repos are registered.
 
 **Input:**
 ```json
@@ -828,7 +840,7 @@ edge/repo counts), so infrastructure activity shows up in `recent_timeline` /
 
 **Signature:** `find_symbol_path(from_symbol: str, to_symbol: str, from_repo: str = "", to_repo: str = "") → dict`
 
-**When:** Trace the shortest call-graph path between two symbols, crossing service boundaries via the org graph when needed. Uses weighted Dijkstra (core entry-point symbols preferred over indirect hops; cross-service org edges cost more).
+**When:** Trace the shortest call-graph path between two symbols, crossing service boundaries via the org graph when needed. Uses weighted Dijkstra (core entry-point symbols preferred over indirect hops; cross-service org edges cost more): edge weight 1.0 costs 1, 0.75 costs 1.3, 0.5 costs 2.0, and a cross-service org edge costs 5. `from_repo` / `to_repo` are absolute repo paths, auto-detected if omitted.
 
 **Input:**
 ```json
