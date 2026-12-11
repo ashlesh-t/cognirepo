@@ -591,9 +591,11 @@ Returns `query`, `sections`, `token_count`, `generated_at`, `agent` and `org_gra
 
 ## get_session_history
 
-**Signature:** `get_session_history(limit: int = 20, repo_path: str = None) → list`
+**Signature:** `get_session_history(limit: int = 10, repo_path: str = None) → list`
 
 **When:** Call to see recent session events in chronological order. Useful for understanding what happened in the last few sessions.
+
+Each entry has `session_id`, `created_at`, `message_count`, and `last_exchange` (the final user/assistant pair). `limit` sets how many of the most-recent sessions to return (default 10).
 
 **Output:**
 ```json
@@ -886,6 +888,8 @@ Returns `{error: ...}` when no path exists.
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
 **When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+
+Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
 
 **Input:**
 ```json
