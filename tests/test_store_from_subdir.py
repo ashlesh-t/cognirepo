@@ -99,6 +99,67 @@ def test_cli_from_a_subdirectory_uses_the_repo_store(tmp_path):
     assert not [p for p in storage.rglob("*") if p.is_file()]      # empty dirs are a get_path side effect
 
 
+_SERVE_PROBE = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import interface.cli.main as cli
+seen = []
+cli._start_watcher_bg = seen.append          # record the watcher root instead of starting a thread
+from interface.server import mcp_server
+mcp_server._prepare_runtime(*sys.argv[2:])
+from intelligence.indexer.ast_indexer import ASTIndexer
+from intelligence.indexer.file_watcher import find_stale_paths
+from data.graph.knowledge_graph import KnowledgeGraph
+idx = ASTIndexer(graph=KnowledgeGraph()); idx.load()
+files = idx.index_data.get("files", {})
+_, removed = find_stale_paths(seen[0], files)
+_, removed_if_subdir = find_stale_paths(os.path.join(seen[0], "src"), files)
+print(json.dumps({"watch": seen, "cwd": os.getcwd(), "files": sorted(files),
+                  "removed": removed, "removed_if_subdir": removed_if_subdir}))
+"""
+
+
+@pytest.mark.parametrize("via_project_dir", [False, True])
+def test_serve_from_a_subdirectory_leaves_the_repo_index_intact(tmp_path, via_project_dir):
+    """Review of #437: `serve` in repo/src found repo/.cognirepo but rooted its watcher at repo/src,
+    so the start-up catch-up saw every indexed path outside src/ as deleted and removed it."""
+    import json
+    env = {k: v for k, v in os.environ.items() if k not in ("COGNIREPO_DIR", "COGNIREPO_NO_WATCHER")}
+    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(_SRC))
+    repo = tmp_path / "repo"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "a.py").write_text("def top_fn():\n    return 1\n", encoding="utf-8")
+    (repo / "src" / "pkg" / "x.py").write_text("def inner_fn():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    for args in (("init", "--non-interactive", "--no-index", "--no-link"), ("index-repo", ".", "--no-watch", "--no-embed")):
+        res = subprocess.run([sys.executable, "-m", "interface.cli.main", *args], cwd=repo, env=env,
+                             capture_output=True, text=True, timeout=180, check=False)
+        assert res.returncode == 0, res.stderr
+    before = (repo / ".cognirepo" / "index" / "ast_index.json").read_bytes()
+
+    extra = [str(repo / "src")] if via_project_dir else []
+    res = subprocess.run([sys.executable, "-c", _SERVE_PROBE, str(_SRC), *extra], cwd=repo / "src", env=env,
+                         capture_output=True, text=True, timeout=180, check=False)
+    assert res.returncode == 0, res.stderr
+    got = json.loads(res.stdout.strip().splitlines()[-1])
+    assert got["watch"] == [str(repo)] and got["cwd"] == str(repo)
+    assert {"a.py", "src/pkg/x.py"} <= set(got["files"])
+    assert got["removed"] == []                                  # catch-up from the root removes nothing
+    assert str(repo / "src" / "a.py") in got["removed_if_subdir"]  # what the subdirectory root would have removed
+    assert (repo / ".cognirepo" / "index" / "ast_index.json").read_bytes() == before
+
+
+def test_repo_root_for_only_moves_to_the_store_it_resolved(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    sub = repo / "src" / "pkg"
+    assert paths.repo_root_for(str(sub), str(repo / ".cognirepo")) == str(repo)
+    assert paths.repo_root_for(str(repo), str(repo / ".cognirepo")) == str(repo)
+    # an override (COGNIREPO_DIR / global fallback) that is not the store found upward keeps the start dir
+    assert paths.repo_root_for(str(sub), str(tmp_path / "elsewhere" / ".cognirepo")) == str(sub)
+    paths.set_upward_search(False)
+    assert paths.repo_root_for(str(sub), str(repo / ".cognirepo")) == str(sub)
+
+
 def test_for_repo_resolver_agrees_from_a_subdirectory(tmp_path, monkeypatch):
     repo = _repo(tmp_path / "repo")
     sub = repo / "src" / "pkg"

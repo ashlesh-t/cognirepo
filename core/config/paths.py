@@ -121,6 +121,22 @@ def find_local_store(start: str) -> "str | None":
     return None
 
 
+def repo_root_for(start: str, store: str) -> str:
+    """The directory a process using *store* must treat as the repo root when it started at *start*.
+
+    When *store* is the ``.cognirepo`` that ``find_local_store`` finds for *start* (its own, or an
+    enclosing repo's), the root is the directory holding that store. Otherwise (the global fallback,
+    a ``COGNIREPO_DIR`` / ``set_cognirepo_dir`` override) it stays *start*. Index paths are relative
+    to the directory that holds the store, so anything that walks the working tree for that store
+    (the watcher's catch-up, ``git``, file reads) must start there, not in a subdirectory (COG-92).
+    """
+    abs_start = os.path.abspath(start)
+    local = find_local_store(abs_start)
+    if local and os.path.abspath(local) == os.path.abspath(store):
+        return os.path.dirname(os.path.abspath(local))
+    return abs_start
+
+
 def get_cognirepo_dir() -> str:
     """
     Determine the base directory for .cognirepo storage.

@@ -82,11 +82,17 @@ docker compose up mcp   # Pure MCP server via stdio
 
 ## CLI Commands
 
-> **Run from anywhere inside a repo.** Like git, every command except `init`, `setup` and `index-repo`
-> finds the repo's `.cognirepo/` by looking in the current directory and then in each parent up to the
-> repo root (the nearest directory with a `.git`). It never looks outside that git work tree and never
-> treats `~/.cognirepo` as a repo store. `init`, `setup` and `index-repo` always use the current
-> directory as the repo root, so indexing a subdirectory cannot overwrite the parent repo's index.
+> **Run from anywhere inside a repo.** Like git, every command except `init`, `setup`, `index-repo`,
+> `watch`, `insights`, `ui` and `daemon` finds the repo's `.cognirepo/` by looking in the current
+> directory and then in each parent up to the repo root (the nearest directory with a `.git`). It never
+> looks outside that git work tree and never treats `~/.cognirepo` as a repo store. Those seven always use
+> the current directory as the repo root, so indexing or watching a subdirectory cannot overwrite the
+> parent repo's index.
+>
+> `cognirepo serve` (the MCP server) started in a subdirectory, or with `--project-dir` pointing at one,
+> serves the enclosing repo from its root: it changes its working directory to the directory that holds
+> the `.cognirepo/` it found, and roots its file watcher there. The index stores paths relative to that
+> root, so a watcher rooted in the subdirectory would see the rest of the repo as deleted.
 
 ### `cognirepo init`
 
