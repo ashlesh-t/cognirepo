@@ -804,11 +804,7 @@ def supersede_learning(
 @mcp.tool()
 def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Retrieve the top-k memories most similar to the query.
-    If include_org=True, also queries sibling repositories in the same organization.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Top-k memories most similar to the query. include_org also queries sibling repos.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)
@@ -856,12 +852,7 @@ def record_decision(
 @mcp.tool()
 def org_search(query: str, top_k: int = 5) -> list:
     """
-    FALLBACK ONLY — use org_wide_search first.
-    Text-match search across org repos when org_wide_search returns nothing.
-    Do NOT call as primary cross-repo search — org_wide_search has broader coverage.
-
-    Use when: org_wide_search returned 0 results, or the index is sparse.
-    Returns a list of results annotated with source repository.
+    FALLBACK: use org_wide_search first; this text-matches org repos when that returns nothing.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -1726,12 +1717,7 @@ def episodic_search(
     repo_path: str | None = None,
 ) -> list:
     """
-    Return past episodic events matching a keyword query.
-
-    include_archived: also search events rotated out of the live store
-    (episodic_archive.json). Default False — live store only. Archived hits
-    are tagged {"archived": True}.
-    repo_path: optional absolute path to the target repository.
+    Past episodic events matching a keyword query. include_archived adds rotated-out events.
     """
     with _repo_ctx(repo_path):
         result = search_episodes(query, limit, include_archived)
@@ -1752,10 +1738,7 @@ def log_episode(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Log a structured episodic event to the episodic memory store.
-    Use to record what happened: bugs found, code explored, agent actions.
-    Retrievable via episodic_search in future sessions.
-    Do NOT use for architectural decisions — use record_decision instead.
+    Log an episodic event. For decisions use record_decision.
     """
     with _repo_ctx(repo_path):
         log_event(event=event, metadata=metadata or None)
@@ -1862,11 +1845,7 @@ def semantic_search_code(
 @mcp.tool()
 def search_docs(query: str, top_k: int = 5, repo_path: str | None = None) -> dict:
     """
-    Search indexed documentation files (*.md, *.rst, *.txt) by semantic similarity.
-    Use for: README explanations, architecture docs, decision logs.
-    Do NOT use for code — use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over indexed docs (*.md, *.rst, *.txt). For code use semantic_search_code.
     """
     with _repo_ctx(repo_path):
         result = _traced("search_docs", _search_docs, query=query)
@@ -1897,11 +1876,7 @@ def dependency_graph(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Return import/dependency relationships for a module.
-    direction: "imports" | "imported_by" | "both".
-    depth: transitive traversal depth (1 = direct only).
-
-    repo_path: optional absolute path to the target repository.
+    Import relationships for a module. direction: "imports" | "imported_by" | "both".
     """
     with _repo_ctx(repo_path):
         result = _dependency_graph(module=module, direction=direction, depth=depth)
@@ -2409,15 +2384,7 @@ def record_user_preference(
 @mcp.tool()
 def get_error_patterns(min_count: int = 1, repo_path: str | None = None) -> list:
     """
-    Return recurring error patterns with prevention hints to avoid repeating mistakes.
-
-    Each entry has: error_type, count, affected files, last_seen, prevention_hint,
-    and the most recent error message for context.
-
-    Use this to guide Claude away from solutions that have historically failed.
-
-    min_count: only return errors seen at least this many times (default 1).
-    repo_path: optional absolute path to the target repository.
+    Recurring errors with prevention hints. min_count: minimum occurrences.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
