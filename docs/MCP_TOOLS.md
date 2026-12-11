@@ -469,6 +469,8 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 **Signature:** `link_repos(src_repo: str, dst_repo: str, relationship: str = "imports", note: str = "", service_type: str = "", port: int = 0, api_base_url: str = "") → dict`
 
+**When:** Call when you discover one repo imports from or calls another. relationship: `imports` | `calls_api` | `shares_schema` | `discovered` | `child_of`.
+
 **Parameters:**
 - `src_repo`, `dst_repo`: absolute filesystem paths to the repos.
 - `note`: optional free-text note stored on the edge.
