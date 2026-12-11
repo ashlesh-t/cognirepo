@@ -223,7 +223,11 @@ class TestSingleConsumer:
                 started.append(self)
             return real_start(self)
 
-        h, ix, _ = make_handler(tmp_path, debounce_ms=300)
+        # The consumer legitimately drains and exits mid-burst if the burst outlasts max_latency_ms, or
+        # if the emitter stalls for one debounce window: the next event then starts a second consumer.
+        # Neither is the bug this test guards (a thread per event), but both happened on loaded CI
+        # runners at 300 ms / 5 s. These windows keep the 4000 calls inside one consumer's life.
+        h, ix, _ = make_handler(tmp_path, debounce_ms=1500, max_latency_ms=120_000)
         paths = [touch(tmp_path, f"f{i}.py") for i in range(20)]
         threading.Thread.start = counting_start
         try:
