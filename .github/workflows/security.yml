@@ -67,9 +67,13 @@ jobs:
           # exists. Same ignores and reasoning as the requirements.txt step below.
           # Ignore PYSEC-2026-4403/-4404/-4405/-4406 (orjson, CVE-2026-111182/-111186/-111189/-120506):
           # hash collisions / heap overflow / use-after-free in orjson.loads()/dumps(). orjson is a
-          # transitive dependency only (not in pyproject.toml, never imported by CogniRepo), and
-          # 3.13.0 — the newest release as of 2026-12-11 — is itself the last affected version, so
-          # there is no fix to upgrade to. Revisit when orjson publishes a patched release.
+          # transitive dependency only: chromadb==1.5.9 hard-requires it (so it cannot be dropped),
+          # and chromadb imports it solely in its HTTP server/client modules (server/fastapi,
+          # api/fastapi.py, api/async_fastapi.py, api/base_http_client.py). CogniRepo uses only the
+          # embedded PersistentClient and never imports orjson itself, so the vulnerable paths do
+          # not run. 3.13.0 — the newest release as of 2026-12-11 — is itself the last affected
+          # version, so there is no fix to upgrade to. Remove these ignores when orjson publishes a
+          # patched release, and drop them immediately if CogniRepo ever adds a chroma HTTP mode.
           pip-audit --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
             --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 \
             --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
