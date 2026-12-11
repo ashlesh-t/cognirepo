@@ -774,14 +774,7 @@ def supersede_learning(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Deprecate an existing memory (by ID from store_memory conflicts list) and
-    replace it with corrected text.  Use when store_memory returns a conflict
-    that contains incorrect or outdated information.
-
-    old_id is the ChromaDB document ID returned in the conflicts list.
-    Returns: {found_old: bool, new_id: str}
-
-    repo_path: optional absolute path to the target repository.
+    Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
     with _repo_ctx(repo_path):
         # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
@@ -852,12 +845,7 @@ def record_decision(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an architectural decision, bug fix rationale, or 'why we did X'.
-    Stored in episodic memory — retrievable via episodic_search in future sessions.
-    Call when a non-obvious architectural decision is made, a bug root-cause is
-    understood, or the user says to 'remember' something.
-    Do NOT call for routine changes — only decisions where WHY is non-obvious.
-    Returns: {stored: True, searchable_via: 'episodic_search'}
+    Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
     with _repo_ctx(repo_path):
         log_event(
@@ -1287,15 +1275,8 @@ def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
 @mcp.tool()
 def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Return all locations where a symbol is defined or called,
-    with file, line, and type.
-    A miss returns [{"hint": ...}] (no "file" key) saying what to do next.
-    If include_org=True, also searches sibling repositories in the same organization.
-    Do NOT call for broad concepts — only exact or near-exact symbol names.
-    For concept queries use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Where a symbol is defined or called. Exact names only; use semantic_search_code
+    for concepts.
     """
     with _repo_ctx(repo_path) as (_root, _, idx):
         if idx is None:
@@ -1358,20 +1339,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
 @mcp.tool()
 def search_token(word: str, repo_path: str | None = None) -> dict:
     """
-    Word-level reverse-index search.
-
-    Unlike lookup_symbol() which only matches defined symbol names,
-    search_token() finds any word that appears in symbol names,
-    docstrings, or inline comments across the indexed codebase.
-
-    Examples:
-      search_token("background")  → files containing 'background' in names/docs
-      search_token("validate")    → all functions whose docs mention validation
-      search_token("github")      → files where GitHub is referenced in comments
-
-    Returns a list of {file, line} dicts sorted by file path.
-
-    repo_path: optional absolute path to the target repository.
+    Word search across symbol names, docstrings and comments.
     """
     with _repo_ctx(repo_path) as (_root, _g, idx):
         if idx is None:
@@ -2356,16 +2324,8 @@ def get_session_brief(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     """
-    Generate/update the repo insights HTML report — a human-readable "what
-    happened in this repo" summary (timeline, decisions, challenges, branch/
-    commit activity, index health), sourced only from real stored records.
-
-    Returns a small pointer, NOT the report content: {status, path, sections,
-    updated_at}. Claude: surface the path/link in your reply — do not quote
-    or reconstruct the report body from this tool's output.
-
-    since: history window, e.g. "90d" (default).
-    repo_path: optional absolute path to the target repository.
+    Generate the repo insights HTML report. Returns a path: surface it, do not
+    reconstruct the report.
     """
     from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
     from intelligence.orchestrator.insights_collector import collect  # pylint: disable=import-outside-toplevel
@@ -2539,15 +2499,7 @@ def record_error(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an error Claude or the user encountered so future sessions can avoid it.
-
-    error_type: exception class name or short label (e.g. "TypeError", "build_failed").
-    message: error message text (truncated to 300 chars).
-    file_path: source file where the error occurred (optional).
-    query_context: the query or action that triggered the error (optional).
-    repo_path: optional absolute path to the target repository.
-
-    Returns: the prevention hint for this error type.
+    Record an error so future sessions avoid it. Returns a prevention hint.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:

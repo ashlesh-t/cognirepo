@@ -263,7 +263,7 @@
     "type": "function",
     "function": {
       "name": "generate_insights",
-      "description": "Generate/update the repo insights HTML report \u2014 a human-readable \"what happened in this repo\" summary (timeline, decisions, challenges, branch/ commit activity, index health), sourced only from real stored records.",
+      "description": "Generate the repo insights HTML report. Returns a path: surface it, do not reconstruct the report.",
       "parameters": {
         "properties": {
           "since": {
@@ -509,7 +509,7 @@
     "type": "function",
     "function": {
       "name": "lookup_symbol",
-      "description": "Return all locations where a symbol is defined or called, with file, line, and type. A miss returns [{\"hint\": ...}] (no \"file\" key) saying what to do next. If include_org=True, also searches sibling repositories in the same organization. Do NOT call for broad concepts \u2014 only exact or near-exact symbol names. For concept queries use semantic_search_code instead.",
+      "description": "Where a symbol is defined or called. Exact names only; use semantic_search_code for concepts.",
       "parameters": {
         "properties": {
           "name": {
@@ -596,7 +596,7 @@
     "type": "function",
     "function": {
       "name": "record_decision",
-      "description": "Record an architectural decision, bug fix rationale, or 'why we did X'. Stored in episodic memory \u2014 retrievable via episodic_search in future sessions. Call when a non-obvious architectural decision is made, a bug root-cause is understood, or the user says to 'remember' something. Do NOT call for routine changes \u2014 only decisions where WHY is non-obvious. Returns: {stored: True, searchable_via: 'episodic_search'}",
+      "description": "Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.",
       "parameters": {
         "properties": {
           "summary": {
@@ -627,7 +627,7 @@
     "type": "function",
     "function": {
       "name": "record_error",
-      "description": "Record an error Claude or the user encountered so future sessions can avoid it.",
+      "description": "Record an error so future sessions avoid it. Returns a prevention hint.",
       "parameters": {
         "properties": {
           "error_type": {
@@ -747,7 +747,7 @@
     "type": "function",
     "function": {
       "name": "search_token",
-      "description": "Word-level reverse-index search.",
+      "description": "Word search across symbol names, docstrings and comments.",
       "parameters": {
         "properties": {
           "word": {
@@ -851,7 +851,7 @@
     "type": "function",
     "function": {
       "name": "supersede_learning",
-      "description": "Deprecate an existing memory (by ID from store_memory conflicts list) and replace it with corrected text. Use when store_memory returns a conflict that contains incorrect or outdated information.",
+      "description": "Replace a wrong memory. old_id: ID from store_memory's conflicts list.",
       "parameters": {
         "properties": {
           "old_id": {
