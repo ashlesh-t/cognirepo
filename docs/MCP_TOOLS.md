@@ -35,6 +35,10 @@ Call this **before reading any source file**. Do not call it for known short fil
 `status` is always one of: `"ok"` | `"no_confident_match"` | `"index_empty"`.
 When `status == "no_confident_match"` the response also includes `"best_score"` and `"suggestion"`.
 
+`no_confident_match` is returned in two cases (code-intent queries only; queries phrased as documentation or architecture questions, such as "how does …" or "explain …", keep the previous behaviour):
+- no code hit clears the confidence floor (`COGNIREPO_MIN_CONFIDENCE`, default `0.20`), or
+- no meaningful word of the query appears in any returned code hit **and** the best `vector_score` is below `COGNIREPO_MIN_VECTOR_CONFIDENCE` (default `0.45`). Words are compared after splitting camelCase and snake_case and ignoring very short or common words, so `ParseConfig` matches `parse_config`. This stops nonsense queries from getting a full set of unrelated sections; fall back to grep when you see it.
+
 > **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
 
@@ -102,6 +106,8 @@ symbol exists. When `repo_path` is passed, the command in the hint is `cognirepo
 **Signature:** `who_calls(function_name: str, repo_path: str = None) → dict`
 
 Return all callers of a function in the knowledge graph. Use before refactoring.
+
+It searches the call graph (AST-indexed edges) first. If that is empty it falls back to a string-literal grep for dynamic dispatch (APScheduler `add_job`, Django signals, Flask routes, Celery tasks, ...); those hits are labelled `found_via=dynamic_dispatch_fallback`. Skip it if you already know the callers: it is expensive on large graphs.
 
 **Input:**
 ```json
@@ -176,7 +182,7 @@ server's configured project directory.
 
 **Signature:** `search_docs(query: str) → list[dict]`
 
-Full-text search across all `.md` documentation files with snippets.
+Full-text search across all `.md` documentation files with snippets. The index also covers `*.rst` and `*.txt`. Use it for README explanations, architecture docs and decision logs; for code use `semantic_search_code` instead. `top_k` and `repo_path` (optional, absolute) are accepted.
 
 **Input:**
 ```json
@@ -203,6 +209,8 @@ Full-text search across all `.md` documentation files with snippets.
 
 Persist a memory to the FAISS semantic index. Call this after fixing a bug or making a decision.
 
+The response includes a `conflicts` list: existing learnings with high word overlap with the new text. A non-empty list means a potentially contradictory memory already exists; use `supersede_learning` to replace it instead of letting both co-exist. `repo_path` (optional, absolute) defaults to the server's project directory.
+
 **Input:**
 ```json
 { "text": "Fixed: Redis cache_set was not encoding values as JSON", "source": "debug" }
@@ -219,7 +227,7 @@ Persist a memory to the FAISS semantic index. Call this after fixing a bug or ma
 
 **Signature:** `log_episode(event: str, metadata: dict = {}) → dict`
 
-Record a significant event to the append-only episodic log.
+Record a significant event to the append-only episodic log: bugs found, code explored, agent actions. Events are retrievable via `episodic_search` in future sessions. Do **not** use it for architectural decisions; use `record_decision` instead. `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -298,7 +306,7 @@ see [USAGE.md](USAGE.md).
 BM25-ranked keyword search in the event history; vector-similarity fallback when BM25
 returns zero results. `include_archived` (COGNIREPO-205) also searches events rotated
 out to `episodic_archive.json` by `episodic_max_events` rotation — default False (live
-store only). Archived hits are tagged `{"archived": true}`.
+store only). Archived hits are tagged `{"archived": true}`. `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -318,7 +326,7 @@ store only). Archived hits are tagged `{"archived": true}`.
 
 **Signature:** `dependency_graph(module: str, direction: str = "both", depth: int = 2) → dict`
 
-Return import/dependency graph for a specific module.
+Return import/dependency graph for a specific module. `direction` is `"imports"`, `"imported_by"` or `"both"`; `depth` is the transitive traversal depth (1 = direct only). `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -339,7 +347,7 @@ Return import/dependency graph for a specific module.
 
 **Signature:** `semantic_search_code(query: str, language: str = "", top_k: int = 5) → list[dict]`
 
-Semantic search over indexed code symbols.
+Semantic vector search over indexed code symbols only (no episodic memory mixed in). `language` filters results (`"python"`, `"typescript"`, `"go"`, ...). Use it for concepts and natural-language questions about what code does; for exact strings use `search_token` or grep. `repo_path` (optional, absolute) targets another repository.
 
 **Input:**
 ```json
@@ -446,6 +454,10 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 
 `org_search` is a backward-compat alias — prefer `org_wide_search` in new integrations.
 
+This is the default cross-repo search when a query spans services or the answer may live in any repo. Use `cross_repo_search` for explicit scope control (project vs org), and `org_search` only as a fallback when this returns nothing.
+
+Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped` if an expected service is missing from the results.
+
 ---
 
 ## record_decision
@@ -490,6 +502,8 @@ Search memories across ALL repositories in the organization. Prefer `cross_repo_
 **Signature:** `org_dependencies(depth: int = 2) → dict`
 
 **When:** Call to get a visual map of all registered repos and their dependency edges. Use before `cross_repo_traverse` to understand the graph shape.
+
+Returns the bidirectional graph: which services this repo depends on (`dependencies`) and which depend on it (`dependents`), up to `depth` hops. Edge kinds: `IMPORTS` (manifest-declared package dependency, auto-detected), `CALLS_API` (HTTP client calls to another service's endpoint), `SHARES_SCHEMA` (shared models/proto repo).
 
 **Input:**
 ```json
@@ -551,7 +565,7 @@ Examples: `search_token("background")` finds files containing "background" in na
 
 **Signature:** `get_session_brief(repo_path: str = None) → dict`
 
-**When:** ALWAYS call at session start (step 1). Returns architecture summary, hot symbols, index health, and recent decisions.
+**When:** ALWAYS call at session start (step 1). Returns architecture summary, entry points (most-called symbols), recent decisions from the learning store, hot symbols from the behaviour tracker, and index health (symbol count, file count, last_indexed). Call once at session start (or when resuming after a long break), not repeatedly.
 
 **Output:**
 ```json
@@ -564,7 +578,9 @@ Examples: `search_token("background")` finds files containing "background" in na
 
 **Signature:** `get_last_context(repo_path: str = None) → dict`
 
-**When:** ALWAYS call at session start (step 2). Returns what the last agent (Claude/Gemini/Cursor) was looking at. Enables cross-agent handoff.
+**When:** ALWAYS call at session start (step 2). Returns what the last agent (Claude/Gemini/Cursor) was looking at. Enables cross-agent handoff. Reads the most recent snapshot written by `context_pack`, so it prevents duplicate exploration; do not call it on a fresh project that has never run `context_pack`.
+
+Returns `query`, `sections`, `token_count`, `generated_at`, `agent` and `org_graph_summary`, or `{"status": "no_context"}` if no snapshot exists. `repo_path` (optional, absolute) targets another repository.
 
 **Output:**
 ```json
@@ -697,7 +713,9 @@ self-enables. Dismiss with `record_user_preference("persona_suggestion_dismissed
 
 **Signature:** `get_error_patterns(min_count: int = 1, repo_path: str = None) → list`
 
-**When:** ALWAYS call at session start (step 4) and before proposing a fix. Returns recurring errors with prevention hints so Claude avoids repeating past mistakes.
+**When:** ALWAYS call at session start (step 4) and before proposing a fix. Returns recurring errors with prevention hints so Claude avoids repeating past mistakes. Use it to steer away from solutions that have historically failed.
+
+Each entry has `error_type`, `count`, affected files, `last_seen`, `prevention_hint` and the most recent error message. `min_count` (default 1) only returns errors seen at least that many times; `repo_path` (optional, absolute) targets another repository.
 
 **Output:**
 ```json
@@ -907,7 +925,7 @@ Repository: cognirepo
 
 **Signature:** `org_search(query: str, top_k: int = 5) → list`
 
-**⚠ DEPRECATED** — use `org_wide_search` instead. Text-match fallback search across org repos. Only call when `org_wide_search` returns empty results.
+**⚠ DEPRECATED** — use `org_wide_search` instead. Text-match fallback search across org repos. Only call when `org_wide_search` returns empty results or the index is sparse; it has narrower coverage, so never use it as the primary cross-repo search. Returns a list of results annotated with the source repository.
 
 **Input:**
 ```json
