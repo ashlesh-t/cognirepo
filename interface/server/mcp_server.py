@@ -904,19 +904,7 @@ def org_wide_search(query: str, top_k: int = 5) -> dict:
 @mcp.tool()
 def cross_repo_search(query: str, scope: str = "project", top_k: int = 5) -> dict:
     """
-    Search knowledge from sibling repositories.
-
-    scope="project" — only repos in same project (recommended, high relevance).
-    scope="org"     — all repos in organization (broader, use sparingly).
-
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty results if no sibling repos are registered.
-
-    Claude: call this when:
-    - lookup_symbol returned empty and the symbol may live in a sibling repo
-    - The architecture question spans multiple services in the same project
-    - User asks "how does X work across the system" or "what does repo Y do"
-    - Importing from a sibling repo and need context on its internals
+    Search sibling repos' memories. scope: "project" (default) or "org" (broad, use sparingly).
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -1149,19 +1137,8 @@ def cross_repo_traverse(
     depth: int = 2,
 ) -> dict:
     """
-    Traverse the org dependency graph from a repo or symbol to find cross-service
-    relationships.
-
-    direction="dependencies" — what does this repo depend on?
-    direction="dependents"   — which services depend on this repo?
-    direction="both"         — return both directions (default)
-
-    If symbol is provided, also reports where that symbol exists in each traversed repo.
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty if no sibling repos are registered.
-
-    Claude: use this when the user asks "which services use X?",
-    "what does auth-service depend on?", or when tracing a bug across service boundaries.
+    Walk the org dependency graph from start_repo (or the repo owning `symbol`).
+    direction: "dependencies" | "dependents" | "both".
     """
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
 
@@ -1661,19 +1638,8 @@ def find_symbol_path(
     to_repo: str = "",
 ) -> dict:
     """
-    Find the shortest call-graph path between two symbols, crossing service
-    boundaries via the org graph when needed.
-
-    Uses weighted Dijkstra (w=1.0→cost 1, w=0.75→1.3, w=0.5→2.0,
-    cross-service org edge→5) to prefer traversal through core entry-point
-    symbols over indirect paths.
-
-    from_symbol : Name of the source symbol.
-    to_symbol   : Name of the destination symbol.
-    from_repo   : Absolute path to source repo (auto-detected if omitted).
-    to_repo     : Absolute path to destination repo (auto-detected if omitted).
-
-    Returns {path, hops, crosses_services, services_traversed} or {error}.
+    Shortest call-graph path between two symbols, crossing services via the org graph.
+    from_repo / to_repo: absolute paths (auto-detected if omitted).
     """
     from data.graph.cross_service_path import find_symbol_path as _find_path  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer as _ASTIndexer  # pylint: disable=import-outside-toplevel
@@ -2002,16 +1968,8 @@ def explain_change(
 @mcp.tool()
 def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
     """
-    Before implementing a non-trivial instruction, check whether it contradicts a recorded
-    decision or a CLAUDE.md invariant (COGNIREPO-704). ALWAYS advisory — never blocks; a
-    human/agent still makes the final call. Fires only on an actual recorded contradiction
-    (a structured invariant match, or a decision match gated behind a reversal/replacement
-    cue in the instruction itself) — never a vibe or style preference, and never on an
-    ordinary request with no relevant precedent.
-
-    Returns: {"conflicts": [{"type": "invariant"|"decision", "citation": str,
-    "description": str, "suggested_alternative": str, ...}], "advisory": true}
-    `conflicts` is an explicit empty list (not omitted) when nothing was flagged.
+    Before a non-trivial change, check it against recorded decisions and CLAUDE.md
+    invariants. Advisory only. Returns {"conflicts": [...], "advisory": true}.
 
     repo_path: optional absolute path to the target repository.
     """
@@ -2056,15 +2014,10 @@ def context_pack(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Budget-pack the most relevant code + episodic context into a token-bounded
-    block ready for injection into the next prompt.  Call this BEFORE reading
-    any source file to avoid wasting tokens on raw file reads.
-    Returns at most max_tokens tokens. The budget must be positive (default 2000).
-    Do NOT call for known short files (< 50 lines) — use Read directly instead.
+    Pack relevant code and episodic context into at most max_tokens (positive).
+    Call BEFORE reading source files; skip for files under 50 lines.
 
-    file: optional relative path to scope retrieval to a single file.
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    file: relative path to scope retrieval. repo_path: absolute path of the target repo.
     """
     with _repo_ctx(repo_path) as (repo_root, _g, _idx):
         result = _traced(
