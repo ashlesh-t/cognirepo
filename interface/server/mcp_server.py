@@ -737,15 +737,8 @@ def _handles_store_busy(fn):
 @mcp.tool()
 def store_memory(text: str, source: str = "", repo_path: str | None = None) -> dict:
     """
-    Store a semantic memory with an optional source label.
-
-    The response includes a ``conflicts`` list — existing learnings with high
-    word-overlap to the new text.  A non-empty list means a potentially
-    contradictory memory already exists; use ``supersede_learning`` to replace
-    it rather than letting both co-exist.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Store a semantic memory. A non-empty `conflicts` list means a similar memory exists:
+    replace it with supersede_learning.
     """
     with _repo_ctx(repo_path):
         result = _traced("store_memory", _store_memory, text, source)
@@ -869,17 +862,8 @@ def org_search(query: str, top_k: int = 5) -> list:
 @mcp.tool()
 def org_wide_search(query: str, top_k: int = 5) -> dict:
     """
-    PRIMARY tool for cross-repo queries. Searches memories across ALL registered repos.
-    Use this by default when a query spans multiple services or the answer may live
-    in any repo.  Prefer this over org_search (legacy fallback).
-
-    Use cross_repo_search when you need explicit scope control (project vs org).
-    Use org_search only as a fallback when this returns empty.
-
-    Returns {results, count, repos_searched, repos_skipped} — check repos_skipped
-    if an expected service is missing from results.
-
-    Claude: use this as the default cross-repo search.
+    Default cross-repo search across ALL registered repos. Check repos_skipped in the
+    result if a service is missing. Fallback: org_search.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -962,16 +946,7 @@ def list_org_context() -> dict:
 @mcp.tool()
 def org_dependencies(depth: int = 2) -> dict:
     """
-    Return the bidirectional inter-repo dependency graph for the current organization.
-
-    Shows which services this repo depends on (dependencies) and which services
-    depend on this repo (dependents), up to `depth` hops. Edge kinds:
-      IMPORTS    — manifest-declared package dependency (auto-detected)
-      CALLS_API  — HTTP client calls to another service's endpoint
-      SHARES_SCHEMA — shared models/proto repo
-
-    Claude: call this when the user asks about service dependencies,
-    "what depends on X", or when investigating cross-service call chains.
+    Inter-repo dependency graph (dependencies and dependents) up to `depth` hops.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
@@ -1432,15 +1407,8 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Return every caller of a function across the indexed repo.
-
-    First searches the call graph (AST-indexed edges).
-    If empty, falls back to string-literal grep for dynamic dispatch patterns
-    (APScheduler add_job, Django signals, Flask routes, Celery tasks, etc.).
-    Dynamic hits are labelled with found_via=dynamic_dispatch_fallback.
-    Do NOT call if you already know the callers. Expensive on large graphs.
-
-    repo_path: optional absolute path to the target repository.
+    Every caller of a function (call graph, then dynamic-dispatch grep fallback).
+    Expensive on large graphs.
     """
     with _repo_ctx(repo_path) as (repo_root, g, _idx):
         if g is None:
@@ -1865,12 +1833,7 @@ def semantic_search_code(
     repo_path: str | None = None,
 ) -> list:
     """
-    Semantic vector search over indexed code symbols only (no episodic memory
-    mixed in).  Optionally filter by language: "python", "typescript", "go", etc.
-    Do NOT call for exact string matches — use search_token or grep instead.
-    Use for concepts and natural-language queries about what code does.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over code symbols. language filters. Not for exact strings; use search_token.
     """
     with _repo_ctx(repo_path):
         result = _traced("semantic_search_code", _semantic_search_code, query=query, top_k=top_k, language=language)
@@ -2239,19 +2202,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_last_context(repo_path: str | None = None) -> dict:
     """
-    Return the most recent context snapshot written by context_pack.
-
-    Call this at the START of a session to resume where the previous agent
-    left off. Returns: query, sections, token_count, generated_at, agent,
-    org_graph_summary. Returns {"status": "no_context"} if no snapshot exists.
-
-    Claude: call this automatically at session start when starting work on
-    a known project. It shows what the last agent was looking at, preventing
-    duplicate exploration and token waste.
-
-    Do NOT call on a fresh project that has never run context_pack.
-
-    repo_path: optional absolute path to the target repository.
+    Last context_pack snapshot, to resume the previous agent's work. Call at session start.
     """
     with _repo_ctx(repo_path):
         try:
@@ -2277,19 +2228,8 @@ def get_last_context(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_session_brief(repo_path: str | None = None) -> dict:
     """
-    Generate a session bootstrap brief for agent orientation.
-
-    Returns: architecture summary, entry points (most-called symbols),
-    recent decisions from learning store, hot symbols from behaviour tracker,
-    index health (symbol count, file count, last_indexed).
-
-    Claude: call this at the START of a session on an unfamiliar project,
-    or when resuming after a long break. Gives you the full project map in
-    one call — faster than reading files or running grep.
-
-    Do NOT call this repeatedly; call once at session start only.
-
-    repo_path: optional absolute path to the target repository.
+    Session orientation: architecture, entry points, decisions, hot symbols, index health.
+    Call once at session start.
     """
     with _repo_ctx(repo_path):
         from interface.tools.prime_session import prime_session  # pylint: disable=import-outside-toplevel

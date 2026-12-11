@@ -291,7 +291,7 @@
     },
     {
       "name": "get_last_context",
-      "description": "Return the most recent context snapshot written by context_pack.",
+      "description": "Last context_pack snapshot, to resume the previous agent's work. Call at session start.",
       "inputSchema": {
         "properties": {
           "repo_path": {
@@ -319,7 +319,7 @@
     },
     {
       "name": "get_session_brief",
-      "description": "Generate a session bootstrap brief for agent orientation.",
+      "description": "Session orientation: architecture, entry points, decisions, hot symbols, index health. Call once at session start.",
       "inputSchema": {
         "properties": {
           "repo_path": {
@@ -474,7 +474,7 @@
     },
     {
       "name": "org_dependencies",
-      "description": "Return the bidirectional inter-repo dependency graph for the current organization.",
+      "description": "Inter-repo dependency graph (dependencies and dependents) up to `depth` hops.",
       "inputSchema": {
         "properties": {
           "depth": {
@@ -507,7 +507,7 @@
     },
     {
       "name": "org_wide_search",
-      "description": "PRIMARY tool for cross-repo queries. Searches memories across ALL registered repos. Use this by default when a query spans multiple services or the answer may live in any repo. Prefer this over org_search (legacy fallback).",
+      "description": "Default cross-repo search across ALL registered repos. Check repos_skipped in the result if a service is missing. Fallback: org_search.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -681,7 +681,7 @@
     },
     {
       "name": "semantic_search_code",
-      "description": "Semantic vector search over indexed code symbols only (no episodic memory mixed in). Optionally filter by language: \"python\", \"typescript\", \"go\", etc. Do NOT call for exact string matches \u2014 use search_token or grep instead. Use for concepts and natural-language queries about what code does.",
+      "description": "Semantic search over code symbols. language filters. Not for exact strings; use search_token.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -708,7 +708,7 @@
     },
     {
       "name": "store_memory",
-      "description": "Store a semantic memory with an optional source label.",
+      "description": "Store a semantic memory. A non-empty `conflicts` list means a similar memory exists: replace it with supersede_learning.",
       "inputSchema": {
         "properties": {
           "text": {
@@ -781,7 +781,7 @@
     },
     {
       "name": "who_calls",
-      "description": "Return every caller of a function across the indexed repo.",
+      "description": "Every caller of a function (call graph, then dynamic-dispatch grep fallback). Expensive on large graphs.",
       "inputSchema": {
         "properties": {
           "function_name": {
