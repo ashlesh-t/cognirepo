@@ -238,3 +238,15 @@ class TestWhatIsNotPruned:
         assert t.get_preferences()["tone"] == "terse"
         assert t.data["error_patterns"]["ValueError"]["count"] == 7
         assert t.record_feedback("q0", True) is None                    # feedback for a pruned id: ignored, no crash
+
+
+def test_oversized_query_and_terms_are_capped_in_profile(isolated_cognirepo):
+    t = _tracker()
+    t.record_query("q_big", "A" * (1024 * 1024), [], [])
+    assert len(t.data["query_history"]["q_big"]["query_text"]) == bt_mod.MAX_QUERY_TEXT
+    assert all(len(k) <= bt_mod.MAX_TERM_LENGTH for k in t.data["interaction_style"]["terminology"])
+
+    # Also verify rendering truncates pre-existing oversized terms
+    t.data["interaction_style"]["terminology"]["z" * 1000] = 999
+    profile = t.get_user_profile()
+    assert len(profile["framing_hints"]) < 500
