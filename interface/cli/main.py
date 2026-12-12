@@ -2799,7 +2799,11 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                     time.sleep(get_breaker().cooldown + 1)
         return False
 
-    if not _save_graph():
+    # --no-graph (#452/COG-31): with skip_graph=True nothing was ever added to the graph,
+    # so there is nothing to serialize — writing an empty graph.pkl would break the
+    # acceptance criterion "no graph.pkl / journal / stats is created".
+    _graph_committed = True if skip_graph is True else _save_graph()
+    if not _graph_committed:
         from data.graph import backend as _gb3  # pylint: disable=import-outside-toplevel
         if _gb3.resolve().backend == _gb3.SQLITE:
             print(

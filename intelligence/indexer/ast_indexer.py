@@ -2373,66 +2373,69 @@ class ASTIndexer:
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        # call-graph edges — bidirectional, with semantic purpose labels
-        for sym in raw_symbols:
-            caller_node = node_id_from_symbol_record(sym, rel_path)
-            caller_doc = sym.get("docstring", "") or ""
-            for callee_name in sym.get("calls", []):
-                callee_node = f"symbol::{callee_name}"
-                purpose = _extract_call_purpose(callee_name, caller_doc)
-                self.graph.add_node(callee_node, NodeType.CONCEPT)
-                self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
-                self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
+        # --no-graph (#452/COG-31): the per-file call/inheritance/import edge passes below
+        # are unconditional writes into the graph; skip them entirely when the graph is off.
+        if not getattr(self, "_skip_graph", False):
+            # call-graph edges — bidirectional, with semantic purpose labels
+            for sym in raw_symbols:
+                caller_node = node_id_from_symbol_record(sym, rel_path)
+                caller_doc = sym.get("docstring", "") or ""
+                for callee_name in sym.get("calls", []):
+                    callee_node = f"symbol::{callee_name}"
+                    purpose = _extract_call_purpose(callee_name, caller_doc)
+                    self.graph.add_node(callee_node, NodeType.CONCEPT)
+                    self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
+                    self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
 
-        # inheritance edges — CLASS → base class
-        for sym in raw_symbols:
-            if sym["type"] == "CLASS":
-                sym_node = node_id_from_symbol_record(sym, rel_path)
-                for base_name in sym.get("bases", []):
-                    if base_name in ("object", "ABC", "Enum", "IntEnum"):
-                        continue  # skip stdlib noise
-                    base_node = f"symbol::{base_name}"
-                    self.graph.add_node(base_node, NodeType.CONCEPT)
-                    self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
+            # inheritance edges — CLASS → base class
+            for sym in raw_symbols:
+                if sym["type"] == "CLASS":
+                    sym_node = node_id_from_symbol_record(sym, rel_path)
+                    for base_name in sym.get("bases", []):
+                        if base_name in ("object", "ABC", "Enum", "IntEnum"):
+                            continue  # skip stdlib noise
+                        base_node = f"symbol::{base_name}"
+                        self.graph.add_node(base_node, NodeType.CONCEPT)
+                        self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
 
-        # import edges — current file → imported local file
-        if ext == ".py":
-            try:
-                _src_bytes = Path(abs_path).read_bytes()
-                _tree_for_imports = ast.parse(
-                    _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
-                )
-                _imports = _extract_imports_py(_tree_for_imports)
-                _repo_root = self.index_data.get("repo_root") or os.getcwd()
-                file_node = make_node_id("FILE", rel_path)
-                for imp in _imports:
-                    _target = _resolve_import_to_file(
-                        imp["module"], rel_path, _repo_root
+            # import edges — current file → imported local file
+            if ext == ".py":
+                try:
+                    _src_bytes = Path(abs_path).read_bytes()
+                    _tree_for_imports = ast.parse(
+                        _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
                     )
-                    if _target:
-                        target_node = make_node_id("FILE", _target)
-                        self.graph.add_node(target_node, NodeType.FILE)
-                        self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except (SyntaxError, OSError):
-                pass  # best-effort
-        elif ext == ".go":
-            try:
-                _go_lang = _get_language(ext)
-                if _go_lang is not None:
-                    from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
-                    _go_source = Path(abs_path).read_bytes()
-                    _go_tree = _Parser(_go_lang).parse(_go_source)
-                    _imports = _extract_imports_go(_go_tree, _go_source)
+                    _imports = _extract_imports_py(_tree_for_imports)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
                     for imp in _imports:
-                        _target = _resolve_go_import_to_file(imp["module"], _repo_root)
-                        if _target and _target != rel_path:
+                        _target = _resolve_import_to_file(
+                            imp["module"], rel_path, _repo_root
+                        )
+                        if _target:
                             target_node = make_node_id("FILE", _target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except OSError:
-                pass  # best-effort
+                except (SyntaxError, OSError):
+                    pass  # best-effort
+            elif ext == ".go":
+                try:
+                    _go_lang = _get_language(ext)
+                    if _go_lang is not None:
+                        from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
+                        _go_source = Path(abs_path).read_bytes()
+                        _go_tree = _Parser(_go_lang).parse(_go_source)
+                        _imports = _extract_imports_go(_go_tree, _go_source)
+                        _repo_root = self.index_data.get("repo_root") or os.getcwd()
+                        file_node = make_node_id("FILE", rel_path)
+                        for imp in _imports:
+                            _target = _resolve_go_import_to_file(imp["module"], _repo_root)
+                            if _target and _target != rel_path:
+                                target_node = make_node_id("FILE", _target)
+                                self.graph.add_node(target_node, NodeType.FILE)
+                                self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
+                except OSError:
+                    pass  # best-effort
 
         file_record = {
             "indexed_at": _now(),

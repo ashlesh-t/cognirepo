@@ -1276,19 +1276,22 @@ def init_project(
     # Free large in-memory objects before graph serialization to reduce RSS peak.
     indexer.free_large_objects()
 
-    try:
-        kg.save()
-    except Exception as _kg_exc:  # pylint: disable=broad-except
-        _exc_name = type(_kg_exc).__name__
-        if "CircuitOpen" in _exc_name or "CircuitBreaker" in _exc_name:
-            print(
-                f"  ⚠  Knowledge graph not saved (memory limit hit). "
-                "AST index and embeddings are intact — cognirepo will still work. "
-                "Use --no-graph to disable graph, or set "
-                "COGNIREPO_CB_RSS_LIMIT_MB=4000 to raise the limit."
-            )
-        else:
-            raise
+    # --no-graph (#452/COG-31): nothing was added to the graph, so skip serialization
+    # entirely — the acceptance criterion requires no graph.pkl/journal/stats files.
+    if not no_graph:
+        try:
+            kg.save()
+        except Exception as _kg_exc:  # pylint: disable=broad-except
+            _exc_name = type(_kg_exc).__name__
+            if "CircuitOpen" in _exc_name or "CircuitBreaker" in _exc_name:
+                print(
+                    f"  ⚠  Knowledge graph not saved (memory limit hit). "
+                    "AST index and embeddings are intact — cognirepo will still work. "
+                    "Use --no-graph to disable graph, or set "
+                    "COGNIREPO_CB_RSS_LIMIT_MB=4000 to raise the limit."
+                )
+            else:
+                raise
 
     # ── auto-launch Tier 2 background pass if pending queue was written ──────
     try:
