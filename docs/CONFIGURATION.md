@@ -101,7 +101,7 @@ An agent CLI is used for routing only when `enabled` is true (and `terms_ack` is
 | `behaviour.max_sessions` | int | `50` | Watcher sessions kept in the session registry (newest kept). |
 | `behaviour.max_files_per_session` | int | `200` | Files remembered per session; also bounds the co-edit fan-out. |
 | `behaviour.max_cooc_partners` | int | `30` | Strongest co-edited partner files kept per file. |
-| `behaviour.max_terms` | int | `500` | Most frequent query terms kept. |
+| `behaviour.max_terms` | int | `500` | Most frequent query terms kept. Each stored term is also capped at 40 characters (fixed, not configurable). |
 | `behaviour.max_query_text` / `max_retrieved_per_query` / `max_error_files` | int | `500` / `20` / `20` | Per-entry size limits. All `behaviour.*` values must be integers ≥ 1; anything else falls back to the default. Going over a bound drops the oldest entries of that one section and logs it (INFO when 100+ are dropped at once). |
 | `behaviour_decay.half_life_days` | float | `30` | Half-life for the exponential recency decay applied to symbol `behaviour_score` (COGNIREPO-701) — a symbol hit this many days ago scores half of an otherwise-identical symbol hit "now". `<= 0` disables decay entirely (behaviour score behaves exactly as before). |
 

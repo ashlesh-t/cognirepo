@@ -250,3 +250,30 @@ def test_oversized_query_and_terms_are_capped_in_profile(isolated_cognirepo):
     t.data["interaction_style"]["terminology"]["z" * 1000] = 999
     profile = t.get_user_profile()
     assert len(profile["framing_hints"]) < 500
+
+
+def test_preexisting_oversized_behaviour_json_is_trimmed_on_load(isolated_cognirepo):
+    t = _tracker()
+    prefix = "x" * bt_mod.MAX_TERM_LENGTH
+    t.data["interaction_style"]["terminology"] = {
+        prefix + "_one": 3,
+        prefix + "_two": 5,
+    }
+    t.data["interaction_style"]["query_patterns"] = ["q" * 10_000]
+    os.makedirs(os.path.dirname(_file()), exist_ok=True)
+    with open(_file(), "w", encoding="utf-8") as fh:
+        json.dump(t.data, fh)
+
+    fresh = _tracker()
+    profile = fresh.get_user_profile()
+    assert profile["top_terminology"] == [prefix]
+    assert fresh.data["interaction_style"]["terminology"][prefix] == 8
+    assert len(profile["sample_queries"][0]) == bt_mod.MAX_QUERY_TEXT
+    assert len(profile["framing_hints"]) < 500
+
+
+def test_record_query_respects_configured_max_query_text(isolated_cognirepo):
+    _config(max_query_text=1200)
+    t = _tracker()
+    t.record_query("q_cfg", "A" * 2000, [], [])
+    assert len(t.data["query_history"]["q_cfg"]["query_text"]) == 1200

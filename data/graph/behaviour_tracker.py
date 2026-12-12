@@ -243,7 +243,9 @@ class BehaviourTracker:
             },
         }
         # read once per tracker, not per edit: record_file_edit runs on every file change
-        self._max_files_per_session = behaviour_limits()["max_files_per_session"]
+        limits = behaviour_limits()
+        self._max_files_per_session = limits["max_files_per_session"]
+        self._max_query_text = limits["max_query_text"]
         self._load()
         # Snapshot of interaction_style as of load time — used by save() to tell
         # apart "this instance's own new queries" from "another writer already
@@ -324,12 +326,28 @@ class BehaviourTracker:
         if n:
             dropped["file_edit_cooccurrence"] = n
 
-        terms = d.get("interaction_style", {}).get("terminology", {})
-        if len(terms) > lim["max_terms"]:
-            top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
-            dropped["terminology"] = len(terms) - len(top)
-            terms.clear()
-            terms.update(top)
+        style = d.get("interaction_style", {})
+        terms = style.get("terminology", {})
+        if terms:
+            if any(len(k) > MAX_TERM_LENGTH for k in terms):
+                merged: dict[str, int] = {}
+                for k, v in terms.items():
+                    tk = k[:MAX_TERM_LENGTH]
+                    merged[tk] = merged.get(tk, 0) + v
+                terms.clear()
+                terms.update(merged)
+            if len(terms) > lim["max_terms"]:
+                top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
+                dropped["terminology"] = len(terms) - len(top)
+                terms.clear()
+                terms.update(top)
+
+        qpatterns = style.get("query_patterns")
+        if isinstance(qpatterns, list):
+            max_qt = lim["max_query_text"]
+            for i, q in enumerate(qpatterns):
+                if isinstance(q, str) and len(q) > max_qt:
+                    qpatterns[i] = q[:max_qt]
 
         for ep in d.get("error_patterns", {}).values():
             if isinstance(ep, dict) and len(ep.get("files", ())) > lim["max_error_files"]:
@@ -427,7 +445,7 @@ class BehaviourTracker:
         Log a retrieval event. Adds QUERY node + QUERIED_WITH edges to graph.
         faiss_rows — parallel list of vector DB row indices for retrieved_symbols.
         """
-        query_text = query_text[:MAX_QUERY_TEXT]
+        query_text = query_text[:self.__dict__.get("_max_query_text", MAX_QUERY_TEXT)]
         self.data["query_history"][query_id] = {
             "query_text": query_text,
             "timestamp": _now(),
