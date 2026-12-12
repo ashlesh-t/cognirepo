@@ -10,7 +10,7 @@ Tool to store a text memory into semantic memory.
 import logging
 import sys
 from data.memory.semantic_memory import SemanticMemory
-from data.memory.episodic_memory import log_event
+from data.memory.episodic_memory import ensure_writable, log_event
 from core.metrics import MEMORY_OPS_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -23,7 +23,15 @@ def store_memory(text: str, source: str = "") -> dict:
     Returns a ``conflicts`` list of existing memories that may contradict *text*
     (detected by word-overlap + numeral-change heuristics).  Callers can use
     ``supersede_learning`` to replace conflicting entries.
+
+    Raises ``StoreUnreadableError`` without writing anything if the episodic store cannot be read.
     """
+    # Validate every store this call will write BEFORE writing any of them: the vector store is
+    # written first and the episodic log last, and there is no transaction across the two. An
+    # unreadable episodic store (e.g. encrypted under a key that is no longer available) raises
+    # StoreUnreadableError here, with nothing written (#358).
+    ensure_writable()
+
     mem = SemanticMemory()
     importance = mem.compute_importance(text)
 
