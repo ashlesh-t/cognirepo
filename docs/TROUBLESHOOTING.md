@@ -49,6 +49,11 @@ cognirepo doctor                # shows "FAISS index — N vectors"
 ```
 N should be > 0.
 
+**Cause 3:** The query shares no word with any retrieved code and the best vector score is low
+(typical for a misspelt name or a very vague phrase). Use an exact symbol name or different
+keywords, or fall back to grep. To loosen the check, lower `COGNIREPO_MIN_VECTOR_CONFIDENCE`
+(default `0.45`; `0` turns the check off).
+
 ---
 
 ### architecture_overview returns "Summaries not found"
