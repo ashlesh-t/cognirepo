@@ -47,6 +47,20 @@ def chroma_lock_path(store_path: str) -> str:
 
 _COUNTER_FILE = ".next_id"
 _LOCK_TIMEOUT = 60.0
+_STALE_SEGMENT_TRIES = 3
+
+
+def _is_stale_hnsw_segment(exc: BaseException) -> bool:
+    """True for chroma's ``Error creating hnsw segment reader: Nothing found on disk``.
+
+    A process that queries while another process is writing can load the collection's HNSW segment
+    before the writer has put its files on disk. The reader caches that empty view for the life of its
+    client: it keeps failing even after the files appear, and so does a new ``PersistentClient`` for the
+    same path in the same process, because chroma hands back the cached system. Only evicting that
+    cached system and re-opening the store helps.
+    """
+    msg = str(exc)
+    return "hnsw segment reader" in msg and "Nothing found on disk" in msg
 
 
 class ChromaDBAdapter(VectorStorageAdapter):
@@ -108,6 +122,37 @@ class ChromaDBAdapter(VectorStorageAdapter):
                 # lost a creation race for the collection itself — retry under the lock below
         with store_lock(timeout=_LOCK_TIMEOUT, lock_path=self._lock_path):
             return self._attempt_open(path, name)
+
+    def _reopen(self) -> None:
+        """Drop this process's cached chroma system for the store and open the store again.
+
+        Only this store's entry is evicted, not the whole cache. Other clients for the same path keep
+        working on the system they already hold, and nothing in CogniRepo calls ``close()`` on them.
+        """
+        try:
+            from chromadb.api.client import SharedSystemClient  # pylint: disable=import-outside-toplevel
+            ident = getattr(self._client, "_identifier", None)
+            if ident is None:
+                SharedSystemClient.clear_system_cache()
+            else:
+                SharedSystemClient._identifier_to_system.pop(ident, None)  # pylint: disable=protected-access
+                SharedSystemClient._identifier_to_refcount.pop(ident, None)  # pylint: disable=protected-access
+        except Exception:  # pylint: disable=broad-except
+            pass
+        self._client, self._col = self._open_store(self._path, self._col.name)
+
+    def _query(self, **kwargs) -> dict:
+        """``collection.query`` that recovers from a segment another process had not yet written."""
+        for attempt in range(_STALE_SEGMENT_TRIES):
+            try:
+                return self._col.query(**kwargs)
+            except Exception as exc:  # pylint: disable=broad-except
+                if not _is_stale_hnsw_segment(exc) or attempt == _STALE_SEGMENT_TRIES - 1:
+                    raise
+                log.debug("chroma: hnsw segment not on disk yet, re-opening the store (try %d)", attempt + 1)
+                time.sleep(0.05 * attempt)
+                self._reopen()
+        raise AssertionError("unreachable")  # pragma: no cover
 
     # ── collision-free ids (COGNIREPO-142) ────────────────────────────────────
 
@@ -227,7 +272,7 @@ class ChromaDBAdapter(VectorStorageAdapter):
             kwargs["where"] = where
         # "ids" is always returned by ChromaDB query() and must NOT appear in include.
         kwargs["include"] = ["metadatas"]
-        res = self._col.query(**kwargs)
+        res = self._query(**kwargs)
         results = []
         ids_list = (res.get("ids") or [[]])[0]   # always present regardless of include
         for i, meta in enumerate((res.get("metadatas") or [[]])[0]):
@@ -256,7 +301,7 @@ class ChromaDBAdapter(VectorStorageAdapter):
         }
         if where:
             kwargs["where"] = where
-        res = self._col.query(**kwargs)
+        res = self._query(**kwargs)
         results = []
         metas = (res.get("metadatas") or [[]])[0]
         dists = (res.get("distances") or [[]])[0]

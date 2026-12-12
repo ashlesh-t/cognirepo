@@ -269,3 +269,94 @@ def test_welcomed_but_unassigned_still_holds_issue(monkeypatch):
     ev = _claim_event(login="bob", cid=20, at="2026-12-07T12:00:00Z")
     result, gh = _run_with(monkeypatch, ev, [first, _bot_reply("pending", "alice"), ev["comment"]])
     assert result == "posted: declined_assigned" and "@alice" in gh.posted[0][1]
+
+
+# ── Claim expiry ─────────────────────────────────────────────────────────────
+
+NOW = ct.dt.datetime(2026, 12, 20, 12, 0, tzinfo=ct.dt.timezone.utc)
+
+
+class ExpiryGitHub:
+    """Open issues + their assignment events, open PRs and existing comments; records every write."""
+
+    def __init__(self, issues, events, pulls=None, comments=None):
+        self.issues, self.events, self.pulls, self.comments = issues, events, pulls or [], comments or {}
+        self.removed, self.labelled, self.posted = [], [], []
+
+    def __call__(self, args, payload=None):
+        ep = args[0]
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        if ep.endswith("/assignees") and method == "DELETE":
+            self.removed.append((int(ep.split("/")[-2]), payload["assignees"][0]))
+            return None
+        if ep.endswith("/labels") and method == "POST":
+            self.labelled.append((int(ep.split("/")[-2]), payload["labels"][0]))
+            return None
+        if ep.endswith("/comments") and method == "POST":
+            self.posted.append((int(ep.split("/")[-2]), payload["body"]))
+            return None
+        if ep.endswith("/comments"):
+            return [self.comments.get(int(ep.split("/")[-2]), [])]
+        if ep.endswith("/events"):
+            return [self.events.get(int(ep.split("/")[-2]), [])]
+        if "/pulls" in ep:
+            return self.pulls
+        return [self.issues]
+
+
+def _issue(number, assignee="alice", labels=(), **extra):
+    return {"number": number, "state": "open", "assignees": [{"login": assignee}] if assignee else [],
+            "labels": [{"name": n} for n in labels], **extra}
+
+
+def _assigned(login, by_bot, days_ago):
+    at = (NOW - ct.dt.timedelta(days=days_ago)).isoformat().replace("+00:00", "Z")
+    actor = {"login": "github-actions[bot]", "type": "Bot"} if by_bot else {"login": "ashlesh-t", "type": "User"}
+    return {"event": "assigned", "created_at": at, "assignee": {"login": login}, "actor": actor}
+
+
+def test_expire_releases_a_lapsed_bot_assignment(monkeypatch):
+    gh = _install(monkeypatch, ExpiryGitHub([_issue(7)], {7: [_assigned("alice", True, 8)]}))
+    assert ct.run_expire(REPO, NOW) == ["#7: released alice"]
+    assert gh.removed == [(7, "alice")] and gh.labelled == [(7, "help wanted")]
+    body = gh.posted[0][1]
+    assert "@alice" in body and "7 days" in body and "/claim" in body and "draft PR" in body
+    assert "cognirepo-triage:claim-expired:alice:" in body
+
+
+@pytest.mark.parametrize("case", ["recent", "has_pr", "maintainer_assigned", "epic", "no_assignee", "pull_request"])
+def test_expire_leaves_these_alone(monkeypatch, case):
+    issue = _issue(7)
+    events = {7: [_assigned("alice", True, 3 if case == "recent" else 9)]}
+    pulls = []
+    if case == "has_pr":
+        pulls = [{"number": 20, "body": "Fixes #7"}]
+    if case == "maintainer_assigned":
+        events = {7: [_assigned("alice", False, 9)]}
+    if case == "epic":
+        issue = _issue(7, labels=["epic"])
+    if case == "no_assignee":
+        issue = _issue(7, assignee=None)
+    if case == "pull_request":
+        issue = _issue(7, pull_request={})
+    gh = _install(monkeypatch, ExpiryGitHub([issue], events, pulls))
+    assert ct.run_expire(REPO, NOW) == []
+    assert not gh.removed and not gh.posted and not gh.labelled
+
+
+def test_expire_keeps_help_wanted_and_does_not_repost_the_notice(monkeypatch):
+    at = (NOW - ct.dt.timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    notice = _comment(5, "github-actions[bot]", f"<!-- cognirepo-triage:claim-expired:alice:{at.replace('Z', '+00:00')} -->", at)
+    notice["user"]["type"] = "Bot"
+    gh = _install(monkeypatch, ExpiryGitHub([_issue(7, labels=["help wanted"])], {7: [_assigned("alice", True, 8)]},
+                                            comments={7: [notice]}))
+    assert ct.run_expire(REPO, NOW) == ["#7: released alice"]
+    assert gh.removed == [(7, "alice")] and not gh.labelled and not gh.posted
+
+
+def test_claim_welcome_asks_for_a_draft_pr_and_names_the_expiry(monkeypatch):
+    ev = _claim_event()
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [ev["comment"]]))
+    ct.run_claim(ev, REPO, 0)
+    body = gh.posted[0][1]
+    assert "draft PR" in body and f"{ct.CLAIM_EXPIRY_DAYS} days" in body
