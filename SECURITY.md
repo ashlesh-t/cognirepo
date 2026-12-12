@@ -109,7 +109,7 @@ If your threat model needs these protected, use full-disk encryption (or an encr
 **Reading and recovery rules.**
 - A file that is already ciphertext is always decrypted on read, even if `storage.encrypt` was later turned off — switching the flag never strands data.
 - Plaintext written before the flag was on is read as-is and encrypted on its next save.
-- Ciphertext that cannot be decrypted (no keyring, wrong or lost key) is treated as *locked*, not corrupt: it is never quarantined or overwritten, and writes to that store fail loudly instead.
+- Ciphertext that cannot be decrypted (no keyring, wrong or lost key) is treated as *locked*, not corrupt: it is never quarantined or overwritten, and writes to that store fail loudly instead. `store-memory` checks the episodic log *before* it writes the vector store, so a locked log refuses the whole call with a one-line message and changes nothing under `.cognirepo/` (it used to write the vector store first and then fail with a traceback).
 - **The key lives only in the OS keychain.** If it is lost (keychain reset, new machine, headless host), encrypted data is unrecoverable. Back the key up, or run `cognirepo encrypt-stores --decrypt` before you move.
 - `cognirepo encrypt-stores [--decrypt] [--dry-run]` migrates learnings and project memory now instead of waiting for the next save. Each file is encrypted, decrypted again and compared before it replaces the original; a file that fails verification or is locked is left untouched.
 

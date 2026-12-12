@@ -209,7 +209,7 @@ Full-text search across all `.md` documentation files with snippets. The index a
 
 Persist a memory to the FAISS semantic index. Call this after fixing a bug or making a decision.
 
-The response includes a `conflicts` list: existing learnings with high word overlap with the new text. A non-empty list means a potentially contradictory memory already exists; use `supersede_learning` to replace it instead of letting both co-exist. `repo_path` (optional, absolute) defaults to the server's project directory.
+The episodic log is validated before anything is written. If it cannot be read (for example it is encrypted under a key that is no longer in the keychain) the call raises `StoreUnreadableError` and nothing under `.cognirepo/` changes; the CLI shows this as one line and exits 1.
 
 **Input:**
 ```json
