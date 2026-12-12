@@ -103,7 +103,7 @@ def semantic_search_code(
     if indexer.faiss_index is None or indexer.faiss_index.ntotal == 0:
         return []
 
-    if language is not None:
+    if language:
         indexed_languages = _indexed_languages(indexer.faiss_meta)
         if language.lower() not in indexed_languages:
             raise ValueError(

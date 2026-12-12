@@ -80,6 +80,10 @@ class TestSemanticSearchCodeValidation:
         with pytest.raises(ValueError, match="python, typescript"):
             self._run(language="cobol")
 
+    def test_empty_language_means_no_filter(self):
+        result = self._run(language="")
+        assert len(result) == 2
+
     def test_top_k_above_cap_is_clamped(self):
         from interface.tools.semantic_search_code import MAX_TOP_K
         result = self._run(top_k=10000)
