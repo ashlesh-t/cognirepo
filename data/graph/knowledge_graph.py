@@ -1243,7 +1243,14 @@ class KnowledgeGraph:
         if not self.G.has_node(node_id):
             return {"nodes": [], "edges": []}
 
+        # ``order`` keeps the breadth-first visit order (start node first,
+        # then depth 1, then depth 2, ...); ``visited`` is only for membership.
+        # Building the result from ``order`` instead of iterating the set keeps
+        # the output the same on every run (set order follows string hashing,
+        # which changes with PYTHONHASHSEED), and means callers that trim the
+        # lists from the end drop the farthest nodes and edges first (#404).
         visited: set[str] = {node_id}
+        order: list[str] = [node_id]
         frontier: list[str] = [node_id]
         truncated = False
         for _ in range(max(radius, 0)):
@@ -1257,6 +1264,7 @@ class KnowledgeGraph:
                     if self.G.degree(nb) > hub_degree_limit:
                         continue  # hub node — skip, never expand
                     visited.add(nb)
+                    order.append(nb)
                     next_frontier.append(nb)
                     if len(visited) >= max_nodes:
                         truncated = True
@@ -1266,7 +1274,7 @@ class KnowledgeGraph:
             frontier = next_frontier
 
         nodes = []
-        for n in visited:
+        for n in order:
             d = self.G.nodes[n]
             # Skip builtin names — they add noise, not signal, to neighbourhoods
             bare = n.split("::")[-1]
@@ -1276,10 +1284,18 @@ class KnowledgeGraph:
             entry["node_id"] = n
             nodes.append(entry)
 
+        # Collect every edge between visited nodes, then order them by how
+        # close their endpoints are to the start node before applying
+        # max_edges, so the start node's own edges are kept first.
+        pos = {n: i for i, n in enumerate(order)}
+        candidates = [
+            (u, v, d) for u, v, d in self.G.edges(order, data=True) if v in visited
+        ]
+        candidates.sort(
+            key=lambda e: (min(pos[e[0]], pos[e[1]]), max(pos[e[0]], pos[e[1]]))
+        )
         edges = []
-        for u, v, d in self.G.edges(visited, data=True):
-            if v not in visited:
-                continue
+        for u, v, d in candidates:
             if len(edges) >= max_edges:
                 truncated = True
                 break

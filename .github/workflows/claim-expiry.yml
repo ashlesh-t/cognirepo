@@ -1,0 +1,27 @@
+name: Release lapsed claims
+
+# Runs from the DEFAULT branch (main): scheduled workflows do not run from other branches.
+# Unassigns issues the claim bot assigned that have had no open PR for 7 days. Never checks out PR code.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Release lapsed claims
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/community_triage.py expire

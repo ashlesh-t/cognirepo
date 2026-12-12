@@ -209,3 +209,30 @@ def test_mcp_tools_md_header_count_matches_registry():
         f"docs/MCP_TOOLS.md claims {doc_count} tools, the live registry has {real_count}. "
         "Update docs/MCP_TOOLS.md."
     )
+
+
+def test_server_json_and_version_yml_tool_count_match_registry():
+    real_count = _real_tool_count()
+    for name in ("server.json", "version.yml"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        m = re.search(r"(\d+)\s+MCP tools", text)
+        assert m is not None, f"{name} must state the tool count as '<N> MCP tools'"
+        assert int(m.group(1)) == real_count, (
+            f"{name} claims {m.group(1)} tools, the live registry has {real_count}."
+        )
+
+
+def test_doctor_required_tools_are_all_registered_and_cover_the_registry():
+    """The doctor's hand-written list must not lag behind the registry (it said 34 while 36 existed)."""
+    import inspect
+
+    from interface.cli import main as cli_main
+    from interface.server.mcp_server import _REGISTERED_TOOLS
+
+    source = inspect.getsource(cli_main)
+    block = source.split("_required_tools = [", 1)[1].split("]", 1)[0]
+    required = set(re.findall(r'"([a-z_]+)"', block))
+    assert required == set(_REGISTERED_TOOLS), (
+        f"doctor list is out of sync: missing {sorted(set(_REGISTERED_TOOLS) - required)}, "
+        f"extra {sorted(required - set(_REGISTERED_TOOLS))}"
+    )

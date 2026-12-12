@@ -64,7 +64,10 @@ and `gemini` (hence `--accept-terms-risk`); that is your decision and risk, and 
 provider's own API, with the key in a request header. Only model ids come back; the cache stores a short hash of the key,
 never the key.
 
-CogniRepo has no telemetry, no analytics, and no callbacks to any CogniRepo server.
+CogniRepo has no telemetry, no analytics, and no callbacks to any CogniRepo server. The ONNX Runtime used for
+embeddings has its own telemetry client; CogniRepo switches it off (`onnxruntime.disable_telemetry_events()`) before the
+model loads, and `tests/test_onnx_telemetry_off.py` fails if an embed opens a non-loopback connection. The only expected
+network access is the one-time embedding-model download.
 There is no CogniRepo home server. Your data stays on your machine.
 
 ---

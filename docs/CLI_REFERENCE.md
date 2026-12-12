@@ -50,7 +50,7 @@ cognirepo index-repo [PATH] [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `PATH` | `.` | Directory to index |
+| `PATH` | `.` | Directory to index. The index goes to that directory's own `.cognirepo/`, as if the command had been run there (it must have been initialised with `cognirepo init`). `--files` paths are relative to it |
 | `--no-watch` | `False` | Do not start the file watcher after indexing |
 | `--daemon`, `-d` | `False` | Run the watcher as a background daemon: a fresh detached `watch --foreground` process (~100 MB), not a fork of this one, so it does not carry the indexing run's embedder/FAISS/AST heap |
 | `--no-embed` | `False` | Skip FAISS embedding (AST/symbol index + graph only). The post-commit hook passes it so a commit never loads the embedding model; vectors for those files catch up on the next full index |

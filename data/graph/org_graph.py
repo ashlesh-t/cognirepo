@@ -341,20 +341,31 @@ class OrgGraph:
                 self.G[abs_src][abs_dst]["note"] = note
 
     def get_children(self, repo_path: str) -> list[str]:
-        """Return direct children (repos registered with parent=repo_path).
+        """Return direct children (repos registered with parent=repo_path), sorted.
 
-        add_repo() stores the parent→child edge with direction="reverse"
-        (the child→parent edge carries direction="forward").  We match the
-        correct stored direction here.
+        Two records name a child, and either is enough:
+
+        - the child node's ``parent`` attribute, set by add_repo(). The graph
+          holds one edge per direction, so link_repos(service, parent, ...) of
+          another kind overwrites the CHILD_OF pair; the attribute survives it.
+        - the parent→child CHILD_OF edge, which add_repo() stores with
+          direction="reverse" (child→parent carries "forward"). link_repos(...,
+          "CHILD_OF") creates that edge without the attribute.
+
+        Following "forward" edges led to the node's own parent: a hub showed no
+        children and every service saw the hub as its only sibling (#401). The
+        stored graph is unchanged, so graphs written before the fix read correctly.
         """
         abs_path = os.path.abspath(repo_path)
         if not self.G.has_node(abs_path):
             return []
-        return [
+        children = {n for n, d in self.G.nodes(data=True) if d.get("parent") == abs_path}
+        children.update(
             n for n in self.G.successors(abs_path)
             if self.G[abs_path][n].get("kind") == "CHILD_OF"
-            and self.G[abs_path][n].get("direction") == "forward"
-        ]
+            and self.G[abs_path][n].get("direction") == "reverse"
+        )
+        return sorted(children)
 
     def get_parent(self, repo_path: str) -> str | None:
         """Return the absolute path of the parent repo, or None if not a child."""

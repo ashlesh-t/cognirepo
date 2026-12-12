@@ -223,7 +223,7 @@ pip install cognirepo[languages]   # Python, JS, TS, Java, C#, Go, Rust, Ruby, C
 The `indexer/language_registry.py` module handles lazy grammar loading and caching.
 `is_supported(path)` returns `True` if the grammar is installed or the file is `.py`.
 
-Full language support details and the roadmap for adding new languages: [LANGUAGES.md](LANGUAGES.md)
+Full language support details and the roadmap for adding new languages: [LANGUAGES.md](../LANGUAGES.md)
 
 ---
 
@@ -245,7 +245,7 @@ CLI's own default model.
 
 ## Adding a Model Adapter
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the full guide. In brief:
 
 1. Create `orchestrator/model_adapters/<name>_adapter.py`
 2. Implement `call(prompt, system, tools, max_tokens) → ModelResponse` and
@@ -257,7 +257,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
 
 ## Adding a CLI Tool
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the full guide. In brief:
 
 1. Create `tools/<name>.py` — wraps existing `memory/` or `graph/` methods, no direct FAISS calls
 2. Add `@mcp.tool()` decorated function in `server/mcp_server.py`

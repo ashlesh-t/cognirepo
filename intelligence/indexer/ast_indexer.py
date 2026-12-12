@@ -2950,8 +2950,31 @@ class ASTIndexer:
 
         Files tombstoned by a deletion (COGNIREPO-169) are filtered out on every call, outside
         the cache, so a deletion made by another process hides at once without a reload.
+
+        Surrounding whitespace is ignored. A dotted name with no entry of its own
+        (``Flask.make_response``) falls back to its last segment, kept only where a class named
+        by the segment before it encloses the definition, so ``Other.make_response`` finds
+        nothing rather than Flask's method.
         """
-        return _visible(self._lookup_symbol_cached(symbol_name))
+        name = symbol_name.strip()
+        locations = _visible(self._lookup_symbol_cached(name))
+        owner, dot, member = name.rpartition(".")
+        if locations or not dot or not member:
+            return locations
+        owner = owner.rpartition(".")[2]
+        return [
+            loc for loc in _visible(self._lookup_symbol_cached(member))
+            if owner and self._enclosed_by_class(loc, owner)
+        ]
+
+    def _enclosed_by_class(self, location: dict, class_name: str) -> bool:
+        """Whether a class called *class_name* in the location's file spans its line."""
+        symbols = self.index_data.get("files", {}).get(location["file"], {}).get("symbols", [])
+        return any(
+            sym.get("type") == "CLASS" and sym.get("name") == class_name
+            and sym.get("start_line", 0) <= location["line"] <= sym.get("end_line", 0)
+            for sym in symbols
+        )
 
     lookup_symbol.cache_clear = _lookup_symbol_cached.cache_clear   # type: ignore[attr-defined]
     lookup_symbol.cache_info = _lookup_symbol_cached.cache_info     # type: ignore[attr-defined]

@@ -157,7 +157,7 @@ def test_lookup_symbol_miss_in_python_repo_with_stray_sql_names_no_language(tmp_
         result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
 
     assert [set(r) for r in result] == [{"hint"}]
-    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "cognirepo index-repo " in result[0]["hint"]
     assert "not indexed" not in result[0]["hint"]
 
 
@@ -183,7 +183,7 @@ def test_lookup_symbol_miss_in_supported_repo_says_to_reindex(tmp_path):
         result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
 
     assert [set(r) for r in result] == [{"hint"}]
-    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "cognirepo index-repo " in result[0]["hint"]
     assert "not indexed" not in result[0]["hint"]
 
 
@@ -242,8 +242,7 @@ def test_lookup_symbol_miss_on_other_repo_does_not_bind_the_server_graph(tmp_pat
 
     graph = mcp_server._GRAPH
     assert graph is None or str(other) not in str(graph._disk_path)
-    # `index-repo <path>` would write into the caller's own store, so the command changes directory.
-    assert f"cd '{other}' && cognirepo index-repo ." in hint
+    assert f"cognirepo index-repo '{other}'" in hint
 
 
 def test_server_repo_root_is_none_for_the_global_store(tmp_path, monkeypatch):

@@ -8,10 +8,11 @@
 """
 scripts/community_triage.py — welcome / claim replies for issues and PRs.
 
-Two entry points, each driven by a GitHub Actions event payload:
+Three entry points. The first two are driven by a GitHub Actions event payload:
 
     community_triage.py claim   # issue_comment  -> .github/workflows/issue-claim.yml
     community_triage.py pr      # pull_request_target -> .github/workflows/pr-welcome.yml
+    community_triage.py expire  # daily schedule -> .github/workflows/claim-expiry.yml (no payload)
 
 Safety properties (do not weaken):
   * Never checks out, imports or executes anything from a PR. It only reads the event
@@ -46,6 +47,8 @@ DEFAULT_MAX_DELAY_SECONDS = 300
 CLAIM_HOLD_DAYS = 14
 # A second claim by the same person within this window belongs to the run already waiting.
 SAME_USER_WINDOW_MINUTES = 10
+# A bot-made assignment with no open PR linking to the issue lapses after this many days.
+CLAIM_EXPIRY_DAYS = 7
 
 # ── Claim detection ──────────────────────────────────────────────────────────
 
@@ -131,6 +134,7 @@ A few pointers to get started:
 - The [DEVELOPER_GUIDE]({devguide}) has recipes for adding languages, MCP tools and CLI commands.
 - Run `pytest tests/` and `cognirepo doctor` before opening the PR.
 - Add `Fixes #{n}` to the PR description so it links back here.
+- **When you start working, open a draft PR** (with `Fixes #{n}`). It shows the work is under way and keeps the issue yours; an assignment with no open PR is released after {days} days so someone else can pick it up. Need longer? Just say so here.
 
 If anything is unclear, ask here or on [Discord]({discord}). No question is too small. Welcome to CogniRepo! 🙌
 
@@ -143,6 +147,12 @@ There are other open [`good first issue`]({label_url}) items that might suit you
 """ + BOT_SIGNATURE
 
 CLAIM_DECLINED_PR = """Thanks, @{user}! There's already an open PR for this: #{pr}. Have a look at [`good first issue`]({label_url}) for other tasks, or review that PR if you'd like to help.
+
+""" + BOT_SIGNATURE
+
+CLAIM_EXPIRED = """@{user}, this issue has had no linked PR for {days} days, so I've unassigned it and put it back up for grabs. No hard feelings!
+
+If you're still on it, comment `/claim` again, and please open a draft PR with `Fixes #{n}` as soon as you start so it stays yours.
 
 """ + BOT_SIGNATURE
 
@@ -326,9 +336,58 @@ def run_claim(event: dict, repo: str, max_delay: int) -> str:
         assign_line = (f"I've assigned #{number} to you." if ok
                        else f"#{number} is yours. I'll assign it to you shortly.")
         body = CLAIM_ACCEPTED.format(user=commenter, n=number, assign_line=assign_line,
-                                     branch=REVIEW_TARGET_BRANCH, **links)
+                                     branch=REVIEW_TARGET_BRANCH, days=CLAIM_EXPIRY_DAYS, **links)
     _post_comment(repo, number, f"{marker('claim-' + kind, commenter)}\n{body}")
     return f"posted: {action}"
+
+
+# ── Expiry flow ──────────────────────────────────────────────────────────────
+
+def _assigned_by_bot_at(repo: str, number: int, login: str) -> dt.datetime | None:
+    """When the bot last assigned `login`; None if the latest assignment was made by a person."""
+    events = gh_api([f"repos/{repo}/issues/{number}/events", "--paginate", "--slurp"]) or []
+    flat = [e for page in events for e in (page if isinstance(page, list) else [page])]
+    mine = [e for e in flat if e.get("event") == "assigned" and (e.get("assignee") or {}).get("login") == login]
+    if not mine:
+        return None
+    last = max(mine, key=lambda e: e["created_at"])
+    return _parse_time(last["created_at"]) if _is_bot(last.get("actor") or {}) else None
+
+
+def run_expire(repo: str, now: dt.datetime | None = None) -> list[str]:
+    """Release bot-made assignments that have no open PR after CLAIM_EXPIRY_DAYS.
+
+    Assignments a maintainer made by hand (an epic you own, a PR in review) are left alone, as are
+    issues that are not claimable. The notice carries a marker, so a re-claim that lapses again
+    gets one notice per assignment.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(days=CLAIM_EXPIRY_DAYS)
+    out: list[str] = []
+    pages = gh_api([f"repos/{repo}/issues?state=open&per_page=100", "--paginate", "--slurp"]) or []
+    issues = [i for page in pages for i in (page if isinstance(page, list) else [page])]
+    for issue in issues:
+        number = int(issue["number"])
+        assignees = [a["login"] for a in issue.get("assignees") or []]
+        if "pull_request" in issue or not assignees:
+            continue
+        if NOT_CLAIMABLE_LABELS & {lb.get("name") for lb in issue.get("labels") or []}:
+            continue
+        for login in assignees:
+            assigned_at = _assigned_by_bot_at(repo, number, login)
+            if assigned_at is None or assigned_at > cutoff:
+                continue
+            if _open_pr_for_issue(repo, number) is not None:
+                continue
+            gh_api([f"repos/{repo}/issues/{number}/assignees", "-X", "DELETE"], {"assignees": [login]})
+            if "help wanted" not in {lb.get("name") for lb in issue.get("labels") or []}:
+                gh_api([f"repos/{repo}/issues/{number}/labels", "-X", "POST"], {"labels": ["help wanted"]})
+            mark = marker("claim-expired", f"{login}:{assigned_at.isoformat()}")
+            if not _already_posted(_list_comments(repo, number), mark):
+                _post_comment(repo, number, f"{mark}\n" + CLAIM_EXPIRED.format(
+                    user=login, n=number, days=CLAIM_EXPIRY_DAYS))
+            out.append(f"#{number}: released {login}")
+    return out
 
 
 # ── PR flow ──────────────────────────────────────────────────────────────────
@@ -384,9 +443,13 @@ def run_pr(event: dict, repo: str, max_delay: int) -> str:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] not in {"claim", "pr"}:
-        print("usage: community_triage.py claim|pr", file=sys.stderr)
+    if len(argv) != 2 or argv[1] not in {"claim", "pr", "expire"}:
+        print("usage: community_triage.py claim|pr|expire", file=sys.stderr)
         return 2
+    if argv[1] == "expire":
+        released = run_expire(os.environ["GITHUB_REPOSITORY"])
+        print("\n".join(released) or "nothing to release")
+        return 0
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
         event = json.load(fh)
     repo = os.environ["GITHUB_REPOSITORY"]
