@@ -1990,29 +1990,8 @@ def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
 @mcp.tool()
 def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     """
-    Single-call session bootstrap for AI agents.  Replaces the 4-call sequence
-    (get_session_brief → get_last_context → get_user_profile → get_error_patterns)
-    with one ~300-token payload.
-
-    Returns:
-      repo          — project name
-      architecture  — 600-char architecture summary
-      hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
-      last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary, hints[, preferences]} from user profile (empty if tracking off;
-                      preferences = explicit_preferences, only when any are set)
-      mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
-      error_patterns — top 3 recurring errors with prevention hints
-      index_health  — {symbols, files, status}
-      recent_timeline — last 5 entries (past 7 days) merged across sessions,
-                        episodes, decisions, and errors — {ts, kind, summary, ref}
-                        each; see data/memory/timeline.py::merge() for the full
-                        query surface (since/include_archived/limit)
-
-    Claude: call this ONCE at session start instead of the 4 individual calls.
-    Use individual tools only when you need the full detail each provides.
-
-    repo_path: optional absolute path to the target repository.
+    One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path):
         # ── index health ──────────────────────────────────────────────────────
