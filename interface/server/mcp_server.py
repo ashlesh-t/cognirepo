@@ -329,9 +329,10 @@ def _repo_ctx(repo_path: str | None):
 
     - repo_path=None  → yields (None, None, None); caller uses module-level singletons
                          and the server's configured cognirepo dir (no change in behaviour).
-    - repo_path=<dir> → resolves storage via get_cognirepo_dir_for_repo(), sets _CTX_DIR
-                         (thread-safe ContextVar), loads fresh KnowledgeGraph + ASTIndexer
-                         for that repo, yields (abs_repo_path, graph, indexer).
+    - repo_path=<dir> → validates existence and registration, resolves storage via
+                         get_cognirepo_dir_for_repo(), sets _CTX_DIR (thread-safe
+                         ContextVar), loads fresh KnowledgeGraph + ASTIndexer for that
+                         repo, yields (abs_repo_path, graph, indexer).
                          Singletons are never mutated, preventing cross-repo leaks.
     """
     if repo_path is None:
@@ -340,7 +341,24 @@ def _repo_ctx(repo_path: str | None):
 
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
     abs_path = os.path.abspath(repo_path)
+
+    # ── Validate that repo_path exists as a directory ──────────────────────
+    if not os.path.isdir(abs_path):
+        # Nonexistent path – yield empty graph/indexer so callers can return
+        # an appropriate error/hint instead of carrying on with an empty result.
+        yield abs_path, None, None
+        return
+
     target_dir = get_cognirepo_dir_for_repo(abs_path)
+
+    # ── Validate that the repo is indexed ─────────────────────────────────
+    # If the resolved cognirepo dir has no index/ast_index.json, treat as
+    # "not indexed" rather than proceeding with an empty index.
+    _is_indexed = (
+        os.path.isdir(target_dir)
+        and os.path.isfile(os.path.join(target_dir, "index", "ast_index.json"))
+    )
+
     token = _CTX_DIR.set(target_dir)
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -348,7 +366,12 @@ def _repo_ctx(repo_path: str | None):
         g = KnowledgeGraph()
         idx = ASTIndexer(g)
         idx.load()
-        yield abs_path, g, idx
+        # Yield idx only when the repo is actually indexed; otherwise yield Nones
+ # so callers can distinguish "not indexed" from "ok".
+        if _is_indexed:
+            yield abs_path, g, idx
+        else:
+            yield abs_path, None, None
     finally:
         _CTX_DIR.reset(token)
 
@@ -740,7 +763,9 @@ def store_memory(text: str, source: str = "", repo_path: str | None = None) -> d
     Store a semantic memory. A non-empty `conflicts` list means a similar memory exists:
     replace it with supersede_learning.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, g, _idx):
+        if g is None:
+            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         result = _traced("store_memory", _store_memory, text, source)
         if not result.get("error"):          # a shed / busy result stored nothing: don't record it as stored
             intercept_after_store(text, source=source)
@@ -769,7 +794,9 @@ def supersede_learning(
     """
     Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, g, _idx):
+        if g is None:
+            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
         # entry exists in the vector DB before removing it and storing a replacement.
         found_old = False
@@ -836,7 +863,9 @@ def record_decision(
     """
     Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, g, _idx):
+        if g is None:
+            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         log_event(
             event=f"decision: {summary}",
             metadata={
@@ -1731,7 +1760,9 @@ def log_episode(
     """
     Log an episodic event. For decisions use record_decision.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, g, _idx):
+        if g is None:
+            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         log_event(event=event, metadata=metadata or None)
     intercept_after_episode(event, metadata=metadata or {})
     return {"logged": True}

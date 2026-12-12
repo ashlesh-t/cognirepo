@@ -2,7 +2,19 @@
 
 36 tools available via the MCP protocol. These are the functions Claude, Gemini, and Cursor can call.
 
+**Important — `repo_path` validation (COGNIREPO-361):**
+
+All MCP tools that accept a `repo_path` parameter now validate the path through a central `_repo_ctx` context manager (`interface/server/mcp_server.py:299`). The validation rules are:
+
+1. **`repo_path=None`** (or omitted) — uses the server's configured project directory unchanged.
+2. **Nonexistent path** (directory does not exist) — every tool returns `{"error": "repo_path '<path>' does not exist or is not indexed", "repo_path": "<path>"}`.
+3. **Path exists but not indexed** (no `.cognirepo/index/ast_index.json`) — every tool returns the same error message, and tools that previously showed varied behavior now consistently return the "not indexed" hint (e.g. `subgraph` returns `{"warning": "Graph is empty. Run 'cognirepo index-repo .' first."}`, `search_docs` returns `{"results": [], "count": 0, "status": "no_doc_matches", "hint": "No documentation matched. If this repo has docs, the doc index may be empty — run 'cognirepo index-repo .' to populate it."}`).
+4. **Path exists and is indexed** — normal tool behavior unchanged.
+
+The `repo_path` parameter is optional for all tools. When omitted, the server's default project directory is used. When provided, the above validation applies before the tool executes.
+
 ---
+
 
 ## context_pack
 
@@ -68,13 +80,15 @@ sequentially — see the tool-routing note in `CLAUDE.md`.
 
 ## lookup_symbol
 
-**Signature:** `lookup_symbol(name: str) → list[dict]`
+**Signature:** `lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) → list[dict]`
 
 Find where a function, class, or variable is defined. O(1) LRU-cached reverse index.
 
 Returns every location where the symbol is defined or called, with file, line and type. A miss returns `[{"hint": ...}]` (no `file` key) saying what to do next. `include_org=True` also searches sibling repositories in the same organization. `repo_path` (optional, absolute) targets another repository; it defaults to the server's project directory. Use it for exact or near-exact names only; for concept queries use `semantic_search_code`.
 
 Spaces around the name are ignored. A method can be asked for as `Class.method`: when the dotted name has no entry of its own, the method is looked up by its bare name and kept only where that class encloses it.
+
+The `repo_path` parameter is optional. When provided, it targets a specific repository. If the repository is not indexed, the tool returns an empty list `[]` — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **Input:**
 ```json
@@ -130,9 +144,11 @@ It searches the call graph (AST-indexed edges) first. If that is empty it falls 
 
 ## subgraph
 
-**Signature:** `subgraph(entity: str, depth: int = 1) → dict`
+**Signature:** `subgraph(entity: str, depth: int = 1, repo_path: str | None = None) → dict`
 
 Return the local knowledge graph neighbourhood around an entity.
+
+The `repo_path` parameter is optional. When provided, it targets a specific repository. If the repository exists but is not indexed, the tool returns `{"warning": "Graph is empty. Run 'cognirepo index-repo .' first."}` — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **Input:**
 ```json
@@ -180,9 +196,11 @@ server's configured project directory.
 
 ## search_docs
 
-**Signature:** `search_docs(query: str) → list[dict]`
+**Signature:** `search_docs(query: str, top_k: int = 5, repo_path: str | None = None) → dict`
 
 Full-text search across all `.md` documentation files with snippets. The index also covers `*.rst` and `*.txt`. Use it for README explanations, architecture docs and decision logs; for code use `semantic_search_code` instead. `top_k` and `repo_path` (optional, absolute) are accepted.
+
+The `repo_path` parameter is optional. When provided, it targets a specific repository. If the repository exists but is not indexed, the tool returns `{"results": [], "count": 0, "status": "no_doc_matches", "hint": "No documentation matched. If this repo has docs, the doc index may be empty — run 'cognirepo index-repo .' to populate it."}` — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **Input:**
 ```json
@@ -191,13 +209,16 @@ Full-text search across all `.md` documentation files with snippets. The index a
 
 **Output:**
 ```json
-[
-  {
-    "file": "LANGUAGES.md",
-    "line": 14,
-    "snippet": "## Adding a new language\n1. Create `language_grammars/<lang>.py`..."
-  }
-]
+{
+  "results": [
+    {
+      "file": "LANGUAGES.md",
+      "line": 14,
+      "snippet": "## Adding a new language\n1. Create `language_grammars/<lang>.py`..."
+    }
+  ],
+  "count": 1
+}
 ```
 > **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
@@ -205,11 +226,13 @@ Full-text search across all `.md` documentation files with snippets. The index a
 
 ## store_memory
 
-**Signature:** `store_memory(text: str, source: str = "") → dict`
+**Signature:** `store_memory(text: str, source: str = "", repo_path: str | None = None) → dict`
 
 Persist a memory to the FAISS semantic index. Call this after fixing a bug or making a decision.
 
 The episodic log is validated before anything is written. If it cannot be read (for example it is encrypted under a key that is no longer in the keychain) the call raises `StoreUnreadableError` and nothing under `.cognirepo/` changes; the CLI shows this as one line and exits 1.
+
+The `repo_path` parameter is optional. When provided, it must be an absolute path to an initialized and indexed repository. Nonexistent paths or paths to uninitialized/repos will return an error — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **Input:**
 ```json
@@ -225,21 +248,20 @@ The episodic log is validated before anything is written. If it cannot be read (
 
 ## log_episode
 
-**Signature:** `log_episode(event: str, metadata: dict = {}) → dict`
+**Signature:** `log_episode(event: str, metadata: dict | None = None, repo_path: str | None = None) → dict`
 
 Record a significant event to the append-only episodic log: bugs found, code explored, agent actions. Events are retrievable via `episodic_search` in future sessions. Do **not** use it for architectural decisions; use `record_decision` instead. `repo_path` (optional, absolute) targets another repository.
 
+The `repo_path` parameter is optional. When provided, it must be an absolute path to an initialized and indexed repository. Nonexistent paths or paths to uninitialized/repos will return an error — see the [repo_path validation guide]((COGNIREPO-361)) above.
+
 **Input:**
 ```json
-{
-  "event": "Completed Sprint 5 — Redis caching, Cursor/VS Code MCP, proto CI guard",
-  "metadata": { "sprint": 5, "tasks": ["TASK-014", "TASK-015", "TASK-016"] }
-}
+{"event": "Completed Sprint 5 — Redis caching, Cursor/VS Code MCP, proto CI guard", "metadata": {"sprint": 5, "tasks": ["TASK-014", "TASK-015", "TASK-016"]}}
 ```
 
 **Output:**
 ```json
-{ "logged": true }
+{"logged": true}
 ```
 
 ---
@@ -459,10 +481,11 @@ This is the default cross-repo search when a query spans services or the answer 
 Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped` if an expected service is missing from the results.
 
 ---
-
 ## record_decision
 
-**Signature:** `record_decision(summary: str, rationale: str = "", affected_files: list = [], repo_path: str = None) → dict`
+**Signature:** `record_decision(summary: str, rationale: str = "", affected_files: list | None = None, repo_path: str | None = None) → dict`
+
+Record an architectural decision, bug fix rationale, or 'why we did X'. Stored in episodic memory — retrievable via episodic_search in future sessions. Call when a non-obvious architectural decision is made, a bug root-cause is understood, or the user says to 'remember' something. Do NOT call for routine changes — only decisions where WHY is non-obvious. The `repo_path` parameter is optional. When provided, it must be an absolute path to an initialized and indexed repository. Nonexistent paths or paths to uninitialized/repos will return an error — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **When:** Call when a non-obvious architectural or implementation decision is made — when the WHY is not evident from the code. Do NOT call for routine changes. Also call when a bug root-cause is understood or the user says to "remember" something. Decisions are stored in episodic memory and retrievable via `episodic_search` in later sessions.
 
@@ -470,6 +493,7 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 ```json
 {"summary": "switched from REST to gRPC for auth service", "rationale": "latency target <5ms", "affected_files": ["auth/server.py"]}
 ```
+
 **Output:**
 ```json
 {"stored": true, "searchable_via": "episodic_search"}
@@ -860,17 +884,19 @@ edge/repo counts), so infrastructure activity shows up in `recent_timeline` /
 `data.memory.timeline.merge()` even when no agent called `log_episode`.
 
 ---
-
 ## supersede_learning
 
-**Signature:** `supersede_learning(old_id: str, new_text: str, learning_type: str = "fact", repo_path: str = None) → dict`
+**Signature:** `supersede_learning(old_id: str, new_text: str, learning_type: str = "fact", repo_path: str | None = None) → dict`
 
 **When:** Call when `store_memory` returns a `conflicts` list with an outdated/incorrect entry. Deprecates the old entry and replaces it with corrected text. Prevents conflicting memories from co-existing. `old_id` is the ChromaDB document ID from the `conflicts` list.
+
+The `repo_path` parameter is optional. When provided, it must be an absolute path to an initialized and indexed repository. Nonexistent paths or paths to uninitialized/repos will return an error — see the [repo_path validation guide]((COGNIREPO-361)) above.
 
 **Input:**
 ```json
 {"old_id": "abc123", "new_text": "fastembed embed() returns a generator, use next(iter(...))", "learning_type": "fact"}
 ```
+
 **Output:**
 ```json
 {"found_old": true, "new_id": "def456"}
