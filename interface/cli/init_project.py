@@ -59,8 +59,7 @@ def _ignore_dotenv_in_git_repo() -> None:
     if already_ignored:
         return
     separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
-    with open(gitignore_path, "a", encoding="utf-8") as gitignore_file:
-        gitignore_file.write(f"{separator}.env\n")
+    atomic_write(str(gitignore_path), f"{existing_text}{separator}.env\n")
     print(".env added to .gitignore so real keys dont get committed.")
 
 
