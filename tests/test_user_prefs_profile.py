@@ -55,6 +55,30 @@ def test_cli_set_then_profile_end_to_end(isolated_cognirepo, monkeypatch):
     assert _profile()["explicit_preferences"]["tone"] == "pirate"
 
 
+def _set_tracking(tmp_path, on):
+    import json
+    (tmp_path / ".cognirepo" / "config.json").write_text(json.dumps({"behaviour_tracking": on}),
+                                                         encoding="utf-8")
+
+
+def test_cli_set_warns_when_tracking_is_off(isolated_cognirepo, tmp_path, monkeypatch, capsys):
+    from interface.cli import main as cli
+    _set_tracking(tmp_path, False)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "user-prefs", "--set", "tone", "pirate"])
+    cli._main()
+    out = capsys.readouterr()
+    assert "Set tone" in out.out and "behaviour_tracking is off" in out.err
+    assert user_memory.list_preferences()["tone"] == "pirate"      # still stored, only not served
+
+
+def test_cli_set_is_quiet_when_tracking_is_on(isolated_cognirepo, tmp_path, monkeypatch, capsys):
+    from interface.cli import main as cli
+    _set_tracking(tmp_path, True)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "user-prefs", "--set", "tone", "pirate"])
+    cli._main()
+    assert "behaviour_tracking" not in capsys.readouterr().err
+
+
 def test_bootstrap_framing_carries_preferences(isolated_cognirepo):
     from unittest.mock import MagicMock, patch
     user_memory.set_preference("tone", "pirate-verbose-xyz")

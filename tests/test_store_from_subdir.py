@@ -1,4 +1,4 @@
-# pylint: disable=missing-docstring, redefined-outer-name
+# pylint: disable=missing-docstring, redefined-outer-name, protected-access
 # SPDX-FileCopyrightText: 2026 Ashlesh T
 # SPDX-License-Identifier: MIT
 """A repo's .cognirepo is found from any subdirectory, like git does (COG-92)."""
@@ -91,6 +91,8 @@ def test_cli_from_a_subdirectory_uses_the_repo_store(tmp_path):
     assert cli(repo, "index-repo", ".", "--no-watch", "--no-embed").returncode == 0
     res = cli(repo / "src", "lookup-symbol", "top_fn")
     assert res.returncode == 0 and "a.py" in res.stdout, res.stderr
+    res = cli(repo / "src", "ask", "where is top_fn")             # the ask router reads the same store
+    assert res.returncode == 0 and "a.py" in res.stdout, res.stdout + res.stderr
     # index-repo from a subdirectory must NOT write into the parent's store
     before = (repo / ".cognirepo" / "index" / "ast_index.json").read_bytes()
     cli(repo / "src", "index-repo", ".", "--no-watch", "--no-embed")
@@ -165,6 +167,38 @@ def test_for_repo_resolver_agrees_from_a_subdirectory(tmp_path, monkeypatch):
     sub = repo / "src" / "pkg"
     monkeypatch.chdir(sub)
     assert paths.get_cognirepo_dir_for_repo(str(sub)) == paths.get_cognirepo_dir() == str(repo / ".cognirepo")
+
+
+def test_ask_router_reads_the_repo_index_from_a_subdirectory(tmp_path, monkeypatch):
+    import json
+    from intelligence.orchestrator import router
+    repo = _repo(tmp_path / "repo")
+    (repo / ".cognirepo" / "index").mkdir()
+    (repo / ".cognirepo" / "index" / "ast_index.json").write_text(
+        json.dumps({"files": {"a.py": {}}}), encoding="utf-8")
+    monkeypatch.chdir(repo / "src" / "pkg")
+    assert "a.py" in (router._list_files() or "")
+
+
+def test_ask_router_probe_creates_nothing_without_a_store(tmp_path, monkeypatch):
+    from intelligence.orchestrator import router
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    (tmp_path / "plain").mkdir()
+    monkeypatch.chdir(tmp_path / "plain")
+    assert router._list_files() is None
+    assert router._lookup_symbol("anything", None) is None
+    assert not home.exists() and not (tmp_path / "plain" / ".cognirepo").exists()
+
+
+def test_export_spec_reads_the_repo_config_from_a_subdirectory(tmp_path, monkeypatch):
+    import json
+    from interface.adapters import openai_spec
+    repo = _repo(tmp_path / "repo")
+    (repo / ".cognirepo" / "config.json").write_text(
+        json.dumps({"api_url": "http://10.0.0.7:9000"}), encoding="utf-8")
+    monkeypatch.chdir(repo / "src" / "pkg")
+    assert openai_spec._load_config()["api_url"] == "http://10.0.0.7:9000"
 
 
 def test_watch_and_insights_stay_cwd_only(tmp_path, monkeypatch):

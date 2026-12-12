@@ -165,6 +165,16 @@ def _direct_search(query):
     return search_docs(query)
 
 
+def _behaviour_tracking_on() -> bool:
+    """The repo's opt-in that gates every user-profile tool (mirrors mcp_server._behaviour_enabled)."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    try:
+        with open(os.path.join(get_cognirepo_dir(), "config.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("behaviour_tracking", False))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 def _cmd_verify_index(verbose: bool = False) -> int:
     """
     Verify AST index integrity against manifest.json.
@@ -5792,6 +5802,10 @@ def _main():
                 key, value = args.set
                 set_preference(key, value)
                 print(f"Set {key} = {value!r}  (stored in ~/.cognirepo/user/behaviour.json)")
+                if not _behaviour_tracking_on():
+                    print("note: behaviour_tracking is off for this repo, so agents will not see this "
+                          "preference (get_user_profile / get_agent_bootstrap) until you set "
+                          "\"behaviour_tracking\": true in .cognirepo/config.json", file=sys.stderr)
             elif args.behaviour:
                 summary = get_behaviour_summary()
                 if not summary:
