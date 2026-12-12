@@ -49,6 +49,21 @@ def _write_gitignore() -> None:
         f.write(GITIGNORE_CONTENT)
 
 
+def _ignore_dotenv_in_git_repo() -> None:
+    """Add .env to the repo's .gitignore (append only, no duplicates) when cwd is a git repo."""
+    if not Path(".git").exists():
+        return
+    gitignore_path = Path(".gitignore")
+    existing_text = gitignore_path.read_text(encoding="utf-8") if gitignore_path.exists() else ""
+    already_ignored = {line.strip() for line in existing_text.splitlines()} & {".env", "/.env"}
+    if already_ignored:
+        return
+    separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
+    with open(gitignore_path, "a", encoding="utf-8") as gitignore_file:
+        gitignore_file.write(f"{separator}.env\n")
+    print(".env added to .gitignore so real keys dont get committed.")
+
+
 def _seed_dotenv() -> None:
     """Copy .env.example → .env on first init so users discover all env vars."""
     dotenv_dest = Path(".env")
@@ -66,6 +81,7 @@ def _seed_dotenv() -> None:
             example = Path("")
     if example.exists() and example.is_file():
         shutil.copy(example, dotenv_dest)
+        _ignore_dotenv_in_git_repo()
         print(".env created from .env.example — review it to tune circuit breaker limits.")
     else:
         # Not fatal — all settings have built-in defaults (RSS limit = 80% of
