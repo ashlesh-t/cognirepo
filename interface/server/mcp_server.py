@@ -1010,17 +1010,8 @@ def link_repos(
     api_base_url: str = "",
 ) -> dict:
     """
-    Record a dependency relationship between two repos in the org graph.
-    Call this when you discover that one repo imports from or calls another.
-
-    relationship: 'imports' | 'calls_api' | 'shares_schema' | 'discovered' | 'child_of'
-    src_repo / dst_repo: absolute filesystem paths to the repos.
-    service_type: optional — 'rest_api', 'grpc', 'worker', 'frontend', 'library'
-    port: optional — port number the destination service listens on
-    api_base_url: optional — base URL/path prefix for the destination's API
-
-    Do NOT call for repos not yet registered via cognirepo init.
-    Returns: {linked: True, edge: {src, dst, kind}}
+    Record a dependency between two repos in the org graph. Call when you find that one repo imports or calls another. Only for repos registered via cognirepo init.
+    relationship: imports | calls_api | shares_schema | discovered | child_of src_repo, dst_repo: absolute paths. service_type (optional): rest_api | grpc | worker | frontend | library.
     """
     from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
     kind_map = {
@@ -1999,28 +1990,8 @@ def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
 @mcp.tool()
 def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     """
-    Single-call session bootstrap for AI agents.  Replaces the 4-call sequence
-    (get_session_brief → get_last_context → get_user_profile → get_error_patterns)
-    with one ~300-token payload.
-
-    Returns:
-      repo          — project name
-      architecture  — 600-char architecture summary
-      hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
-      last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary} from user profile (empty if tracking off)
-      mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
-      error_patterns — top 3 recurring errors with prevention hints
-      index_health  — {symbols, files, status}
-      recent_timeline — last 5 entries (past 7 days) merged across sessions,
-                        episodes, decisions, and errors — {ts, kind, summary, ref}
-                        each; see data/memory/timeline.py::merge() for the full
-                        query surface (since/include_archived/limit)
-
-    Claude: call this ONCE at session start instead of the 4 individual calls.
-    Use individual tools only when you need the full detail each provides.
-
-    repo_path: optional absolute path to the target repository.
+    One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path):
         # ── index health ──────────────────────────────────────────────────────
@@ -2299,23 +2270,8 @@ def _maybe_add_caveman_suggestion(profile: dict, bt) -> None:
 @mcp.tool()
 def get_user_profile(repo_path: str | None = None) -> dict:
     """
-    Return the user's interaction style profile for Claude to adapt its responses.
-
-    Includes: depth preference, dominant question types, domain vocabulary,
-    code-focus percentage, framing hints, and a mood signal ({state, evidence,
-    suggested_adaptation} — neutral/empty on sparse data) Claude should apply.
-    Precedence: explicit user request > persona > framing_hints/mood.
-    If the user has opted into a persona (COGNIREPO-402, via record_user_preference),
-    the payload additionally carries active_persona + persona_behavior — absent
-    entirely when no persona is set (byte-identical to pre-402 output otherwise).
-    Caveman persona additionally carries output_contract (COGNIREPO-403) — served
-    ONLY when active. After sustained QUICK-tier query usage, the payload may also
-    carry a one-line, dismissible persona_suggestion nudging toward caveman — never
-    auto-enabled.
-
-    Call this at the start of a session to calibrate response style.
-
-    repo_path: optional absolute path to the target repository.
+    Return the user's interaction-style profile (depth, vocabulary, code focus, framing hints, mood) so you can adapt responses. Call at session start. Precedence: explicit user request > persona > framing_hints/mood. If a persona is set, the payload adds active_persona and persona_behavior (caveman also adds output_contract); follow them.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2338,36 +2294,12 @@ def record_user_preference(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Store an explicit user preference or query-rewrite correction.
+Store a durable user preference, query-rewrite correction or persona choice. Call when the user corrects your interpretation, states a repeated preference ("always show code first"), or clarifies what a query means in this codebase. Not for one-off answers.
 
-    **Standard preferences** (preference_key = any label):
-    Store as: record_user_preference("response_format", "code-first, then explanation")
-    Surfaced via get_user_profile()['explicit_preferences'].
-
-    **Query-rewrite corrections** (preference_key = "query_rewrite"):
-    Use when you asked for X but user says they actually meant Y.
-    Store the wrong phrasing as preference_value, intent in context:
-      record_user_preference("query_rewrite", "deploy model", context="user means: update the ML model weights in production, not software deploy")
-    Stored in query_rewrites list; agents apply these before retrieval so future
-    similar queries hit the right code even when phrasing is off.
-
-    **Persona selection** (preference_key = "persona", COGNIREPO-402):
-    Opt-in only — never enable a persona without the user explicitly asking.
-    Valid values: "mentor" (deeper retrieval + full explanations + links to history),
-    "pair" (default-equivalent, mood-aware phrasing), "caveman" (economy/telegraphic
-    output, see COGNIREPO-403). "none" clears a previously-set persona (COGNIREPO-400-D01)
-    — not a 4th persona. An unknown value is rejected, not stored — response
-    includes {"recorded": false, "error": "..."}. Surfaced via
-    get_user_profile()['active_persona'] / ['persona_behavior']. Precedence: explicit
-    user request > persona > framing_hints/mood (see CLAUDE.md).
-
-    Claude: call this when:
-    - User corrects your interpretation ("no, I meant X not Y")
-    - User expresses a repeated preference ("always show code first")
-    - User clarifies what a query actually means in this codebase
-
-    Do NOT call for one-off answers — only for durable preferences that should
-    persist across sessions.
+preference_key:
+- any label: a plain preference, e.g. ("response_format", "code-first"). Read back via get_user_profile.
+- "query_rewrite": preference_value = the wrong phrasing, context = what the user actually means.
+- "persona": only when the user explicitly asks. Values: mentor | pair | caveman | none (clears). Unknown values return {"recorded": false, "error": ...}.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
