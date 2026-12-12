@@ -2602,6 +2602,19 @@ def _enter_index_target(args) -> "str | None":
     return target
 
 
+def _enter_watch_target(args) -> "str | None":
+    """Run ``watch`` as if it had been started inside the requested repo."""
+    target = os.path.abspath(args.path)
+    if not os.path.isdir(target):
+        print(f"Error: watch: not a directory: {args.path}", file=sys.stderr)
+        sys.exit(1)
+    if os.path.samefile(target, os.getcwd()):
+        return None
+    os.chdir(target)
+    args.path = "."
+    return target
+
+
 def _remove_lock_file(path: "str | None") -> None:
     """Best-effort removal of the ``--remove-lock`` sentinel file."""
     if path and os.path.exists(path):
@@ -4934,7 +4947,11 @@ def _main():
         print(_MODEL_STACK_DEPRECATION.format(cmd=args.command), file=sys.stderr)
 
     # Before the init guard, so that it checks the store of the repo being indexed.
-    _entered = _enter_index_target(args) if args.command == "index-repo" else None
+    _entered = (
+        _enter_index_target(args) if args.command == "index-repo"
+        else _enter_watch_target(args) if args.command == "watch"
+        else None
+    )
     _where = _entered or "this directory"
     _init_cmd = f"cd {shlex.quote(_entered)} && cognirepo init" if _entered else "cognirepo init"
 
