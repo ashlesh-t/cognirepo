@@ -259,7 +259,7 @@
     },
     {
       "name": "get_agent_bootstrap",
-      "description": "Single-call session bootstrap for AI agents. Replaces the 4-call sequence (get_session_brief \u2192 get_last_context \u2192 get_user_profile \u2192 get_error_patterns) with one ~300-token payload.",
+      "description": "One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail. repo_path: optional absolute path.",
       "inputSchema": {
         "properties": {
           "repo_path": {
@@ -351,7 +351,7 @@
     },
     {
       "name": "get_user_profile",
-      "description": "Return the user's interaction style profile for Claude to adapt its responses.",
+      "description": "Return the user's interaction-style profile (depth, vocabulary, code focus, framing hints, mood) so you can adapt responses. Call at session start. Precedence: explicit user request > persona > framing_hints/mood. If a persona is set, the payload adds active_persona and persona_behavior (caveman also adds output_contract); follow them. repo_path: optional absolute path.",
       "inputSchema": {
         "properties": {
           "repo_path": {
@@ -379,7 +379,7 @@
     },
     {
       "name": "link_repos",
-      "description": "Record a dependency relationship between two repos in the org graph. Call this when you discover that one repo imports from or calls another.",
+      "description": "Record a dependency between two repos in the org graph. Call when you find that one repo imports or calls another. Only for repos registered via cognirepo init. relationship: imports | calls_api | shares_schema | discovered | child_of src_repo, dst_repo: absolute paths. service_type (optional): rest_api | grpc | worker | frontend | library.",
       "inputSchema": {
         "properties": {
           "src_repo": {
@@ -585,7 +585,7 @@
     },
     {
       "name": "record_user_preference",
-      "description": "Store an explicit user preference or query-rewrite correction.",
+      "description": "Store a durable user preference, query-rewrite correction or persona choice. Call when the user corrects your interpretation, states a repeated preference (\"always show code first\"), or clarifies what a query means in this codebase. Not for one-off answers.",
       "inputSchema": {
         "properties": {
           "preference_key": {
