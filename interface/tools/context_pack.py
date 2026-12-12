@@ -10,8 +10,10 @@ token-bounded block that Claude can inject directly into its next prompt.
 
 Steps:
   1. hybrid_retrieve(query, top_k=20) → ranked candidates
-  2. Confidence gate: if no code hit clears _MIN_CODE_CONFIDENCE, return
-     structured failure — never return README noise for a code query.
+  2. Confidence gates: if no code hit clears _MIN_CODE_CONFIDENCE, or no query
+     word appears in any code hit and the best vector score is below
+     _MIN_VECTOR_CONFIDENCE, return a structured failure
+     (``no_confident_match``) — never return noise for a code query.
   3. For each hit with a file:line source, extract a window of ±window_lines
   4. Optionally include episodic hits (episodic_bm25_filter)
   5. Pack sections greedily into max_tokens using tiktoken (cl100k_base)
@@ -64,6 +66,13 @@ def _count_tokens(text: str) -> int:
 # avoids halving scores on fresh indices. 0.20 still rejects pure README noise
 # (scores ~0.10–0.15) while passing genuine code matches (scores ~0.25–0.60).
 _MIN_CODE_CONFIDENCE: float = float(os.environ.get("COGNIREPO_MIN_CONFIDENCE", "0.20"))
+
+# Lexical-overlap gate (#355). Scores alone cannot separate gibberish from real
+# queries (they overlap: gibberish tops out near 0.46 final / 0.40 vector, real
+# queries go down to 0.34 / 0.22), but a query word shared with a code hit is a
+# strong signal. A query with no word in common with any code hit AND a top
+# vector_score below this value is reported as no_confident_match.
+_MIN_VECTOR_CONFIDENCE: float = float(os.environ.get("COGNIREPO_MIN_VECTOR_CONFIDENCE", "0.45"))
 
 # Relative noise gate: sections scoring below this fraction of the best hit in
 # their bucket are dropped from the pack (they're BM25/semantic stragglers, not
@@ -140,6 +149,36 @@ def _scan_todos(files: list[str], repo_root: str) -> list[dict]:
             if _TODO_PATTERN.search(line):
                 out.append({"file": fpath, "line": lineno, "text": line.strip()[:_MAX_TODO_LINE_LEN]})
     return out
+
+
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORD = re.compile(r"[A-Za-z0-9]+")
+# Words too common to count as evidence that a query matches a code hit.
+_OVERLAP_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "where",
+    "when", "how", "does", "are", "was", "has", "have", "not", "can", "into", "use",
+    "used", "get", "set", "all", "any", "find", "show", "give", "about",
+})
+
+
+def _words(text: str) -> set[str]:
+    """Lower-cased words of *text*, splitting camelCase, snake_case and punctuation."""
+    out: set[str] = set()
+    for chunk in _WORD.findall(text):
+        for part in _CAMEL_BOUNDARY.sub(" ", chunk).split():
+            out.add(part.lower())
+    return out
+
+
+def _query_overlaps_hits(query: str, code_hits: list[dict]) -> bool:
+    """True when at least one meaningful query word appears in any code hit's text."""
+    q_words = {w for w in _words(query) if len(w) >= 3 and w not in _OVERLAP_STOPWORDS}
+    if not q_words:
+        return False
+    for hit in code_hits:
+        if q_words & _words(hit.get("text", "")):
+            return True
+    return False
 
 
 def _is_doc_query(query: str) -> bool:
@@ -358,6 +397,30 @@ def context_pack(
         # This prevents README noise from being returned for code queries.
         best_score = max((c.get("final_score", 0.0) for c in code_hits), default=0.0)
         doc_intent = _is_doc_query(query)
+
+        # ── lexical-overlap gate (#355) ────────────────────────────────────
+        # Runs before the BM25 boost so a nonsense query is never "boosted".
+        _gibberish = (
+            bool(code_hits)
+            and not doc_intent
+            and max((c.get("vector_score", 0.0) for c in code_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
+            and not _query_overlaps_hits(query, code_hits)
+        )
+        if _gibberish:
+            result = {
+                "query": query,
+                "status": "no_confident_match",
+                "token_count": 0,
+                "sections": [],
+                "truncated": False,
+                "best_score": round(best_score, 4),
+                "suggestion": (
+                    "no query word appears in any retrieved code; try a symbol name or "
+                    "different keywords, or fall back to grep."
+                ),
+            }
+            _autosave_context(result)
+            return result
 
         # ── BM25 boost: re-rank when FAISS confidence is in the low-confidence gap ──
         # When best_score is in the 0.20–0.35 range, always attempt a BM25 re-rank

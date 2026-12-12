@@ -42,6 +42,10 @@ EVENTS_DIR = "events"
 EVENTS_FILE = "events.jsonl"
 MAX_BYTES = 5 * 1024 * 1024
 _LOCK_WAIT_SECS = 0.25
+#: record_session() runs at most three times per session (start, client known, end), never per tool call,
+#: and a row it drops is the only durable record of that session. 0.25 s lost rows when 8 processes started
+#: at once on a loaded CI runner, so it waits longer than emit() does.
+_SIDECAR_LOCK_WAIT_SECS = 2.0
 _SUMMARY_MAX = 200
 _LIST_MAX = 50          # nodes / edges / file lists per event: keeps one line well under PIPE_BUF-ish sizes
 _SUMMARY_FIELDS = ("args_summary", "result_summary")
@@ -328,7 +332,7 @@ def record_session(store_dir: str, session_id: str, **fields: Any) -> None:
         from filelock import FileLock, Timeout  # pylint: disable=import-outside-toplevel
         os.makedirs(events_dir(store_dir), exist_ok=True)
         try:
-            with FileLock(os.path.join(events_dir(store_dir), "events.lock"), timeout=_LOCK_WAIT_SECS):
+            with FileLock(os.path.join(events_dir(store_dir), "events.lock"), timeout=_SIDECAR_LOCK_WAIT_SECS):
                 rows = _load_sidecar(store_dir)
                 row = rows.setdefault(session_id, {"id": session_id})
                 row.update({k: v for k, v in fields.items() if v is not None})

@@ -25,6 +25,7 @@ import traceback
 logger = logging.getLogger(__name__)
 log = logger  # legacy alias — some handlers reference `log`
 
+from core.config.safe_read import StoreUnreadableError
 from core.config.atomic import atomic_json_dump, atomic_path
 from core.config.logging import setup_logging
 setup_logging()
@@ -117,6 +118,12 @@ def _log_error_to_file(exc: Exception, context: str = "") -> str:
 
 
 # ── command implementations (direct) ─────────────────────────────────────────
+
+def _exit_store_unreadable(exc: StoreUnreadableError) -> None:
+    """One-line error and exit 1 for a store that cannot be read; nothing was written."""
+    print(f"cognirepo: nothing was written. {exc}", file=sys.stderr)
+    sys.exit(1)
+
 
 def _direct_store(text, source, global_scope=False):
     """Call store_memory tool directly."""
@@ -5759,7 +5766,10 @@ def _main():
     # ── routable commands ─────────────────────────────────────────────────
     if True:
         if args.command == "store-memory":
-            _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
+            try:
+                _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
+            except StoreUnreadableError as exc:
+                _exit_store_unreadable(exc)
 
         elif args.command == "retrieve-memory":
             results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
@@ -5807,7 +5817,10 @@ def _main():
             except json.JSONDecodeError as exc:
                 print(f"--meta must be valid JSON: {exc}", file=sys.stderr)
                 sys.exit(1)
-            _print_results(_direct_log(args.event, meta))
+            try:
+                _print_results(_direct_log(args.event, meta))
+            except StoreUnreadableError as exc:
+                _exit_store_unreadable(exc)
 
         elif args.command == "history":
             _print_results(_direct_history(args.limit))

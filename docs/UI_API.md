@@ -411,7 +411,8 @@ need no extra writer and share its privacy switches. One session = one `cognirep
 * **Retention:** the *calls* of a session are whatever the event log still holds (live file plus one backup, ~10 MiB).
   The sessions themselves outlive that: `<store>/events/sessions.json` keeps the newest 200 sessions' start, client, pid and
   final `call_count`. It is written only when a session starts, learns its client, or ends — never per tool call — under
-  the events lock, and is merged with the log (the larger `call_count` wins). A session that was killed has no final
+  the events lock (waiting up to 2 s for it, not the 0.25 s an event waits, so a busy lock does not lose a session row),
+  and is merged with the log (the larger `call_count` wins). A session that was killed has no final
   count, so after rotation its `call_count` is whatever the log still shows. Nothing is written with
   `COGNIREPO_EVENTS=0`. With `COGNIREPO_EVENTS_METADATA_ONLY=1` the `args_summary`/`result_summary` fields are absent.
 
