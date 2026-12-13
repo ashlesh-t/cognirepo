@@ -11,11 +11,12 @@ scripts/community_triage.py — welcome / claim replies for issues and PRs.
 Three entry points. Only `claim` reads a GitHub Actions event payload:
 
     community_triage.py claim   # issue_comment       -> .github/workflows/issue-claim.yml
-    community_triage.py pr      # every 15 minutes    -> .github/workflows/pr-welcome.yml
+    community_triage.py pr      # CI run on a PR      -> .github/workflows/pr-welcome.yml
     community_triage.py expire  # daily               -> .github/workflows/claim-expiry.yml
 
 `pr` is a sweep, not a `pull_request_target` handler: GitHub blocks that trigger by default in
-public repositories, and a fork PR's `pull_request` token cannot comment.
+public repositories, and a fork PR's `pull_request` token cannot comment. It runs when CI starts or
+finishes on a PR (`workflow_run`), with a schedule as a backup, and reads nothing from the trigger.
 
 Safety properties (do not weaken):
   * Never checks out, imports or executes anything from a PR. It only reads the event
@@ -420,8 +421,8 @@ def run_expire(repo: str, now: dt.datetime | None = None) -> list[str]:
 # ── PR flow ──────────────────────────────────────────────────────────────────
 # GitHub blocks `pull_request_target` by default in public repositories (since 2026-12-02: every
 # run ended in startup_failure), and a fork PR's `pull_request` token cannot comment. So PRs are
-# welcomed by a scheduled sweep that runs from the default branch and reads open PRs from the REST
-# API. It never sees PR code, and the markers make it safe to run as often as the schedule fires.
+# welcomed by a sweep that runs from the default branch and reads open PRs from the REST API. It
+# never sees PR code, and the markers make it safe to run as often as it is triggered.
 
 def welcome_pr(pr: dict, repo: str) -> str:
     """Thank one PR and, when its linked issue is not the author's, tell the issue. Idempotent."""

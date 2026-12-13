@@ -1,10 +1,16 @@
 name: PR welcome
 
-# Runs from the DEFAULT branch (main): scheduled workflows do not run from other branches.
+# Runs from the DEFAULT branch (main), whatever triggered it.
 # Not `pull_request_target`: GitHub blocks that trigger by default in public repositories
 # (every run ended in startup_failure), and a fork PR's `pull_request` token cannot comment.
-# The sweep reads open PRs from the REST API and never checks out, builds or runs PR code.
+# Instead the sweep runs when CI starts or finishes on a PR (`workflow_run`, the fast path), with
+# a schedule as a backup: GitHub runs this repo's schedules hours late. The sweep reads open PRs
+# from the REST API. It never checks out, builds or runs PR code, downloads no artifacts and
+# reads nothing from the triggering run.
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [requested, completed]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -21,6 +27,8 @@ concurrency:
 
 jobs:
   welcome:
+    # CI also runs on pushes; only a PR's CI run means there may be a PR to welcome.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

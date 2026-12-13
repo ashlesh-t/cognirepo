@@ -9,7 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 ## [Unreleased]
 
 ### Fixed
-- **The PR welcome bot posts again.** GitHub now blocks `pull_request_target` by default in public repositories, so every `pr-welcome.yml` run since it was added ended in `startup_failure` and no PR was acknowledged. The workflow is now a 15-minute scheduled sweep (`scripts/community_triage.py pr`) that reads open PRs from the REST API, still never touching PR code. It skips PRs opened more than 48 hours ago and any PR a maintainer has already answered. When the PR author is not assigned to the linked issue, the issue notice asks them to `/claim` it, since GitHub only assigns people who commented on the issue.
+- **The PR welcome bot posts again.** GitHub now blocks `pull_request_target` by default in public repositories, so every `pr-welcome.yml` run since it was added ended in `startup_failure` and no PR was acknowledged. The workflow is now a sweep (`scripts/community_triage.py pr`) that runs when CI starts or finishes on a PR (`workflow_run`), with a 15-minute schedule as a backup, and reads open PRs from the REST API, still never touching PR code. It skips PRs opened more than 48 hours ago and any PR a maintainer has already answered. When the PR author is not assigned to the linked issue, the issue notice asks them to `/claim` it, since GitHub only assigns people who commented on the issue.
 - **`/claim` from the author of the open PR now assigns them.** Before, someone who opened a PR and then claimed its issue was told "there's already an open PR" — their own. Others are still declined while a PR is open.
 
 ### Security
