@@ -247,6 +247,21 @@ class TestSidecar:
         ids = {r["id"] for r in events.list_sessions(store)}
         assert ids == {f"p{i}" for i in range(8)}
 
+    def test_a_lock_held_longer_than_an_event_would_wait_does_not_drop_the_row(self, store):
+        """The 0.25 s event wait dropped session rows under CI load. The sidecar waits longer."""
+        os.makedirs(events.events_dir(store), exist_ok=True)
+        lock = os.path.join(events.events_dir(store), "events.lock")
+        holder = subprocess.Popen(  # pylint: disable=consider-using-with
+            [sys.executable, "-c", "import sys, time; from filelock import FileLock\n"
+             "with FileLock(sys.argv[1]):\n    print('held', flush=True); time.sleep(0.8)", lock],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "held"
+            events.record_session(store, "late", client="c")
+        finally:
+            holder.wait(timeout=10)
+        assert [r["id"] for r in events.list_sessions(store)] == ["late"]
+
     def test_corrupt_sidecar_is_ignored(self, store):
         os.makedirs(events.events_dir(store), exist_ok=True)
         open(os.path.join(events.events_dir(store), "sessions.json"), "w", encoding="utf-8").write("{nope")

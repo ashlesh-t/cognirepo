@@ -223,8 +223,28 @@ class TestKotlinIndexing:
         names = {s["name"] for s in fresh_indexer.index_file("Color.kt", str(src))["symbols"]}
         assert {"Color", "hex", "After", "later", "topLevel"} <= names
 
-    def test_enum_entries_with_bodies_drop_the_rest_of_the_file(self, fresh_indexer, tmp_path, monkeypatch):
-        """Known tree-sitter-kotlin 1.1.0 limit, documented in docs/LANGUAGES.md. When a grammar
+    def test_enum_entries_with_multiline_bodies_are_indexed(self, fresh_indexer, tmp_path, monkeypatch):
+        """Entry bodies spread over several lines parse fine: the enum, its members and every
+        declaration after it are indexed (only the one-line form below still fails)."""
+        monkeypatch.chdir(tmp_path)
+        src = _write(tmp_path, "Op.kt", """\
+            enum class Op {
+                ADD {
+                    override fun f(a: Int) = a
+                },
+                SUB {
+                    override fun f(a: Int) = -a
+                };
+                abstract fun f(a: Int): Int
+            }
+            class After { fun later() { go() } }
+            fun topLevel() { run() }
+        """)
+        names = {s["name"] for s in fresh_indexer.index_file("Op.kt", str(src))["symbols"]}
+        assert {"Op", "f", "After", "later", "topLevel"} <= names
+
+    def test_enum_entries_with_one_line_bodies_drop_the_rest_of_the_file(self, fresh_indexer, tmp_path, monkeypatch):
+        """Known tree-sitter-kotlin 1.1.0 limit (one-line entry bodies), documented in docs/LANGUAGES.md. When a grammar
         upgrade fixes it this test starts failing: flip the last assert and drop the docs note."""
         monkeypatch.chdir(tmp_path)
         src = _write(tmp_path, "Op.kt", """\

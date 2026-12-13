@@ -97,12 +97,12 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
   are indexed deliberately — they are Kotlin code and their helper functions are real symbols,
   though they count towards the Kotlin file total.
   Known limits (tree-sitter-kotlin 1.1.0):
-  - **Enum classes whose entries have bodies** (`ADD { override fun f() … }`) make the grammar
-    fail to parse that region: the enum **and every declaration after it in the same file** are
-    not indexed. Plain enums, enums with constructor arguments, and enums with members after `;`
-    are fine. (A one-line `enum class E { A, B; fun d() = x() }` directly followed by another
-    declaration does the same, but that form is rare.) Files with parse errors are reported at
-    debug level as `[parse-errors] <path>`.
+  - **Enum entries whose body is written on one line** (`ADD { override fun f() = 1 },`) make the
+    grammar fail to parse that region: the enum **and every declaration after it in the same
+    file** are not indexed. The same entry bodies spread over several lines (`{`, members, `}`
+    each on their own lines) are indexed correctly, as are plain enums, enums with constructor
+    arguments, enums with members after `;`, and a one-line `enum class E { A, B; fun d() = x() }`.
+    Files with parse errors are reported at debug level as `[parse-errors] <path>`.
   - Explicit type-argument calls (`foo<Int>(1)`) are parsed as comparisons, so those calls are
     missed.
   - Calls inside property getters/setters and property initialisers are not attributed to any

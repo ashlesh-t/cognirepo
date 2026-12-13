@@ -737,15 +737,8 @@ def _handles_store_busy(fn):
 @mcp.tool()
 def store_memory(text: str, source: str = "", repo_path: str | None = None) -> dict:
     """
-    Store a semantic memory with an optional source label.
-
-    The response includes a ``conflicts`` list — existing learnings with high
-    word-overlap to the new text.  A non-empty list means a potentially
-    contradictory memory already exists; use ``supersede_learning`` to replace
-    it rather than letting both co-exist.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Store a semantic memory. A non-empty `conflicts` list means a similar memory exists:
+    replace it with supersede_learning.
     """
     with _repo_ctx(repo_path):
         result = _traced("store_memory", _store_memory, text, source)
@@ -774,14 +767,7 @@ def supersede_learning(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Deprecate an existing memory (by ID from store_memory conflicts list) and
-    replace it with corrected text.  Use when store_memory returns a conflict
-    that contains incorrect or outdated information.
-
-    old_id is the ChromaDB document ID returned in the conflicts list.
-    Returns: {found_old: bool, new_id: str}
-
-    repo_path: optional absolute path to the target repository.
+    Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
     with _repo_ctx(repo_path):
         # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
@@ -818,11 +804,7 @@ def supersede_learning(
 @mcp.tool()
 def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Retrieve the top-k memories most similar to the query.
-    If include_org=True, also queries sibling repositories in the same organization.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Top-k memories most similar to the query. include_org also queries sibling repos.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)
@@ -852,12 +834,7 @@ def record_decision(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an architectural decision, bug fix rationale, or 'why we did X'.
-    Stored in episodic memory — retrievable via episodic_search in future sessions.
-    Call when a non-obvious architectural decision is made, a bug root-cause is
-    understood, or the user says to 'remember' something.
-    Do NOT call for routine changes — only decisions where WHY is non-obvious.
-    Returns: {stored: True, searchable_via: 'episodic_search'}
+    Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
     with _repo_ctx(repo_path):
         log_event(
@@ -875,12 +852,7 @@ def record_decision(
 @mcp.tool()
 def org_search(query: str, top_k: int = 5) -> list:
     """
-    FALLBACK ONLY — use org_wide_search first.
-    Text-match search across org repos when org_wide_search returns nothing.
-    Do NOT call as primary cross-repo search — org_wide_search has broader coverage.
-
-    Use when: org_wide_search returned 0 results, or the index is sparse.
-    Returns a list of results annotated with source repository.
+    FALLBACK: use org_wide_search first; this text-matches org repos when that returns nothing.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -890,17 +862,8 @@ def org_search(query: str, top_k: int = 5) -> list:
 @mcp.tool()
 def org_wide_search(query: str, top_k: int = 5) -> dict:
     """
-    PRIMARY tool for cross-repo queries. Searches memories across ALL registered repos.
-    Use this by default when a query spans multiple services or the answer may live
-    in any repo.  Prefer this over org_search (legacy fallback).
-
-    Use cross_repo_search when you need explicit scope control (project vs org).
-    Use org_search only as a fallback when this returns empty.
-
-    Returns {results, count, repos_searched, repos_skipped} — check repos_skipped
-    if an expected service is missing from results.
-
-    Claude: use this as the default cross-repo search.
+    Default cross-repo search across ALL registered repos. Check repos_skipped in the
+    result if a service is missing. Fallback: org_search.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -916,19 +879,7 @@ def org_wide_search(query: str, top_k: int = 5) -> dict:
 @mcp.tool()
 def cross_repo_search(query: str, scope: str = "project", top_k: int = 5) -> dict:
     """
-    Search knowledge from sibling repositories.
-
-    scope="project" — only repos in same project (recommended, high relevance).
-    scope="org"     — all repos in organization (broader, use sparingly).
-
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty results if no sibling repos are registered.
-
-    Claude: call this when:
-    - lookup_symbol returned empty and the symbol may live in a sibling repo
-    - The architecture question spans multiple services in the same project
-    - User asks "how does X work across the system" or "what does repo Y do"
-    - Importing from a sibling repo and need context on its internals
+    Search sibling repos' memories. scope: "project" (default) or "org" (broad, use sparingly).
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -995,16 +946,7 @@ def list_org_context() -> dict:
 @mcp.tool()
 def org_dependencies(depth: int = 2) -> dict:
     """
-    Return the bidirectional inter-repo dependency graph for the current organization.
-
-    Shows which services this repo depends on (dependencies) and which services
-    depend on this repo (dependents), up to `depth` hops. Edge kinds:
-      IMPORTS    — manifest-declared package dependency (auto-detected)
-      CALLS_API  — HTTP client calls to another service's endpoint
-      SHARES_SCHEMA — shared models/proto repo
-
-    Claude: call this when the user asks about service dependencies,
-    "what depends on X", or when investigating cross-service call chains.
+    Inter-repo dependency graph (dependencies and dependents) up to `depth` hops.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
@@ -1068,17 +1010,8 @@ def link_repos(
     api_base_url: str = "",
 ) -> dict:
     """
-    Record a dependency relationship between two repos in the org graph.
-    Call this when you discover that one repo imports from or calls another.
-
-    relationship: 'imports' | 'calls_api' | 'shares_schema' | 'discovered' | 'child_of'
-    src_repo / dst_repo: absolute filesystem paths to the repos.
-    service_type: optional — 'rest_api', 'grpc', 'worker', 'frontend', 'library'
-    port: optional — port number the destination service listens on
-    api_base_url: optional — base URL/path prefix for the destination's API
-
-    Do NOT call for repos not yet registered via cognirepo init.
-    Returns: {linked: True, edge: {src, dst, kind}}
+    Record a dependency between two repos in the org graph. Call when you find that one repo imports or calls another. Only for repos registered via cognirepo init.
+    relationship: imports | calls_api | shares_schema | discovered | child_of src_repo, dst_repo: absolute paths. service_type (optional): rest_api | grpc | worker | frontend | library.
     """
     from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
     kind_map = {
@@ -1161,19 +1094,8 @@ def cross_repo_traverse(
     depth: int = 2,
 ) -> dict:
     """
-    Traverse the org dependency graph from a repo or symbol to find cross-service
-    relationships.
-
-    direction="dependencies" — what does this repo depend on?
-    direction="dependents"   — which services depend on this repo?
-    direction="both"         — return both directions (default)
-
-    If symbol is provided, also reports where that symbol exists in each traversed repo.
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty if no sibling repos are registered.
-
-    Claude: use this when the user asks "which services use X?",
-    "what does auth-service depend on?", or when tracing a bug across service boundaries.
+    Walk the org dependency graph from start_repo (or the repo owning `symbol`).
+    direction: "dependencies" | "dependents" | "both".
     """
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
 
@@ -1310,15 +1232,8 @@ def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
 @mcp.tool()
 def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Return all locations where a symbol is defined or called,
-    with file, line, and type.
-    A miss returns [{"hint": ...}] (no "file" key) saying what to do next.
-    If include_org=True, also searches sibling repositories in the same organization.
-    Do NOT call for broad concepts — only exact or near-exact symbol names.
-    For concept queries use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Where a symbol is defined or called. Exact names only; use semantic_search_code
+    for concepts.
     """
     with _repo_ctx(repo_path) as (_root, _, idx):
         if idx is None:
@@ -1381,20 +1296,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
 @mcp.tool()
 def search_token(word: str, repo_path: str | None = None) -> dict:
     """
-    Word-level reverse-index search.
-
-    Unlike lookup_symbol() which only matches defined symbol names,
-    search_token() finds any word that appears in symbol names,
-    docstrings, or inline comments across the indexed codebase.
-
-    Examples:
-      search_token("background")  → files containing 'background' in names/docs
-      search_token("validate")    → all functions whose docs mention validation
-      search_token("github")      → files where GitHub is referenced in comments
-
-    Returns a list of {file, line} dicts sorted by file path.
-
-    repo_path: optional absolute path to the target repository.
+    Word search across symbol names, docstrings and comments.
     """
     with _repo_ctx(repo_path) as (_root, _g, idx):
         if idx is None:
@@ -1496,15 +1398,8 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Return every caller of a function across the indexed repo.
-
-    First searches the call graph (AST-indexed edges).
-    If empty, falls back to string-literal grep for dynamic dispatch patterns
-    (APScheduler add_job, Django signals, Flask routes, Celery tasks, etc.).
-    Dynamic hits are labelled with found_via=dynamic_dispatch_fallback.
-    Do NOT call if you already know the callers. Expensive on large graphs.
-
-    repo_path: optional absolute path to the target repository.
+    Every caller of a function (call graph, then dynamic-dispatch grep fallback).
+    Expensive on large graphs.
     """
     with _repo_ctx(repo_path) as (repo_root, g, _idx):
         if g is None:
@@ -1693,19 +1588,8 @@ def find_symbol_path(
     to_repo: str = "",
 ) -> dict:
     """
-    Find the shortest call-graph path between two symbols, crossing service
-    boundaries via the org graph when needed.
-
-    Uses weighted Dijkstra (w=1.0→cost 1, w=0.75→1.3, w=0.5→2.0,
-    cross-service org edge→5) to prefer traversal through core entry-point
-    symbols over indirect paths.
-
-    from_symbol : Name of the source symbol.
-    to_symbol   : Name of the destination symbol.
-    from_repo   : Absolute path to source repo (auto-detected if omitted).
-    to_repo     : Absolute path to destination repo (auto-detected if omitted).
-
-    Returns {path, hops, crosses_services, services_traversed} or {error}.
+    Shortest call-graph path between two symbols, crossing services via the org graph.
+    from_repo / to_repo: absolute paths (auto-detected if omitted).
     """
     from data.graph.cross_service_path import find_symbol_path as _find_path  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer as _ASTIndexer  # pylint: disable=import-outside-toplevel
@@ -1824,12 +1708,7 @@ def episodic_search(
     repo_path: str | None = None,
 ) -> list:
     """
-    Return past episodic events matching a keyword query.
-
-    include_archived: also search events rotated out of the live store
-    (episodic_archive.json). Default False — live store only. Archived hits
-    are tagged {"archived": True}.
-    repo_path: optional absolute path to the target repository.
+    Past episodic events matching a keyword query. include_archived adds rotated-out events.
     """
     with _repo_ctx(repo_path):
         result = search_episodes(query, limit, include_archived)
@@ -1850,10 +1729,7 @@ def log_episode(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Log a structured episodic event to the episodic memory store.
-    Use to record what happened: bugs found, code explored, agent actions.
-    Retrievable via episodic_search in future sessions.
-    Do NOT use for architectural decisions — use record_decision instead.
+    Log an episodic event. For decisions use record_decision.
     """
     with _repo_ctx(repo_path):
         log_event(event=event, metadata=metadata or None)
@@ -1948,12 +1824,7 @@ def semantic_search_code(
     repo_path: str | None = None,
 ) -> list:
     """
-    Semantic vector search over indexed code symbols only (no episodic memory
-    mixed in).  Optionally filter by language: "python", "typescript", "go", etc.
-    Do NOT call for exact string matches — use search_token or grep instead.
-    Use for concepts and natural-language queries about what code does.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over code symbols. language filters. Not for exact strings; use search_token.
     """
     with _repo_ctx(repo_path):
         result = _traced("semantic_search_code", _semantic_search_code, query=query, top_k=top_k, language=language)
@@ -1965,11 +1836,7 @@ def semantic_search_code(
 @mcp.tool()
 def search_docs(query: str, top_k: int = 5, repo_path: str | None = None) -> dict:
     """
-    Search indexed documentation files (*.md, *.rst, *.txt) by semantic similarity.
-    Use for: README explanations, architecture docs, decision logs.
-    Do NOT use for code — use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over indexed docs (*.md, *.rst, *.txt). For code use semantic_search_code.
     """
     with _repo_ctx(repo_path):
         result = _traced("search_docs", _search_docs, query=query)
@@ -2000,11 +1867,7 @@ def dependency_graph(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Return import/dependency relationships for a module.
-    direction: "imports" | "imported_by" | "both".
-    depth: transitive traversal depth (1 = direct only).
-
-    repo_path: optional absolute path to the target repository.
+    Import relationships for a module. direction: "imports" | "imported_by" | "both".
     """
     with _repo_ctx(repo_path):
         result = _dependency_graph(module=module, direction=direction, depth=depth)
@@ -2034,16 +1897,8 @@ def explain_change(
 @mcp.tool()
 def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
     """
-    Before implementing a non-trivial instruction, check whether it contradicts a recorded
-    decision or a CLAUDE.md invariant (COGNIREPO-704). ALWAYS advisory — never blocks; a
-    human/agent still makes the final call. Fires only on an actual recorded contradiction
-    (a structured invariant match, or a decision match gated behind a reversal/replacement
-    cue in the instruction itself) — never a vibe or style preference, and never on an
-    ordinary request with no relevant precedent.
-
-    Returns: {"conflicts": [{"type": "invariant"|"decision", "citation": str,
-    "description": str, "suggested_alternative": str, ...}], "advisory": true}
-    `conflicts` is an explicit empty list (not omitted) when nothing was flagged.
+    Before a non-trivial change, check it against recorded decisions and CLAUDE.md
+    invariants. Advisory only. Returns {"conflicts": [...], "advisory": true}.
 
     repo_path: optional absolute path to the target repository.
     """
@@ -2088,15 +1943,10 @@ def context_pack(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Budget-pack the most relevant code + episodic context into a token-bounded
-    block ready for injection into the next prompt.  Call this BEFORE reading
-    any source file to avoid wasting tokens on raw file reads.
-    Returns at most max_tokens tokens. The budget must be positive (default 2000).
-    Do NOT call for known short files (< 50 lines) — use Read directly instead.
+    Pack relevant code and episodic context into at most max_tokens (positive).
+    Call BEFORE reading source files; skip for files under 50 lines.
 
-    file: optional relative path to scope retrieval to a single file.
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    file: relative path to scope retrieval. repo_path: absolute path of the target repo.
     """
     with _repo_ctx(repo_path) as (repo_root, _g, _idx):
         result = _traced(
@@ -2140,28 +1990,8 @@ def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
 @mcp.tool()
 def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     """
-    Single-call session bootstrap for AI agents.  Replaces the 4-call sequence
-    (get_session_brief → get_last_context → get_user_profile → get_error_patterns)
-    with one ~300-token payload.
-
-    Returns:
-      repo          — project name
-      architecture  — 600-char architecture summary
-      hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
-      last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary} from user profile (empty if tracking off)
-      mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
-      error_patterns — top 3 recurring errors with prevention hints
-      index_health  — {symbols, files, status}
-      recent_timeline — last 5 entries (past 7 days) merged across sessions,
-                        episodes, decisions, and errors — {ts, kind, summary, ref}
-                        each; see data/memory/timeline.py::merge() for the full
-                        query surface (since/include_archived/limit)
-
-    Claude: call this ONCE at session start instead of the 4 individual calls.
-    Use individual tools only when you need the full detail each provides.
-
-    repo_path: optional absolute path to the target repository.
+    One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path):
         # ── index health ──────────────────────────────────────────────────────
@@ -2343,19 +2173,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_last_context(repo_path: str | None = None) -> dict:
     """
-    Return the most recent context snapshot written by context_pack.
-
-    Call this at the START of a session to resume where the previous agent
-    left off. Returns: query, sections, token_count, generated_at, agent,
-    org_graph_summary. Returns {"status": "no_context"} if no snapshot exists.
-
-    Claude: call this automatically at session start when starting work on
-    a known project. It shows what the last agent was looking at, preventing
-    duplicate exploration and token waste.
-
-    Do NOT call on a fresh project that has never run context_pack.
-
-    repo_path: optional absolute path to the target repository.
+    Last context_pack snapshot, to resume the previous agent's work. Call at session start.
     """
     with _repo_ctx(repo_path):
         try:
@@ -2381,19 +2199,8 @@ def get_last_context(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_session_brief(repo_path: str | None = None) -> dict:
     """
-    Generate a session bootstrap brief for agent orientation.
-
-    Returns: architecture summary, entry points (most-called symbols),
-    recent decisions from learning store, hot symbols from behaviour tracker,
-    index health (symbol count, file count, last_indexed).
-
-    Claude: call this at the START of a session on an unfamiliar project,
-    or when resuming after a long break. Gives you the full project map in
-    one call — faster than reading files or running grep.
-
-    Do NOT call this repeatedly; call once at session start only.
-
-    repo_path: optional absolute path to the target repository.
+    Session orientation: architecture, entry points, decisions, hot symbols, index health.
+    Call once at session start.
     """
     with _repo_ctx(repo_path):
         from interface.tools.prime_session import prime_session  # pylint: disable=import-outside-toplevel
@@ -2403,16 +2210,8 @@ def get_session_brief(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     """
-    Generate/update the repo insights HTML report — a human-readable "what
-    happened in this repo" summary (timeline, decisions, challenges, branch/
-    commit activity, index health), sourced only from real stored records.
-
-    Returns a small pointer, NOT the report content: {status, path, sections,
-    updated_at}. Claude: surface the path/link in your reply — do not quote
-    or reconstruct the report body from this tool's output.
-
-    since: history window, e.g. "90d" (default).
-    repo_path: optional absolute path to the target repository.
+    Generate the repo insights HTML report. Returns a path: surface it, do not
+    reconstruct the report.
     """
     from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
     from intelligence.orchestrator.insights_collector import collect  # pylint: disable=import-outside-toplevel
@@ -2471,23 +2270,8 @@ def _maybe_add_caveman_suggestion(profile: dict, bt) -> None:
 @mcp.tool()
 def get_user_profile(repo_path: str | None = None) -> dict:
     """
-    Return the user's interaction style profile for Claude to adapt its responses.
-
-    Includes: depth preference, dominant question types, domain vocabulary,
-    code-focus percentage, framing hints, and a mood signal ({state, evidence,
-    suggested_adaptation} — neutral/empty on sparse data) Claude should apply.
-    Precedence: explicit user request > persona > framing_hints/mood.
-    If the user has opted into a persona (COGNIREPO-402, via record_user_preference),
-    the payload additionally carries active_persona + persona_behavior — absent
-    entirely when no persona is set (byte-identical to pre-402 output otherwise).
-    Caveman persona additionally carries output_contract (COGNIREPO-403) — served
-    ONLY when active. After sustained QUICK-tier query usage, the payload may also
-    carry a one-line, dismissible persona_suggestion nudging toward caveman — never
-    auto-enabled.
-
-    Call this at the start of a session to calibrate response style.
-
-    repo_path: optional absolute path to the target repository.
+    Return the user's interaction-style profile (depth, vocabulary, code focus, framing hints, mood) so you can adapt responses. Call at session start. Precedence: explicit user request > persona > framing_hints/mood. If a persona is set, the payload adds active_persona and persona_behavior (caveman also adds output_contract); follow them.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2510,36 +2294,12 @@ def record_user_preference(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Store an explicit user preference or query-rewrite correction.
+Store a durable user preference, query-rewrite correction or persona choice. Call when the user corrects your interpretation, states a repeated preference ("always show code first"), or clarifies what a query means in this codebase. Not for one-off answers.
 
-    **Standard preferences** (preference_key = any label):
-    Store as: record_user_preference("response_format", "code-first, then explanation")
-    Surfaced via get_user_profile()['explicit_preferences'].
-
-    **Query-rewrite corrections** (preference_key = "query_rewrite"):
-    Use when you asked for X but user says they actually meant Y.
-    Store the wrong phrasing as preference_value, intent in context:
-      record_user_preference("query_rewrite", "deploy model", context="user means: update the ML model weights in production, not software deploy")
-    Stored in query_rewrites list; agents apply these before retrieval so future
-    similar queries hit the right code even when phrasing is off.
-
-    **Persona selection** (preference_key = "persona", COGNIREPO-402):
-    Opt-in only — never enable a persona without the user explicitly asking.
-    Valid values: "mentor" (deeper retrieval + full explanations + links to history),
-    "pair" (default-equivalent, mood-aware phrasing), "caveman" (economy/telegraphic
-    output, see COGNIREPO-403). "none" clears a previously-set persona (COGNIREPO-400-D01)
-    — not a 4th persona. An unknown value is rejected, not stored — response
-    includes {"recorded": false, "error": "..."}. Surfaced via
-    get_user_profile()['active_persona'] / ['persona_behavior']. Precedence: explicit
-    user request > persona > framing_hints/mood (see CLAUDE.md).
-
-    Claude: call this when:
-    - User corrects your interpretation ("no, I meant X not Y")
-    - User expresses a repeated preference ("always show code first")
-    - User clarifies what a query actually means in this codebase
-
-    Do NOT call for one-off answers — only for durable preferences that should
-    persist across sessions.
+preference_key:
+- any label: a plain preference, e.g. ("response_format", "code-first"). Read back via get_user_profile.
+- "query_rewrite": preference_value = the wrong phrasing, context = what the user actually means.
+- "persona": only when the user explicitly asks. Values: mentor | pair | caveman | none (clears). Unknown values return {"recorded": false, "error": ...}.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2556,15 +2316,7 @@ def record_user_preference(
 @mcp.tool()
 def get_error_patterns(min_count: int = 1, repo_path: str | None = None) -> list:
     """
-    Return recurring error patterns with prevention hints to avoid repeating mistakes.
-
-    Each entry has: error_type, count, affected files, last_seen, prevention_hint,
-    and the most recent error message for context.
-
-    Use this to guide Claude away from solutions that have historically failed.
-
-    min_count: only return errors seen at least this many times (default 1).
-    repo_path: optional absolute path to the target repository.
+    Recurring errors with prevention hints. min_count: minimum occurrences.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2586,15 +2338,7 @@ def record_error(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an error Claude or the user encountered so future sessions can avoid it.
-
-    error_type: exception class name or short label (e.g. "TypeError", "build_failed").
-    message: error message text (truncated to 300 chars).
-    file_path: source file where the error occurred (optional).
-    query_context: the query or action that triggered the error (optional).
-    repo_path: optional absolute path to the target repository.
-
-    Returns: the prevention hint for this error type.
+    Record an error so future sessions avoid it. Returns a prevention hint.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
