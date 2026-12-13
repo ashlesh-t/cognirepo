@@ -1953,6 +1953,7 @@ def architecture_overview(scope: str = "root", repo_path: str | None = None) -> 
 
     repo_path: optional absolute path to the target repository.
     """
+    scope = (scope or "").strip() or "root"
     with _repo_ctx(repo_path):
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         summary_path = get_path("index/summaries.json")
@@ -2177,12 +2178,10 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     _entry[_k] = _nd[_k]
             # Check if this child has been indexed
             try:
-                from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
-                _ctok = _CTX_DIR.set(_gcdr(_cp))
-                try:
-                    _entry["indexed"] = os.path.exists(get_path("index/ast_index.json"))
-                finally:
-                    _CTX_DIR.reset(_ctok)
+                from core.config.paths import get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
+                _entry["indexed"] = os.path.exists(
+                    os.path.join(_gcdr(_cp), "index", "ast_index.json")
+                )
             except Exception:  # pylint: disable=broad-except
                 pass
             child_services.append(_entry)

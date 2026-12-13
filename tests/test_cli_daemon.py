@@ -12,8 +12,11 @@ Verifies that:
   and the process exits with code 2 (not an ImportError traceback)
 - fcntl import does not happen at module-level in cli/daemon.py
 """
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).parent.parent
 
@@ -43,6 +46,53 @@ def test_watch_is_not_refused_on_macos(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "argv", ["cognirepo", "watch", "--status", "--path", str(tmp_path)])
     main_mod.main()   # would raise SystemExit(2) if still gated
     assert "Daemon" in capsys.readouterr().out
+
+
+def test_watch_status_path_uses_repo_when_called_from_elsewhere(monkeypatch, tmp_path, capsys):
+    """--path must select the repo's local store, not the caller's current directory."""
+    monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".cognirepo").mkdir()
+    (repo / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "watch", "--status", "--path", str(repo)])
+
+    import interface.cli.main as main_mod
+    main_mod.main()
+
+    assert "Daemon     : not running" in capsys.readouterr().out
+
+
+def test_watch_status_rejects_nonexistent_path(monkeypatch, tmp_path, capsys):
+    """A missing --path must fail before attempting to inspect watcher state."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "watch", "--status", "--path",
+                                       str(tmp_path / "missing")])
+
+    import interface.cli.main as main_mod
+    with pytest.raises(SystemExit) as exc_info:
+        main_mod.main()
+
+    assert exc_info.value.code == 1
+    assert "watch: not a directory" in capsys.readouterr().err
+
+
+def test_watch_path_preserves_relative_cognirepo_dir(monkeypatch, tmp_path, capsys):
+    """A relative COGNIREPO_DIR stays relative to the caller after --path chdir."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".cognirepo").mkdir()
+    (repo / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COGNIREPO_DIR", ".store")
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "watch", "--status", "--path", str(repo)])
+
+    import interface.cli.main as main_mod
+    main_mod.main()
+
+    assert os.path.abspath(os.environ["COGNIREPO_DIR"]) == str(tmp_path / ".store")
+    assert "Daemon     : not running" in capsys.readouterr().out
 
 
 class TestRunWatcherWithCrashGuardKeyboardInterrupt:
