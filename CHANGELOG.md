@@ -12,6 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - **Issue claims now lapse after 7 days without a PR.** A daily workflow (`claim-expiry.yml`, `scripts/community_triage.py expire`) unassigns issues that the claim bot assigned and that no open PR links to, puts `help wanted` back and posts one notice. Assignments a maintainer made by hand are left alone. The claim welcome and `CONTRIBUTING.md` now lead with `/claim` and ask contributors to open a draft PR when they start. There is no limit on concurrent claims.
 
 ### Security
+- **The optional `gpu` extra now pins `sentence-transformers==5.6.0`** (was 5.3.0) for CVE-2026-68770, where loading a model from a local path ran its custom Python even with `trust_remote_code=False`. Default installs are unaffected: CogniRepo embeds with fastembed/ONNX and never imports `sentence-transformers`.
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 
 ### Fixed
