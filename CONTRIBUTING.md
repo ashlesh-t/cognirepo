@@ -43,7 +43,8 @@ criteria, and links the relevant `DEVELOPER_GUIDE.md` recipe. Common categories:
 ## Claiming an issue
 
 Comment `/claim` on the issue you want. If nobody holds it and no open PR already links to it, a bot
-assigns it to you and replies within a few minutes. If it is taken, the bot tells you who has it. Claims
+assigns it to you and replies within a few minutes. A PR you opened yourself does not count against you:
+if you opened the PR first, `/claim` assigns the issue to you. If it is taken, the bot tells you who has it. Claims
 go to the earliest comment, and the bot replies to you once per issue. There is no limit on how many
 issues you can claim; please claim what you will actually work on. For anything else, ask on the issue and
 a maintainer will answer.
@@ -56,9 +57,9 @@ a maintainer will answer.
 - **Maintainers decide.** A maintainer may decline or reassign a claim, for example when a comment looks
   automated or templated. Assignments a maintainer made by hand are never released automatically.
 
-When you open a PR, add `Fixes #N` to the description so it links to the issue. The bot posts
-a short acknowledgement, then a maintainer reviews it and gives the
-final verdict. The logic lives in `scripts/community_triage.py` (workflows: `issue-claim.yml`,
+When you open a PR, add `Fixes #N` to the description so it links to the issue. Once CI starts on
+your PR, the bot posts a short acknowledgement (for a first-time contributor, after a maintainer
+approves the CI run), then a maintainer reviews it and gives the final verdict. The logic lives in `scripts/community_triage.py` (workflows: `issue-claim.yml`,
 `pr-welcome.yml`, `claim-expiry.yml`).
 
 ## Before opening a PR

@@ -4,7 +4,7 @@
 # This file is part of CogniRepo — https://github.com/ashlesh-t/cognirepo
 # Licensed under MIT. See LICENSE file in repository root.
 
-"""tests/test_community_triage.py — claim detection, decisions and both flows (fake GitHub)."""
+"""tests/test_community_triage.py — claim detection and decisions, claim flow, PR sweep, expiry."""
 import importlib.util
 import pathlib
 
@@ -77,6 +77,10 @@ def test_decide_claim():
     assert d("b", [], 5, "b", False) == ("declined_pr", {"pr": 5})
     assert d("a", ["a"], None, "a", False)[0] == "quiet"
     assert d("a", [], None, "a", True)[0] == "quiet"
+    # The commenter's own open PR is a reason to assign them, not to decline them.
+    assert d("b", [], 5, None, False, own_pr=5) == ("accept", {"pr": 5})
+    assert d("b", [], 5, "a", False, own_pr=5) == ("accept", {"pr": 5})
+    assert d("b", ["a"], 5, None, False, own_pr=5) == ("declined_assigned", {"assignee": "a"})
 
 
 class FakeGitHub:
@@ -95,10 +99,10 @@ class FakeGitHub:
         if ep.endswith("/assignees"):
             self.assigned.append(payload["assignees"][0])
             return {"assignees": [{"login": payload["assignees"][0]}]}
+        if "/pulls" in ep:
+            return [self.pulls] if "--paginate" in args else self.pulls
         if "--paginate" in args:
             return [self.comments]
-        if "/pulls" in ep:
-            return self.pulls
         n = int(ep.rsplit("/", 1)[-1])
         return self.extra_issues.get(n, self.issue)
 
@@ -158,10 +162,34 @@ def test_race_earliest_claim_wins(monkeypatch):
 
 def test_declined_when_open_pr_exists(monkeypatch):
     ev = _claim_event()
-    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [ev["comment"]],
-                                          pulls=[{"number": 40, "body": "Fixes #3"}]))
+    pulls = [{"number": 40, "body": "Fixes #3", "user": {"login": "bob"}}]
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [ev["comment"]], pulls=pulls))
     assert ct.run_claim(ev, REPO, 0) == "posted: declined_pr"
     assert "#40" in gh.posted[0][1]
+
+
+def test_pr_author_claiming_their_own_issue_is_assigned(monkeypatch):
+    ev = _claim_event()
+    pulls = [{"number": 40, "body": "Fixes #3", "user": {"login": "bob"}},
+             {"number": 41, "body": "Fixes #3", "user": {"login": "alice"}}]
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [ev["comment"]],
+                                          pulls=pulls))
+    assert ct.run_claim(ev, REPO, 0) == "posted: accept"
+    assert gh.assigned == ["alice"]
+    body = gh.posted[0][1]
+    assert "#41" in body and "already open PR" not in body and "draft PR" not in body
+    assert "cognirepo-triage:claim-accepted:alice" in body
+
+
+def test_pr_author_told_pr_exists_earlier_is_assigned_on_reclaim(monkeypatch):
+    # Seen on GitHub: someone opened a PR, then claimed the issue, and was told a PR already exists.
+    old = _comment(10, "alice", "/claim", "2026-12-07T09:00:00Z")
+    ev = _claim_event(cid=20, at="2026-12-07T12:00:00Z")
+    comments = [old, _bot_reply("declined", "alice"), ev["comment"]]
+    pulls = [{"number": 41, "body": "Fixes #3", "user": {"login": "alice"}}]
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, comments, pulls=pulls))
+    assert ct.run_claim(ev, REPO, 0) == "posted: accept"
+    assert gh.assigned == ["alice"] and "#41" in gh.posted[0][1]
 
 
 def test_maintainer_reply_during_delay_keeps_bot_quiet(monkeypatch):
@@ -186,41 +214,86 @@ def test_no_double_post_and_skips(monkeypatch):
     assert ct.run_claim(ev, REPO, 0) == "skip: not an eligible comment"
 
 
-def _pr_event(author="alice", body="Fixes #3", base="development"):
-    return {"action": "opened", "pull_request": {
-        "number": 50, "body": body, "user": {"login": author, "type": "User"},
-        "author_association": "NONE", "base": {"ref": base}}}
+SWEEP_NOW = ct.dt.datetime(2026, 12, 13, 4, 0, tzinfo=ct.dt.timezone.utc)
+
+
+def _pr(author="alice", body="Fixes #3", base="development", number=50,
+        created="2026-12-13T03:00:00Z", assoc="NONE", user_type="User"):
+    return {"number": number, "body": body, "user": {"login": author, "type": user_type},
+            "author_association": assoc, "base": {"ref": base}, "created_at": created}
 
 
 def test_pr_by_claimant(monkeypatch):
     issue = {"state": "open", "assignees": [{"login": "alice"}]}
     gh = _install(monkeypatch, FakeGitHub(issue, []))
-    assert ct.run_pr(_pr_event(), REPO, 0) == "posted: pr thanks (author had claimed)"
+    assert ct.welcome_pr(_pr(), REPO) == "posted: pr thanks (author had claimed)"
     assert len(gh.posted) == 1 and gh.posted[0][0] == 50 and "manually" in gh.posted[0][1]
 
 
 def test_pr_without_claim_notifies_issue(monkeypatch):
     issue = {"state": "open", "assignees": [{"login": "carol"}]}
     gh = _install(monkeypatch, FakeGitHub(issue, []))
-    assert ct.run_pr(_pr_event(), REPO, 0) == "posted: pr thanks + issue notice"
+    assert ct.welcome_pr(_pr(), REPO) == "posted: pr thanks + issue notice"
     assert [n for n, _ in gh.posted] == [50, 3]
-    assert "#50" in gh.posted[1][1] and "@carol" in gh.posted[1][1]
+    notice = gh.posted[1][1]
+    assert "#50" in notice and "@carol" in notice and "/claim" not in notice
+
+
+def test_pr_notice_asks_an_unassigned_author_to_claim(monkeypatch):
+    # GitHub only assigns people who commented on the issue, so the author is asked to claim it.
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, []))
+    assert ct.welcome_pr(_pr(), REPO) == "posted: pr thanks + issue notice"
+    notice = gh.posted[1][1]
+    assert "@alice, comment `/claim` here" in notice
 
 
 def test_pr_no_issue_and_wrong_base(monkeypatch):
     gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, []))
-    assert ct.run_pr(_pr_event(body="misc", base="main"), REPO, 0) == "posted: pr thanks (no issue)"
+    assert ct.welcome_pr(_pr(body="misc", base="main"), REPO) == "posted: pr thanks (no issue)"
     text = gh.posted[0][1]
     assert "couldn't find a linked issue" in text and "targets `main`" in text
 
 
-def test_pr_skips_maintainer_and_bots(monkeypatch):
-    gh = _install(monkeypatch, FakeGitHub({}, []))
-    ev = _pr_event()
-    ev["pull_request"]["author_association"] = "OWNER"
-    assert ct.run_pr(ev, REPO, 0).startswith("skip") and not gh.posted
-    ev = _pr_event(author="dependabot[bot]")
-    assert ct.run_pr(ev, REPO, 0).startswith("skip")
+def test_pr_already_answered_by_a_maintainer_is_left_alone(monkeypatch):
+    owner = _comment(12, "me", "Thanks for the PR, will review", "2026-12-13T03:10:00Z",
+                     assoc="OWNER")
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [owner]))
+    assert ct.welcome_pr(_pr(), REPO) == "skip: maintainer replied" and not gh.posted
+
+
+def test_sweep_welcomes_only_recent_contributor_prs(monkeypatch):
+    pulls = [_pr(number=50),
+             _pr(author="me", number=51, assoc="OWNER"),
+             _pr(author="dependabot[bot]", number=52, user_type="Bot"),
+             _pr(number=53, created="2026-12-10T03:00:00Z")]
+    claimed = {"state": "open", "assignees": [{"login": "alice"}]}
+    gh = _install(monkeypatch, FakeGitHub(claimed, [], pulls=pulls))
+    assert ct.run_pr_sweep(REPO, SWEEP_NOW) == ["#50: posted: pr thanks (author had claimed)"]
+    assert [n for n, _ in gh.posted] == [50]
+
+
+def test_sweep_does_not_repost(monkeypatch):
+    done = _comment(99, "github-actions[bot]", "<!-- cognirepo-triage:pr:50 -->",
+                    "2026-12-13T03:05:00Z")
+    done["user"]["type"] = "Bot"
+    gh = _install(monkeypatch, FakeGitHub({"state": "open", "assignees": []}, [done],
+                                          pulls=[_pr()]))
+    assert ct.run_pr_sweep(REPO, SWEEP_NOW) == ["#50: skip: already replied"] and not gh.posted
+
+
+def test_sweep_keeps_going_after_one_pr_fails(monkeypatch):
+    gh = FakeGitHub({"state": "open", "assignees": [{"login": "alice"}]}, [],
+                    pulls=[_pr(number=60), _pr(number=61)])
+
+    def flaky(args, payload=None):
+        if args[0].endswith("/60/comments") and payload is None:
+            raise RuntimeError("boom")
+        return gh(args, payload)
+
+    monkeypatch.setattr(ct, "gh_api", flaky)
+    out = ct.run_pr_sweep(REPO, SWEEP_NOW)
+    assert out[0].startswith("#60: error:")
+    assert out[1] == "#61: posted: pr thanks (author had claimed)"
 
 
 def _run_with(monkeypatch, ev, comments, assignees=()):
