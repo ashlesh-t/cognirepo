@@ -18,7 +18,7 @@ import shlex
 import threading
 import time
 from functools import wraps
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer as FastMCP
 
 from core.config.logging import setup_logging, new_trace_id
 from core.config.version import __version__ as _APP_VERSION
