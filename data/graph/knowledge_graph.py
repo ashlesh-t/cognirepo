@@ -1272,15 +1272,19 @@ class KnowledgeGraph:
             entry["node_id"] = n
             nodes.append(entry)
 
-        # Order edges by the canonical rank of their endpoints, so the start
-        # node's own edges are kept first when max_edges trims the list.
+        # Direction-agnostic, as in #404: an edge sorts by how close its
+        # endpoints are to the start node, so the start node's own edges are
+        # kept first whichever way they point. (min, max, u, v) is a strict
+        # total order — ranks are unique — so the result never depends on the
+        # query order (#467).
         candidates = [
             (u, v, d)
             for u, v, d in self.G.edges(ordered, data=True)
             if v in rank
         ]
         candidates.sort(
-            key=lambda e: (rank[e[0]], rank[e[1]], e[2].get("rel", "?"))
+            key=lambda e: (min(rank[e[0]], rank[e[1]]),
+                           max(rank[e[0]], rank[e[1]]), e[0], e[1])
         )
         edges = []
         for u, v, d in candidates:

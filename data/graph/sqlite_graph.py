@@ -1010,7 +1010,10 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             data["node_id"] = node
             nodes.append(data)
 
-        candidates: list[tuple[str, str, dict]] = []
+        # Keep the raw rows (rel is already a column) and build edge dicts only
+        # for the edges that survive the max_edges trim, so a dense
+        # neighbourhood does not JSON-parse attrs it will drop.
+        candidates: list[tuple[str, str, str | None, float | None, str]] = []
         for i in range(0, len(ordered), _CHUNK):
             chunk = ordered[i:i + _CHUNK]
             for u, v, rel, weight, edge_attrs in self._all(
@@ -1018,16 +1021,22 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
                     f"WHERE src IN ({','.join('?' * len(chunk))})", chunk):
                 if v not in rank:
                     continue
-                data = self._edge_dict(rel, weight, edge_attrs)
-                candidates.append((u, v, data))
+                candidates.append((u, v, rel, weight, edge_attrs))
+        # Direction-agnostic, as in #404: an edge sorts by how close its
+        # endpoints are to the start node, so the start node's own edges are
+        # kept first whichever way they point. (min, max, u, v) is a strict
+        # total order — ranks are unique — so the result never depends on the
+        # query order (#467).
         candidates.sort(
-            key=lambda e: (rank[e[0]], rank[e[1]], e[2].get("rel", "?"))
+            key=lambda e: (min(rank[e[0]], rank[e[1]]),
+                           max(rank[e[0]], rank[e[1]]), e[0], e[1])
         )
         edges: list[dict] = []
-        for u, v, data in candidates:
+        for u, v, rel, weight, edge_attrs in candidates:
             if len(edges) >= max_edges:
                 truncated = True
                 break
+            data = self._edge_dict(rel, weight, edge_attrs)
             edge: dict = {"src": u, "dst": v, "rel": data.get("rel", "?"), "weight": data.get("weight", 1.0)}
             if "purpose" in data:
                 edge["purpose"] = data["purpose"]

@@ -190,6 +190,86 @@ class TestConformance:
         assert results["networkx"]["truncated"] is True
         assert len(results["networkx"]["nodes"]) == 8
 
+    def test_truncated_subgraph_keeps_the_same_edges_on_both_backends(self, use, tmp_path):
+        """#467: Edge trimming must not follow backend iteration order and
+        must keep edges incident to the start node first, no matter which way they point
+        (#404). The incoming edge c->center sorts at (0, 2) — level with the start
+        node's outgoing edges — and must outrank a->c at (1, 2); a
+        direction-sensitive key (rank[src], rank[dst]) puts it at (2, 0), behind
+        a->c, and drops it."""
+        def fixture_edges():
+            return [("center", "a", EdgeType.CALLS),
+                    ("center", "c", EdgeType.CALLS),
+                    ("a", "c", EdgeType.CALLS),
+                    ("c", "center", EdgeType.CALLS)]
+
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            edges = fixture_edges()
+            g = KnowledgeGraph()
+            node_ids = {"center"} | {s for s, _, _ in edges} | {d for _, d, _ in edges}
+            for nid in sorted(node_ids):
+                g.add_node(nid, NodeType.FUNCTION)
+            # Same graph, different insertion order on purpose (see the node test).
+            for src, dst, rel in (edges if name == "networkx" else reversed(edges)):
+                g.add_edge(src, dst, rel)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()          # what another process (or graph migrate) reads
+            sub = g.subgraph_around("center", radius=2, max_nodes=200, max_edges=3)
+            results[name] = {
+                "edges": [(e["src"], e["dst"]) for e in sub["edges"]],
+                "truncated": sub["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        assert results["networkx"]["truncated"] is True
+        # Every kept edge is incident to the start node: the incoming c->center
+        # survives. A direction-sensitive key would keep a->c instead.
+        assert results["networkx"]["edges"] == [
+            ("center", "a"), ("c", "center"), ("center", "c"),
+        ]
+
+    def test_hub_nodes_are_pruned_identically_on_both_backends(self, use, tmp_path):
+        """#467: The hub-degree filter must drop the same nodes on both backends,
+        and their children must never be reached through them."""
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            g = KnowledgeGraph()
+            for nid in ["center", "hub", "leaf1", "leaf2",
+                        "x1", "x2", "x3", "x4", "x5"]:
+                g.add_node(nid, NodeType.FUNCTION)
+            edges = [("center", "hub", EdgeType.CALLS),
+                     ("center", "leaf1", EdgeType.CALLS),
+                     ("center", "leaf2", EdgeType.CALLS)]
+            edges += [("hub", f"x{i}", EdgeType.CALLS) for i in range(1, 6)]
+            for src, dst, rel in (edges if name == "networkx" else reversed(edges)):
+                g.add_edge(src, dst, rel)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()
+            sub = g.subgraph_around("center", radius=2, max_nodes=50,
+                                    hub_degree_limit=5)
+            results[name] = {
+                "nodes": [n["node_id"] for n in sub["nodes"]],
+                "edges": [(e["src"], e["dst"]) for e in sub["edges"]],
+                "truncated": sub["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        # hub degree 6 > 5: pruned, and x1..x5 are never reached through it
+        assert results["networkx"]["nodes"] == ["center", "leaf1", "leaf2"]
+        assert results["networkx"]["edges"] == [("center", "leaf1"), ("center", "leaf2")]
+        assert results["networkx"]["truncated"] is False
+
     def test_remove_file_nodes_keeps_callers_on_a_stub(self, use, tmp_path):
         results = {}
         for name in BACKENDS:

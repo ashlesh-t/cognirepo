@@ -125,8 +125,10 @@ def bounded_subgraph_bfs(
     ``adjacency`` maps each frontier node to its in- and out-neighbours in one
     batched call (the SQLite backend must not issue one query per node), and
     ``degrees`` maps a batch of node ids to their total degree. Nodes whose
-    degree exceeds ``hub_degree_limit`` are never visited. ``truncated`` reports
-    that the node cap or the hub limit stopped the expansion early.
+    degree exceeds ``hub_degree_limit`` are never visited; the hub limit alone
+    does not set ``truncated``. ``truncated`` reports that the node cap stopped
+    the expansion with candidates still waiting — reaching the cap exactly on
+    the last reachable node is a complete result, not a truncation.
 
     Returns ``(ordered_nodes, truncated)``; ``ordered_nodes`` always starts with
     ``start`` and is ordered by ``(hop, degree, node_id)``.
@@ -158,7 +160,7 @@ def bounded_subgraph_bfs(
                 n for n in candidates
                 if candidate_degrees.get(n, 0) <= hub_degree_limit
             ),
-            key=lambda n: (candidate_degrees.get(n, 0), n),
+            key=lambda n, cd=candidate_degrees: (cd.get(n, 0), n),
         )
         next_frontier: list[str] = []
         for neighbour in ranked:

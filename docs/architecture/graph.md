@@ -71,7 +71,9 @@ distance, then total degree, then node id before `max_nodes` is applied, and nod
 whose degree exceeds `hub_degree_limit` are skipped as connectivity noise. A
 truncated subgraph therefore keeps the same nodes on either backend (#467), and
 trimming the result from the end drops the farthest nodes first. Edges are ordered
-by their endpoints' rank in that sequence before `max_edges` is applied.
+by how close their endpoints are to the start node (nearest endpoint first,
+direction-agnostic) before `max_edges` is applied, so the start node's own edges
+survive trimming whichever way they point.
 
 ---
 
