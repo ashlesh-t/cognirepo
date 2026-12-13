@@ -2057,7 +2057,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         if result.get("status") in ("no_confident_match", "index_empty"):
             print(f"No local match found. Run `cognirepo index-repo .` first.")
         else:
-            for s in result.get("sections", []):
+            for s in result.get("sections", [])[:top_k]:
                 print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
         return
 
@@ -2075,7 +2075,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
     except Exception:  # pylint: disable=broad-except
         bundle = None
 
-    answer = try_local_resolve(query, bundle)
+    answer = try_local_resolve(query, bundle, top_k=top_k)
 
     if answer is not None:
         print(answer)

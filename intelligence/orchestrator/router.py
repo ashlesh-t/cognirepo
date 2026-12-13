@@ -401,7 +401,7 @@ def _call_adapter(
 
 # ── local resolver (FAST queries only) ───────────────────────────────────────
 
-def try_local_resolve(query: str, context_bundle) -> str | None:
+def try_local_resolve(query: str, context_bundle, top_k: int | None = None) -> str | None:
     """
     Attempt to answer a FAST-tier query directly from the local index,
     with no model API call.
@@ -427,12 +427,12 @@ def try_local_resolve(query: str, context_bundle) -> str | None:
     # "where is <symbol>" / "where can i find <symbol>"
     m = re.match(r"where (?:is|can i find)\s+(.+?)[\?\.]*$", q)
     if m:
-        return _lookup_symbol(m.group(1).strip(), context_bundle)
+        return _lookup_symbol(m.group(1).strip(), context_bundle, top_k=top_k)
 
     # "who calls <function>"
     m = re.match(r"who calls?\s+(.+?)[\?\.]*$", q)
     if m:
-        return _who_calls(m.group(1).strip(), context_bundle)
+        return _who_calls(m.group(1).strip(), context_bundle, top_k=top_k)
 
     # "list files" / "what files" / "show files"
     if re.search(r"\b(list files?|what files?|show files?)\b", q):
@@ -464,7 +464,7 @@ def try_local_resolve(query: str, context_bundle) -> str | None:
     return None
 
 
-def _lookup_symbol(symbol: str, _bundle) -> str | None:
+def _lookup_symbol(symbol: str, _bundle, top_k: int | None = None) -> str | None:
     """Reverse-index lookup for a symbol name."""
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -488,8 +488,9 @@ def _lookup_symbol(symbol: str, _bundle) -> str | None:
                     break
 
         if hits:
+            limited = hits[:top_k] if top_k is not None and top_k > 0 else hits
             lines = [f"`{symbol}` found at:"]
-            for h in hits:
+            for h in limited:
                 lines.append(f"  {h['file']}:{h['line']}")
             return "\n".join(lines)
         return f"`{symbol}` not found in index."
@@ -497,7 +498,7 @@ def _lookup_symbol(symbol: str, _bundle) -> str | None:
         return None
 
 
-def _who_calls(func_name: str, _bundle) -> str | None:
+def _who_calls(func_name: str, _bundle, top_k: int | None = None) -> str | None:
     """Return callers of a function from the call graph."""
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -522,8 +523,9 @@ def _who_calls(func_name: str, _bundle) -> str | None:
         callers = list(graph.predecessors(target))
         if not callers:
             return f"No recorded callers for `{func_name}`."
+        limit = top_k if top_k is not None and top_k > 0 else 10
         lines = [f"Callers of `{func_name}`:"]
-        for c in callers[:10]:
+        for c in callers[:limit]:
             display = c.replace("symbol::", "").replace("function::", "")
             lines.append(f"  • {display}")
         return "\n".join(lines)

@@ -96,6 +96,30 @@ def test_lookup_symbol_local():
     assert result is None or isinstance(result, str)
 
 
+def test_try_local_resolve_respects_top_k(tmp_path, monkeypatch):
+    from intelligence.orchestrator.router import try_local_resolve
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".cognirepo" / "index").mkdir(parents=True)
+    (tmp_path / ".cognirepo" / "index" / "ast_index.json").write_text("{}", encoding="utf-8")
+
+    fake_hits = [
+        {"file": "a.py", "line": 10},
+        {"file": "b.py", "line": 20},
+        {"file": "c.py", "line": 30},
+    ]
+    with patch("intelligence.indexer.ast_indexer.ASTIndexer.load"), \
+         patch("intelligence.indexer.ast_indexer.ASTIndexer.lookup_symbol", return_value=fake_hits):
+        out_one = try_local_resolve("where is make_response", None, top_k=1)
+        out_two = try_local_resolve("where is make_response", None, top_k=2)
+
+    assert "a.py:10" in out_one
+    assert "b.py:20" not in out_one
+    assert "a.py:10" in out_two
+    assert "b.py:20" in out_two
+    assert "c.py:30" not in out_two
+
+
 # ── _who_calls local ──────────────────────────────────────────────────────────
 
 def test_who_calls_local():
