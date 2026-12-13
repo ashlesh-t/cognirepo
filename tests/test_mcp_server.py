@@ -575,6 +575,89 @@ class TestAgentBootstrapFraming:
 
         mock_popen.assert_not_called()
 
+    def test_agent_bootstrap_uses_repo_path_for_children_and_repo_name(self, tmp_path, monkeypatch):
+        """repo_path must scope both child_services and the repo_name fallback (#473)."""
+        from unittest.mock import patch, MagicMock
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "cwd-repo"
+        other_repo = tmp_path / "other-repo"
+        cwd_child = tmp_path / "cwd-svc"
+        other_child = tmp_path / "other-svc"
+        for d in (fake_home, cwd_dir, other_repo, cwd_child, other_child):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+
+        other_store = tmp_path / "stores" / "other-repo"
+        cwd_store = tmp_path / "stores" / "cwd-repo"
+        other_store.mkdir(parents=True, exist_ok=True)
+        cwd_store.mkdir(parents=True, exist_ok=True)
+        # config.json without project_name so fallback must inspect target repo basename
+        (other_store / "config.json").write_text("{}", encoding="utf-8")
+        (cwd_store / "config.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("COGNIREPO_DIR", str(cwd_store))
+
+        mock_og = MagicMock()
+        mock_og.G.nodes.get.return_value = {}
+
+        def fake_get_children(path):
+            abs_p = os.path.abspath(path)
+            if abs_p == os.path.abspath(str(other_repo)):
+                return [str(other_child)]
+            if abs_p == os.path.abspath(str(cwd_dir)):
+                return [str(cwd_child)]
+            return []
+
+        mock_og.get_children.side_effect = fake_get_children
+
+        def fake_gcdr(path):
+            if os.path.abspath(path) == os.path.abspath(str(other_repo)):
+                return str(other_store)
+            return str(tmp_path / "stores" / os.path.basename(path))
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr):
+            from interface.server.mcp_server import get_agent_bootstrap
+            other_res = get_agent_bootstrap(repo_path=str(other_repo))
+            default_res = get_agent_bootstrap()
+
+        assert other_res["repo"] == "other-repo"
+        assert [c["name"] for c in other_res["child_services"]] == ["other-svc"]
+        assert default_res["repo"] == "cwd-repo"
+        assert [c["name"] for c in default_res["child_services"]] == ["cwd-svc"]
+
+    def test_get_last_context_uses_repo_path_name_fallback(self, tmp_path, monkeypatch):
+        """get_last_context must fall back to repo_path basename when project_name is absent (#473)."""
+        from unittest.mock import patch
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "cwd-repo"
+        other_repo = tmp_path / "other-repo"
+        other_store = tmp_path / "stores" / "other-repo"
+        other_ctx_dir = fake_home / ".cognirepo" / "other-repo"
+        for d in (cwd_dir, other_repo, other_store, other_ctx_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+
+        (other_store / "config.json").write_text("{}", encoding="utf-8")
+        expected = {"query": "where is bootstrap", "sections": [{"file": "mcp_server.py"}]}
+        (other_ctx_dir / "last_context.json").write_text(json.dumps(expected), encoding="utf-8")
+
+        with patch(
+            "core.config.paths.get_cognirepo_dir_for_repo",
+            return_value=str(other_store),
+        ):
+            from interface.server.mcp_server import get_last_context
+            result = get_last_context(repo_path=str(other_repo))
+
+        assert result == expected
+
 
 # ── T5.3 search_token ─────────────────────────────────────────────────────────
 
