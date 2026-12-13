@@ -313,7 +313,7 @@ cognirepo ask "QUERY" [OPTIONS]
 |------|---------|-------------|
 | `QUERY` | — | Natural-language query. Without one it prints the usage and exits 2 |
 | `--verbose`, `-v` | `False` | Show the classifier tier and score |
-| `--top-k N` | `5` | Number of symbols to retrieve for context |
+| `--top-k N` | `5` | Maximum number of locations for `where is` or callers for `who calls` (positive integer) |
 
 What it can answer: `where is <symbol>`, `who calls <function>`, `list files`, `graph stats` / `how many nodes`,
 `recent history` / `what did I do`, and how-to questions about CogniRepo (the embedded docs index).

@@ -48,7 +48,7 @@ def resolver(monkeypatch):
     from intelligence.orchestrator import router
 
     def _set(answer):
-        monkeypatch.setattr(router, "try_local_resolve", lambda _q, _bundle: answer)
+        monkeypatch.setattr(router, "try_local_resolve", lambda _q, _bundle, *, top_k: answer)
     return _set
 
 
