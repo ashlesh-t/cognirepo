@@ -1914,6 +1914,7 @@ def architecture_overview(scope: str = "root", repo_path: str | None = None) -> 
 
     repo_path: optional absolute path to the target repository.
     """
+    scope = (scope or "").strip() or "root"
     with _repo_ctx(repo_path):
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         summary_path = get_path("index/summaries.json")
