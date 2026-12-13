@@ -23,11 +23,14 @@ Idempotent — skips if behaviour tracker already has symbol data.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 _WEIGHT_7D  = 1.0
@@ -82,6 +85,7 @@ def _seed_commit_messages(repo_root: str, dry_run: bool = False) -> int:
         return 0
 
     stored = 0
+    failed = 0
     now = datetime.now(tz=timezone.utc)
 
     for raw_line in proc.stdout.splitlines():
@@ -134,13 +138,18 @@ def _seed_commit_messages(repo_root: str, dry_run: bool = False) -> int:
                 store.store_learning(
                     learning_type=learning_type,
                     text=text[:500],
-                    context_summary=context_summary,
-                    tags=["git-seeded"],
+                    metadata={
+                        "context_summary": context_summary,
+                        "tags": ["git-seeded"],
+                    },
                 )
                 stored += 1
-            except Exception:  # pylint: disable=broad-except
-                pass
+            except Exception as exc:  # pylint: disable=broad-except
+                failed += 1
+                logger.warning("Failed to store commit learning: %s", exc)
 
+    if failed:
+        logger.warning("Failed to store %d commit learning(s) during git seed", failed)
     return stored
 
 
@@ -175,6 +184,7 @@ def _seed_adr_files(repo_root: str, dry_run: bool = False) -> int:
         return 0
 
     stored = 0
+    failed = 0
     for adr_file in adr_files:
         try:
             text = adr_file.read_text(encoding="utf-8", errors="replace")
@@ -191,12 +201,19 @@ def _seed_adr_files(repo_root: str, dry_run: bool = False) -> int:
                     store.store_learning(
                         learning_type="decision",
                         text=section[:1000],
-                        context_summary=f"from ADR {adr_file.name}",
-                        tags=["adr-seeded", adr_file.stem.lower()],
+                        metadata={
+                            "context_summary": f"from ADR {adr_file.name}",
+                            "tags": ["adr-seeded", adr_file.stem.lower()],
+                        },
                     )
                     stored += 1
-                except Exception:  # pylint: disable=broad-except
-                    pass
+                except Exception as exc:  # pylint: disable=broad-except
+                    failed += 1
+                    logger.warning(
+                        "Failed to store ADR learning from %s: %s", adr_file.name, exc
+                    )
+    if failed:
+        logger.warning("Failed to store %d ADR learning(s) during seed", failed)
     return stored
 
 
@@ -216,6 +233,7 @@ def _seed_inline_comments(repo_root: str, dry_run: bool = False) -> int:
         return 0
 
     stored = 0
+    failed = 0
     _SRC_EXTS = frozenset({".py", ".js", ".ts", ".java", ".go", ".rs", ".cpp", ".c"})
 
     for dirpath, dirnames, filenames in os.walk(abs_root):
@@ -241,12 +259,24 @@ def _seed_inline_comments(repo_root: str, dry_run: bool = False) -> int:
                         store.store_learning(
                             learning_type=ltype,
                             text=text[:400],
-                            context_summary=f"inline comment {rel_path}:{lineno}",
-                            tags=["inline-comment", tag.lower()],
+                            metadata={
+                                "context_summary": f"inline comment {rel_path}:{lineno}",
+                                "tags": ["inline-comment", tag.lower()],
+                            },
                         )
                         stored += 1
-                    except Exception:  # pylint: disable=broad-except
-                        pass
+                    except Exception as exc:  # pylint: disable=broad-except
+                        failed += 1
+                        logger.warning(
+                            "Failed to store inline comment learning from %s:%d: %s",
+                            rel_path,
+                            lineno,
+                            exc,
+                        )
+    if failed:
+        logger.warning(
+            "Failed to store %d inline comment learning(s) during seed", failed
+        )
     return stored
 
 
