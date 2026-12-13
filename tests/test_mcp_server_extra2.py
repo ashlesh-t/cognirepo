@@ -308,6 +308,17 @@ def test_architecture_overview_root(tmp_path):
     assert "cognitive" in result
 
 
+@pytest.mark.parametrize("scope", ["", "   ", " root "])
+def test_architecture_overview_blank_scope_is_root(tmp_path, scope):
+    from interface.server.mcp_server import architecture_overview
+    summaries = {"repo": "This is a cognitive infrastructure repo."}
+    summary_path = tmp_path / "summaries.json"
+    summary_path.write_text(json.dumps(summaries))
+    with patch("core.config.paths.get_path", return_value=str(summary_path)):
+        result = architecture_overview(scope=scope)
+    assert "cognitive" in result
+
+
 def test_architecture_overview_unknown_scope(tmp_path):
     from interface.server.mcp_server import architecture_overview
     summaries = {"repo": "test", "directories": {}, "files": {}}
