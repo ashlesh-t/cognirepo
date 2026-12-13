@@ -764,7 +764,9 @@ def store_memory(text: str, source: str = "", repo_path: str | None = None) -> d
     replace it with supersede_learning.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
-        if g is None:
+        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
+        # singletons" — only an explicit repo_path may be rejected here.
+        if repo_path is not None and g is None:
             return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         result = _traced("store_memory", _store_memory, text, source)
         if not result.get("error"):          # a shed / busy result stored nothing: don't record it as stored
@@ -795,7 +797,9 @@ def supersede_learning(
     Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
-        if g is None:
+        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
+        # singletons" — only an explicit repo_path may be rejected here.
+        if repo_path is not None and g is None:
             return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
         # entry exists in the vector DB before removing it and storing a replacement.
@@ -864,7 +868,9 @@ def record_decision(
     Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
-        if g is None:
+        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
+        # singletons" — only an explicit repo_path may be rejected here.
+        if repo_path is not None and g is None:
             return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         log_event(
             event=f"decision: {summary}",
@@ -1761,7 +1767,9 @@ def log_episode(
     Log an episodic event. For decisions use record_decision.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
-        if g is None:
+        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
+        # singletons" — only an explicit repo_path may be rejected here.
+        if repo_path is not None and g is None:
             return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
         log_event(event=event, metadata=metadata or None)
     intercept_after_episode(event, metadata=metadata or {})
