@@ -152,6 +152,44 @@ class TestConformance:
         assert snaps["sqlite"] == snaps["networkx"]
         assert snaps["sqlite-reopened"] == snaps["networkx-reopened"] == snaps["networkx"]
 
+    def test_truncated_subgraph_keeps_the_same_nodes_on_both_backends(self, use, tmp_path):
+        """Regression for #467: truncation must not follow backend iteration order."""
+        def fixture_edges():
+            edges = [(f"p{i}", f"p{i}c{j}", EdgeType.CALLS)
+                     for i in range(5) for j in range(3)]
+            edges += [("center", f"p{i}", EdgeType.CALLS) for i in range(5)]
+            return edges
+
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            edges = fixture_edges()
+            g = KnowledgeGraph()
+            node_ids = {"center"} | {s for s, _, _ in edges} | {d for _, d, _ in edges}
+            for nid in sorted(node_ids):
+                g.add_node(nid, NodeType.FUNCTION)
+            # Same graph, different insertion order on purpose: the old code
+            # truncated in insertion order, so the two backends kept different
+            # depth-2 nodes.
+            for src, dst, rel in (edges if name == "networkx" else reversed(edges)):
+                g.add_edge(src, dst, rel)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()          # what another process (or graph migrate) reads
+            sub = g.subgraph_around("center", radius=2, max_nodes=8)
+            results[name] = {
+                "nodes": [n["node_id"] for n in sub["nodes"]],
+                "edges": [(e["src"], e["dst"]) for e in sub["edges"]],
+                "truncated": sub["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        assert results["networkx"]["truncated"] is True
+        assert len(results["networkx"]["nodes"]) == 8
+
     def test_remove_file_nodes_keeps_callers_on_a_stub(self, use, tmp_path):
         results = {}
         for name in BACKENDS:

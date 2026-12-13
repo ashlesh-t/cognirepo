@@ -61,6 +61,20 @@
 
 ---
 
+## Bounded subgraphs
+
+`subgraph_around(node, radius, max_nodes, max_edges, hub_degree_limit)` shares one
+bounded breadth-first traversal on both graph backends — `data/graph/knowledge_graph.py`
+(networkx) and `data/graph/sqlite_graph.py` (SQLite) both call
+`data/graph/graph_utils.py::bounded_subgraph_bfs`. Candidates are ranked by hop
+distance, then total degree, then node id before `max_nodes` is applied, and nodes
+whose degree exceeds `hub_degree_limit` are skipped as connectivity noise. A
+truncated subgraph therefore keeps the same nodes on either backend (#467), and
+trimming the result from the end drops the farthest nodes first. Edges are ordered
+by their endpoints' rank in that sequence before `max_edges` is applied.
+
+---
+
 ## Example Graph Queries
 
 ```python

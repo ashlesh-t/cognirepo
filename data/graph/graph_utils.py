@@ -9,6 +9,7 @@ Utility functions for the CogniRepo knowledge graph.
 No imports from graph/ — safe to import anywhere.
 """
 import re
+from typing import Callable, Iterable
 
 
 # ── entity extraction ─────────────────────────────────────────────────────────
@@ -100,6 +101,80 @@ def node_id_from_symbol_record(symbol: dict, file_path: str) -> str:
     symbol = {"name": "verify_token", "type": "FUNCTION", ...}
     """
     return make_node_id(symbol["type"], symbol["name"], file_path)
+
+
+# ── bounded subgraph traversal ────────────────────────────────────────────────
+
+def bounded_subgraph_bfs(
+    start: str,
+    radius: int,
+    max_nodes: int,
+    hub_degree_limit: int,
+    adjacency: Callable[[list[str]], dict[str, Iterable[str]]],
+    degrees: Callable[[Iterable[str]], dict[str, int]],
+) -> tuple[list[str], bool]:
+    """Deterministic bounded BFS around ``start`` for the subgraph tools (#467).
+
+    Both graph backends (networkx and SQLite) call this so a truncated
+    ``subgraph_around`` keeps the *same* nodes on either backend. The rule is the
+    one from the issue: hop distance first, then total degree, then node id.
+    Hop distance is fixed per BFS level, so candidates are ranked by
+    ``(degree, node_id)`` before ``max_nodes`` is applied; the returned list is
+    sorted the same way and is therefore stable across runs and hash seeds.
+
+    ``adjacency`` maps each frontier node to its in- and out-neighbours in one
+    batched call (the SQLite backend must not issue one query per node), and
+    ``degrees`` maps a batch of node ids to their total degree. Nodes whose
+    degree exceeds ``hub_degree_limit`` are never visited. ``truncated`` reports
+    that the node cap or the hub limit stopped the expansion early.
+
+    Returns ``(ordered_nodes, truncated)``; ``ordered_nodes`` always starts with
+    ``start`` and is ordered by ``(hop, degree, node_id)``.
+    """
+    ordered: list[str] = [start]
+    depths: dict[str, int] = {start: 0}
+    node_degrees: dict[str, int] = {}
+    start_degree = degrees([start]).get(start)
+    if start_degree is not None:
+        node_degrees[start] = start_degree
+    visited: set[str] = {start}
+    frontier: list[str] = [start]
+    truncated = False
+
+    for hop in range(1, max(radius, 0) + 1):
+        if truncated or not frontier:
+            break
+        adjacent = adjacency(frontier)
+        candidates: dict[str, None] = {}
+        for node in frontier:
+            for neighbour in adjacent.get(node, ()):
+                if neighbour not in visited:
+                    candidates[neighbour] = None
+        if not candidates:
+            break
+        candidate_degrees = degrees(candidates)
+        ranked = sorted(
+            (
+                n for n in candidates
+                if candidate_degrees.get(n, 0) <= hub_degree_limit
+            ),
+            key=lambda n: (candidate_degrees.get(n, 0), n),
+        )
+        next_frontier: list[str] = []
+        for neighbour in ranked:
+            if len(visited) >= max_nodes:
+                truncated = True
+                break
+            visited.add(neighbour)
+            depths[neighbour] = hop
+            node_degrees[neighbour] = candidate_degrees.get(neighbour, 0)
+            next_frontier.append(neighbour)
+        frontier = next_frontier
+
+    ordered = sorted(
+        visited, key=lambda n: (depths[n], node_degrees.get(n, 0), n)
+    )
+    return ordered, truncated
 
 
 # ── subgraph formatting ───────────────────────────────────────────────────────
