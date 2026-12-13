@@ -54,6 +54,109 @@ _TOOL_SEMAPHORE = threading.BoundedSemaphore(_TOOL_MAX_CONCURRENT)
 
 mcp = FastMCP("cognirepo")
 
+
+class RepoPathError(ValueError):
+    """Raised when an MCP tool receives a repo_path outside the allowed roots."""
+
+    HINT = "Run 'cognirepo init' in that repository to register it in ~/.cognirepo/repos.json."
+
+    def __init__(self, repo_path: str, reason: str, hint: str | None = None):
+        super().__init__(reason)
+        self.repo_path = repo_path
+        self.reason = reason
+        self.hint = hint or self.HINT
+
+    def to_dict(self) -> dict:
+        return {
+            "error": self.reason,
+            "code": "invalid_repo_path",
+            "repo_path": self.repo_path,
+            "hint": self.hint,
+        }
+
+
+def _is_within_root(real_target: str, real_root: str) -> bool:
+    try:
+        return os.path.commonpath([real_target, real_root]) == real_root
+    except ValueError:
+        return False
+
+
+def _allowed_repo_roots() -> list[str]:
+    """Return canonicalized allowed repository roots: the server's own project
+    directory plus every directory registered in ~/.cognirepo/repos.json."""
+    from core.config import repo_registry  # pylint: disable=import-outside-toplevel
+
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str | None) -> None:
+        if not candidate or not isinstance(candidate, str):
+            return
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+        if os.path.isdir(real) and real not in seen:
+            seen.add(real)
+            roots.append(real)
+
+    _add(_server_repo_root())
+    for row in repo_registry.load():
+        _add(row.get("path"))
+    return roots
+
+
+def _resolve_allowed_repo_path(repo_path: str) -> tuple[str, str]:
+    """Validate *repo_path* against the allowed-roots policy (#361).
+
+    Resolves symlinks with ``os.path.realpath`` and verifies that the target is
+    an existing directory equal to or inside either the server's own project
+    directory or a repository registered in ``~/.cognirepo/repos.json``.
+
+    Returns ``(real_target, matched_root)`` on success, or raises
+    :class:`RepoPathError` before any store access or side effect.
+    """
+    if not isinstance(repo_path, str) or not repo_path.strip():
+        raise RepoPathError(str(repo_path), "repo_path must be a non-empty directory path.")
+
+    real_target = os.path.realpath(os.path.abspath(os.path.expanduser(repo_path)))
+    if not os.path.isdir(real_target):
+        raise RepoPathError(
+            repo_path,
+            f"repo_path does not exist or is not a directory: {repo_path}",
+        )
+
+    matches = [root for root in _allowed_repo_roots() if _is_within_root(real_target, root)]
+    if not matches:
+        raise RepoPathError(
+            repo_path,
+            f"repo_path is outside allowed repositories (must be the server project or registered in ~/.cognirepo/repos.json): {repo_path}",
+        )
+    # Prefer the most specific (deepest) matching root.
+    matched_root = max(matches, key=len)
+    return real_target, matched_root
+
+
+_raw_mcp_tool = mcp.tool
+
+
+def _validated_mcp_tool(*dargs, **dkwargs):
+    """Wrap every registered MCP tool so RepoPathError always returns the shared error dict."""
+    raw_decorator = _raw_mcp_tool(*dargs, **dkwargs)
+
+    def _decorate(fn):
+        @wraps(fn)
+        def _wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except RepoPathError as exc:
+                return exc.to_dict()
+
+        return raw_decorator(_wrapped)
+
+    return _decorate
+
+
+mcp.tool = _validated_mcp_tool  # type: ignore[method-assign]
+
 # ── lazy singletons for graph + indexer ──────────────────────────────────────
 _GRAPH = None  # pylint: disable=invalid-name
 _INDEXER = None  # pylint: disable=invalid-name
@@ -329,10 +432,12 @@ def _repo_ctx(repo_path: str | None):
 
     - repo_path=None  → yields (None, None, None); caller uses module-level singletons
                          and the server's configured cognirepo dir (no change in behaviour).
-    - repo_path=<dir> → validates existence and registration, resolves storage via
+    - repo_path=<dir> → validates *repo_path* against the allowed-roots policy
+                         (server's own project or registered in ~/.cognirepo/repos.json
+                         after os.path.realpath), resolves storage via
                          get_cognirepo_dir_for_repo(), sets _CTX_DIR (thread-safe
                          ContextVar), loads fresh KnowledgeGraph + ASTIndexer for that
-                         repo, yields (abs_repo_path, graph, indexer).
+                         repo, yields (resolved_repo_path, graph, indexer).
                          Singletons are never mutated, preventing cross-repo leaks.
     """
     if repo_path is None:
@@ -340,25 +445,9 @@ def _repo_ctx(repo_path: str | None):
         return
 
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
-    abs_path = os.path.abspath(repo_path)
-
-    # ── Validate that repo_path exists as a directory ──────────────────────
-    if not os.path.isdir(abs_path):
-        # Nonexistent path – yield empty graph/indexer so callers can return
-        # an appropriate error/hint instead of carrying on with an empty result.
-        yield abs_path, None, None
-        return
-
-    target_dir = get_cognirepo_dir_for_repo(abs_path)
-
-    # ── Validate that the repo is indexed ─────────────────────────────────
-    # If the resolved cognirepo dir has no index/ast_index.json, treat as
-    # "not indexed" rather than proceeding with an empty index.
-    _is_indexed = (
-        os.path.isdir(target_dir)
-        and os.path.isfile(os.path.join(target_dir, "index", "ast_index.json"))
-    )
-
+    real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+    store_root = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    target_dir = get_cognirepo_dir_for_repo(store_root)
     token = _CTX_DIR.set(target_dir)
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -366,12 +455,7 @@ def _repo_ctx(repo_path: str | None):
         g = KnowledgeGraph()
         idx = ASTIndexer(g)
         idx.load()
-        # Yield idx only when the repo is actually indexed; otherwise yield Nones
- # so callers can distinguish "not indexed" from "ok".
-        if _is_indexed:
-            yield abs_path, g, idx
-        else:
-            yield abs_path, None, None
+        yield store_root, g, idx
     finally:
         _CTX_DIR.reset(token)
 
@@ -728,6 +812,8 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         _emit_tool_event("tool.end", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
                          result_summary=_result_summary)
         return result
+    except RepoPathError:
+        raise
     except LockTimeout as exc:
         # Another process held a store lock longer than we were willing to wait (StoreBusy from
         # store_lock(), or a raw filelock.Timeout from a lock that has not been moved onto it). Not a
@@ -763,11 +849,7 @@ def store_memory(text: str, source: str = "", repo_path: str | None = None) -> d
     Store a semantic memory. A non-empty `conflicts` list means a similar memory exists:
     replace it with supersede_learning.
     """
-    with _repo_ctx(repo_path) as (_root, g, _idx):
-        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
-        # singletons" — only an explicit repo_path may be rejected here.
-        if repo_path is not None and g is None:
-            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
+    with _repo_ctx(repo_path):
         result = _traced("store_memory", _store_memory, text, source)
         if not result.get("error"):          # a shed / busy result stored nothing: don't record it as stored
             intercept_after_store(text, source=source)
@@ -796,11 +878,7 @@ def supersede_learning(
     """
     Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
-    with _repo_ctx(repo_path) as (_root, g, _idx):
-        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
-        # singletons" — only an explicit repo_path may be rejected here.
-        if repo_path is not None and g is None:
-            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
+    with _repo_ctx(repo_path):
         # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
         # entry exists in the vector DB before removing it and storing a replacement.
         found_old = False
@@ -867,11 +945,7 @@ def record_decision(
     """
     Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
-    with _repo_ctx(repo_path) as (_root, g, _idx):
-        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
-        # singletons" — only an explicit repo_path may be rejected here.
-        if repo_path is not None and g is None:
-            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
+    with _repo_ctx(repo_path):
         log_event(
             event=f"decision: {summary}",
             metadata={
@@ -1048,6 +1122,8 @@ def link_repos(
     Record a dependency between two repos in the org graph. Call when you find that one repo imports or calls another. Only for repos registered via cognirepo init.
     relationship: imports | calls_api | shares_schema | discovered | child_of src_repo, dst_repo: absolute paths. service_type (optional): rest_api | grpc | worker | frontend | library.
     """
+    src_repo, _ = _resolve_allowed_repo_path(src_repo)
+    dst_repo, _ = _resolve_allowed_repo_path(dst_repo)
     from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
     kind_map = {
         "imports": "IMPORTS",
@@ -1271,10 +1347,10 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     for concepts.
     """
     with _repo_ctx(repo_path) as (_root, _, idx):
-        if idx is None and repo_path is None:
+        if idx is None:
             idx = _get_indexer()
         # Symbols come from the AST index, not the graph (which is empty after --no-graph).
-        index_empty = idx is None or not idx.index_data.get("files")
+        index_empty = not idx.index_data.get("files")
         locations = [] if index_empty else idx.lookup_symbol(name)
         if not locations and not index_empty:
             try:
@@ -1334,9 +1410,9 @@ def search_token(word: str, repo_path: str | None = None) -> dict:
     Word search across symbol names, docstrings and comments.
     """
     with _repo_ctx(repo_path) as (_root, _g, idx):
-        if idx is None and repo_path is None:
+        if idx is None:
             idx = _get_indexer()
-        locations = [] if idx is None else idx.lookup_word(word.lower().strip())
+        locations = idx.lookup_word(word.lower().strip())
     if not locations:
         return {"results": [], "count": 0, "word": word}
     return {"results": locations, "count": len(locations), "word": word}
@@ -1654,7 +1730,11 @@ def get_service_endpoints(repo_path: str = "") -> dict:
     from intelligence.indexer.endpoint_scanner import load_endpoints  # pylint: disable=import-outside-toplevel
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
 
-    _target = os.path.abspath(repo_path) if repo_path else os.getcwd()
+    if repo_path:
+        real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+        _target = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    else:
+        _target = os.getcwd()
     try:
         _sib_dir = get_cognirepo_dir_for_repo(_target)
         _token = _CTX_DIR.set(_sib_dir)
@@ -1766,11 +1846,7 @@ def log_episode(
     """
     Log an episodic event. For decisions use record_decision.
     """
-    with _repo_ctx(repo_path) as (_root, g, _idx):
-        # _repo_ctx(None) yields (None, None, None) meaning "use the server's
-        # singletons" — only an explicit repo_path may be rejected here.
-        if repo_path is not None and g is None:
-            return {"error": f"repo_path '{repo_path}' does not exist or is not indexed", "repo_path": repo_path}
+    with _repo_ctx(repo_path):
         log_event(event=event, metadata=metadata or None)
     intercept_after_episode(event, metadata=metadata or {})
     return {"logged": True}
@@ -2256,8 +2332,12 @@ def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     from interface.tools import insights as _insights_tool  # pylint: disable=import-outside-toplevel
     from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
 
+    if repo_path is not None:
+        real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+        target = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    else:
+        target = os.getcwd()
     validated_since = validate_since(since)
-    target = os.path.abspath(repo_path) if repo_path else os.getcwd()
     model = collect(target, since=validated_since)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     result = _insights_tool.generate(model, target, now)
