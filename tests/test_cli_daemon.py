@@ -12,6 +12,7 @@ Verifies that:
   and the process exits with code 2 (not an ImportError traceback)
 - fcntl import does not happen at module-level in cli/daemon.py
 """
+import os
 import sys
 from pathlib import Path
 
@@ -74,6 +75,23 @@ def test_watch_status_rejects_nonexistent_path(monkeypatch, tmp_path, capsys):
 
     assert exc_info.value.code == 1
     assert "watch: not a directory" in capsys.readouterr().err
+
+
+def test_watch_path_preserves_relative_cognirepo_dir(monkeypatch, tmp_path, capsys):
+    """A relative COGNIREPO_DIR stays relative to the caller after --path chdir."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".cognirepo").mkdir()
+    (repo / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COGNIREPO_DIR", ".store")
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "watch", "--status", "--path", str(repo)])
+
+    import interface.cli.main as main_mod
+    main_mod.main()
+
+    assert os.path.abspath(os.environ["COGNIREPO_DIR"]) == str(tmp_path / ".store")
+    assert "Daemon     : not running" in capsys.readouterr().out
 
 
 class TestRunWatcherWithCrashGuardKeyboardInterrupt:

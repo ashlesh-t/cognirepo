@@ -2610,6 +2610,8 @@ def _enter_watch_target(args) -> "str | None":
         sys.exit(1)
     if os.path.samefile(target, os.getcwd()):
         return None
+    if os.environ.get("COGNIREPO_DIR"):
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
     os.chdir(target)
     args.path = "."
     return target
