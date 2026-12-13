@@ -1,34 +1,42 @@
 name: PR welcome
 
-# pull_request_target so fork PRs get a write-capable token for COMMENTS ONLY.
-# SECURITY: this job checks out the BASE branch (the default for this trigger) and
-# must never check out, build, install or execute the PR head. The script only reads
-# the event payload and REST API.
+# Runs from the DEFAULT branch (main), whatever triggered it.
+# Not `pull_request_target`: GitHub blocks that trigger by default in public repositories
+# (every run ended in startup_failure), and a fork PR's `pull_request` token cannot comment.
+# Instead the sweep runs when CI starts or finishes on a PR (`workflow_run`, the fast path), with
+# a schedule as a backup: GitHub runs this repo's schedules hours late. The sweep reads open PRs
+# from the REST API. It never checks out, builds or runs PR code, downloads no artifacts and
+# reads nothing from the triggering run.
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [requested, completed]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
   issues: write
   pull-requests: write
 
+# One sweep at a time, so two runs cannot both post before either sees the other's marker.
 concurrency:
-  group: pr-welcome-${{ github.event.pull_request.number }}
+  group: pr-welcome
   cancel-in-progress: false
 
 jobs:
   welcome:
-    if: ${{ github.event.pull_request.user.type != 'Bot' }}
+    # CI also runs on pushes; only a PR's CI run means there may be a PR to welcome.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4   # base branch only; do NOT set `ref:` to the PR head
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Post welcome
+      - name: Welcome new PRs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TRIAGE_MAX_DELAY_SECONDS: "300"
         run: python scripts/community_triage.py pr
