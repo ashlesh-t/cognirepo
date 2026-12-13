@@ -1271,10 +1271,10 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     for concepts.
     """
     with _repo_ctx(repo_path) as (_root, _, idx):
-        if idx is None:
+        if idx is None and repo_path is None:
             idx = _get_indexer()
         # Symbols come from the AST index, not the graph (which is empty after --no-graph).
-        index_empty = not idx.index_data.get("files")
+        index_empty = idx is None or not idx.index_data.get("files")
         locations = [] if index_empty else idx.lookup_symbol(name)
         if not locations and not index_empty:
             try:
@@ -1334,9 +1334,9 @@ def search_token(word: str, repo_path: str | None = None) -> dict:
     Word search across symbol names, docstrings and comments.
     """
     with _repo_ctx(repo_path) as (_root, _g, idx):
-        if idx is None:
+        if idx is None and repo_path is None:
             idx = _get_indexer()
-        locations = idx.lookup_word(word.lower().strip())
+        locations = [] if idx is None else idx.lookup_word(word.lower().strip())
     if not locations:
         return {"results": [], "count": 0, "word": word}
     return {"results": locations, "count": len(locations), "word": word}
