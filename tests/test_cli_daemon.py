@@ -50,6 +50,7 @@ def test_watch_is_not_refused_on_macos(monkeypatch, tmp_path, capsys):
 
 def test_watch_status_path_uses_repo_when_called_from_elsewhere(monkeypatch, tmp_path, capsys):
     """--path must select the repo's local store, not the caller's current directory."""
+    monkeypatch.delenv("COGNIREPO_DIR", raising=False)
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".cognirepo").mkdir()
