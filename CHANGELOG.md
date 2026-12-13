@@ -12,6 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - **Issue claims now lapse after 7 days without a PR.** A daily workflow (`claim-expiry.yml`, `scripts/community_triage.py expire`) unassigns issues that the claim bot assigned and that no open PR links to, puts `help wanted` back and posts one notice. Assignments a maintainer made by hand are left alone. The claim welcome and `CONTRIBUTING.md` now lead with `/claim` and ask contributors to open a draft PR when they start. There is no limit on concurrent claims.
 
 ### Security
+- **The optional `gpu` extra now pins `sentence-transformers==5.6.0`** (was 5.3.0) for CVE-2026-68770, where loading a model from a local path ran its custom Python even with `trust_remote_code=False`. Default installs are unaffected: CogniRepo embeds with fastembed/ONNX and never imports `sentence-transformers`.
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 
 ### Fixed
@@ -63,6 +64,8 @@ Versioning: [Semantic Versioning](https://semver.org/)
   memory regression test. RCA: `docs/rca/COGNIREPO-98-oom-memory-growth.md` §7.
 - `retrieve-memory` reports a CLI usage error when `--top-k` is zero or negative (#334).
 - `context_pack` reports a tool error when `max_tokens` is zero or negative (#333).
+- **The PR welcome bot posts again.** GitHub now blocks `pull_request_target` by default in public repositories, so every `pr-welcome.yml` run since it was added ended in `startup_failure` and no PR was acknowledged. The workflow is now a sweep (`scripts/community_triage.py pr`) that runs when CI starts or finishes on a PR (`workflow_run`), with a 15-minute schedule as a backup, and reads open PRs from the REST API, still never touching PR code. It skips PRs opened more than 48 hours ago and any PR a maintainer has already answered. When the PR author is not assigned to the linked issue, the issue notice asks them to `/claim` it, since GitHub only assigns people who commented on the issue.
+- **`/claim` from the author of the open PR now assigns them.** Before, someone who opened a PR and then claimed its issue was told "there's already an open PR" — their own. Others are still declined while a PR is open.
 
 ### Deprecated
 - **`cognirepo models`, `agents`, `test-connection` and `setup-env`** print a deprecation notice on stderr (stdout, including `--json`, is unchanged). They configure or test calling a model, which nothing does any more (#269). Deprecated in 2.6.0; they will be removed in a later release together with the model router and adapters; model API keys, agent-CLI backends and discovered model lists are no longer used by anything.
