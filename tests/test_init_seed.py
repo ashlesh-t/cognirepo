@@ -164,3 +164,30 @@ class TestSeedFromGitLog:
         assert "seeded" in result or "skipped" in result
         if result.get("seeded", 0) > 0:
             assert len(tracker.data.get("symbol_weights", {})) > 0
+
+
+class TestDotenvGitignore:
+    def test_env_gets_ignored_in_fresh_git_repo(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _seed_dotenv()
+        assert (tmp_path / ".env").exists()
+        assert ".env" in (tmp_path / ".gitignore").read_text().splitlines()
+
+    def test_existing_gitignore_is_appended_not_overwritten_and_no_duplicates(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").write_text("node_modules")
+        _seed_dotenv()
+        (tmp_path / ".env").unlink()
+        _seed_dotenv()
+        lines = (tmp_path / ".gitignore").read_text().splitlines()
+        assert lines == ["node_modules", ".env"]
+
+    def test_no_gitignore_written_outside_git_repo(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        _seed_dotenv()
+        assert not (tmp_path / ".gitignore").exists()
