@@ -12,6 +12,10 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - **The PR welcome bot posts again.** GitHub now blocks `pull_request_target` by default in public repositories, so every `pr-welcome.yml` run since it was added ended in `startup_failure` and no PR was acknowledged. The workflow is now a 15-minute scheduled sweep (`scripts/community_triage.py pr`) that reads open PRs from the REST API, still never touching PR code. It skips PRs opened more than 48 hours ago and any PR a maintainer has already answered. When the PR author is not assigned to the linked issue, the issue notice asks them to `/claim` it, since GitHub only assigns people who commented on the issue.
 - **`/claim` from the author of the open PR now assigns them.** Before, someone who opened a PR and then claimed its issue was told "there's already an open PR" — their own. Others are still declined while a PR is open.
 
+### Security
+- **The Security workflow passes on `main` again.** pip-audit failed on four `orjson` advisories (PYSEC-2026-4403 to -4406) published on 2026-12-10. No fixed `orjson` release exists (3.13.0, the newest, is affected). `orjson` is only a transitive dependency of `chromadb`, which imports it solely in its HTTP server and client; CogniRepo uses the embedded client and never imports `orjson`. The ignores and their reasoning are the ones already on `development`.
+- **The optional `gpu` extra now pins `sentence-transformers==5.6.0`** (was 5.3.0) for CVE-2026-68770, where loading a model from a local path ran its custom Python even with `trust_remote_code=False`. Default installs are unaffected: CogniRepo embeds with fastembed/ONNX and never imports `sentence-transformers`.
+
 ### Changed
 - **Issue claims now lapse after 7 days without a PR.** A daily workflow (`claim-expiry.yml`, `scripts/community_triage.py expire`) unassigns issues that the claim bot assigned and that no open PR links to, puts `help wanted` back and posts one notice. Assignments a maintainer made by hand are left alone. The claim welcome and `CONTRIBUTING.md` now lead with `/claim` and ask contributors to open a draft PR when they start. There is no limit on concurrent claims.
 
