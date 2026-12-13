@@ -572,6 +572,88 @@ class TestAgentBootstrapFraming:
         mock_popen.assert_not_called()
 
 
+class TestRepoPathNameFallback:
+    """#473 — a supplied repo_path must drive child_services and the no-project_name
+    name fallback; the process CWD must not leak in when the two differ."""
+
+    @staticmethod
+    def _init_repo(path):
+        (path / ".cognirepo").mkdir(parents=True, exist_ok=True)
+        # no "project_name": force the basename fallback under test
+        (path / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+        return os.path.realpath(str(path))
+
+    def test_agent_bootstrap_child_services_uses_repo_path(self, tmp_path):
+        from unittest.mock import patch
+        import data.graph.org_graph as og_mod
+
+        parent = tmp_path / "org-parent"
+        self._init_repo(parent)
+        indexed = tmp_path / "svc-indexed"
+        (indexed / ".cognirepo" / "index").mkdir(parents=True)
+        (indexed / ".cognirepo" / "index" / "ast_index.json").write_text("{}", encoding="utf-8")
+        unindexed = tmp_path / "svc-unindexed"
+        self._init_repo(unindexed)
+        # a child of CWD, to catch the old get_children(os.getcwd()) behaviour
+        decoy = tmp_path / "decoy-svc"
+        decoy.mkdir()
+
+        og_mod.invalidate_org_graph()
+        og = og_mod.get_org_graph()
+        og.add_repo(str(parent))
+        og.add_repo(str(indexed), parent_path=str(parent),
+                    metadata={"service_type": "rest_api", "port": 8080})
+        og.add_repo(str(unindexed), parent_path=str(parent))
+        og.add_repo(str(decoy), parent_path=str(tmp_path))
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False):
+            from interface.server.mcp_server import get_agent_bootstrap
+            result = get_agent_bootstrap(repo_path=os.path.realpath(str(parent)))
+
+        children = {c["name"]: c for c in result.get("child_services", [])}
+        assert set(children) == {"svc-indexed", "svc-unindexed"}
+        assert children["svc-indexed"]["indexed"] is True
+        assert children["svc-unindexed"]["indexed"] is False
+        assert children["svc-indexed"]["service_type"] == "rest_api"
+
+    def test_agent_bootstrap_repo_name_falls_back_to_repo_path(self, tmp_path):
+        from unittest.mock import patch
+
+        repo = tmp_path / "fallback-repo"
+        self._init_repo(repo)
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False):
+            from interface.server.mcp_server import get_agent_bootstrap
+            result = get_agent_bootstrap(repo_path=os.path.realpath(str(repo)))
+
+        assert result["repo"] == "fallback-repo"
+        assert result["repo"] != os.path.basename(os.getcwd())
+
+    def test_get_last_context_repo_name_falls_back_to_repo_path(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() reads this on Windows
+
+        repo = tmp_path / "lc-repo"
+        self._init_repo(repo)
+        expected = home / ".cognirepo" / "lc-repo" / "last_context.json"
+        expected.parent.mkdir(parents=True)
+        expected.write_text(
+            json.dumps({"status": "ok", "query": "resume from repo_path"}), encoding="utf-8"
+        )
+        # snapshot stored under the CWD basename, to catch the old os.getcwd() fallback
+        decoy = home / ".cognirepo" / os.path.basename(os.getcwd()) / "last_context.json"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text(json.dumps({"status": "ok", "query": "decoy cwd fallback"}), encoding="utf-8")
+
+        from interface.server.mcp_server import get_last_context
+        result = get_last_context(repo_path=os.path.realpath(str(repo)))
+
+        assert result.get("query") == "resume from repo_path"
+
+
 # ── T5.3 search_token ─────────────────────────────────────────────────────────
 
 class TestSearchToken:

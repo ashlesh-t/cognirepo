@@ -1994,7 +1994,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
     repo_path: optional absolute path.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, _g, _idx):
         # ── index health ──────────────────────────────────────────────────────
         try:
             idx = _get_indexer()
@@ -2038,13 +2038,14 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
             pass
 
         # ── repo name ─────────────────────────────────────────────────────────
+        _fallback_repo_name = os.path.basename(_root or os.getcwd())
         try:
             from core.config.paths import get_path as _gp2  # pylint: disable=import-outside-toplevel
             cfg_path = _gp2("config.json")
             with open(cfg_path, encoding="utf-8") as _f:
-                repo_name = json.load(_f).get("project_name", os.path.basename(os.getcwd()))
+                repo_name = json.load(_f).get("project_name", _fallback_repo_name)
         except Exception:  # pylint: disable=broad-except
-            repo_name = os.path.basename(os.getcwd())
+            repo_name = _fallback_repo_name
 
         # ── hot symbols from behaviour tracker ────────────────────────────────
         hot_symbols: list[str] = []
@@ -2130,7 +2131,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     try:
         from data.graph.org_graph import get_org_graph as _gog  # pylint: disable=import-outside-toplevel
         _og = _gog()
-        _children = _og.get_children(os.path.abspath("."))
+        _children = _og.get_children(_root or os.path.abspath("."))
         for _cp in _children:
             _nd = _og.G.nodes.get(_cp, {})
             _entry: dict = {"name": os.path.basename(_cp), "path": _cp}
@@ -2174,7 +2175,7 @@ def get_last_context(repo_path: str | None = None) -> dict:
     """
     Last context_pack snapshot, to resume the previous agent's work. Call at session start.
     """
-    with _repo_ctx(repo_path):
+    with _repo_ctx(repo_path) as (_root, _g, _idx):
         try:
             from core.config.paths import get_path as _gp  # pylint: disable=import-outside-toplevel
             config_path = _gp("config.json")
@@ -2182,7 +2183,7 @@ def get_last_context(repo_path: str | None = None) -> dict:
                 return {"status": "no_context", "reason": "repo not initialized"}
             with open(config_path, encoding="utf-8") as f:
                 cfg = json.load(f)
-            repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+            repo_name = cfg.get("project_name", os.path.basename(_root or os.getcwd()))
             ctx_path = os.path.join(
                 os.path.expanduser("~"), ".cognirepo", repo_name, "last_context.json"
             )
