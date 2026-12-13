@@ -182,3 +182,40 @@ def test_registered_repo_and_server_project_and_subdirs_are_allowed(allowed_root
 
     linked = mcp_server.link_repos(str(srv), str(reg))
     assert linked.get("linked") is True, linked
+
+
+def test_architecture_overview_bad_repo_path_through_mcp_call_tool(allowed_roots_env):
+    import asyncio
+    import json
+    from interface.server import mcp_server
+
+    bad = str(allowed_roots_env["outside_secret"])
+    raw = asyncio.run(mcp_server.mcp.call_tool("architecture_overview", {"repo_path": bad}))
+    items = raw[0] if isinstance(raw, tuple) else raw
+    payload = json.loads(items[0].text)
+    _assert_refused(payload, bad)
+
+
+def test_find_symbol_path_validates_from_repo_and_to_repo(allowed_roots_env):
+    import asyncio
+    import json
+    from interface.server import mcp_server
+
+    bad = str(allowed_roots_env["outside_secret"])
+    srv = str(allowed_roots_env["server_repo"])
+
+    _assert_refused(mcp_server.find_symbol_path("foo", "bar", from_repo=bad), bad)
+    _assert_refused(mcp_server.find_symbol_path("foo", "bar", to_repo=bad), bad)
+    _assert_refused(mcp_server.find_symbol_path("foo", "bar", from_repo=srv, to_repo=bad), bad)
+
+    raw = asyncio.run(
+        mcp_server.mcp.call_tool(
+            "find_symbol_path",
+            {"from_symbol": "foo", "to_symbol": "bar", "from_repo": bad},
+        )
+    )
+    items = raw[0] if isinstance(raw, tuple) else raw
+    _assert_refused(json.loads(items[0].text), bad)
+
+    ok_res = mcp_server.find_symbol_path("foo", "bar", from_repo=srv, to_repo=srv)
+    assert isinstance(ok_res, dict) and ok_res.get("code") != "invalid_repo_path", ok_res

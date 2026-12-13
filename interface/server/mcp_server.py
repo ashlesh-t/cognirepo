@@ -1705,11 +1705,13 @@ def find_symbol_path(
     from data.graph.cross_service_path import find_symbol_path as _find_path  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer as _ASTIndexer  # pylint: disable=import-outside-toplevel
     from intelligence.retrieval.cross_repo import CrossRepoRouter as _CrossRepoRouter  # pylint: disable=import-outside-toplevel
+    resolved_from = _resolve_allowed_repo_path(from_repo)[0] if from_repo else None
+    resolved_to = _resolve_allowed_repo_path(to_repo)[0] if to_repo else None
     return _find_path(
         from_symbol=from_symbol,
         to_symbol=to_symbol,
-        from_repo=from_repo or None,
-        to_repo=to_repo or None,
+        from_repo=resolved_from,
+        to_repo=resolved_to,
         indexer_factory=_ASTIndexer,
         router_factory=_CrossRepoRouter,
     )
@@ -2022,7 +2024,7 @@ def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
 
 
 @mcp.tool()
-def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str:
+def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str | dict:
     """
     Retrieve pre-computed architectural summaries.
     scope: 'root' for repo summary, a directory path, or a file path.
