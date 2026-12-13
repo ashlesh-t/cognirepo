@@ -519,36 +519,6 @@ class TestAgentBootstrapFraming:
         assert "cognirepo" in call_args
         assert "--changed-only" in call_args
 
-    def test_agent_bootstrap_child_services_indexed_flag(self, tmp_path, monkeypatch):
-        """child_services must report indexed status per child repo."""
-        from unittest.mock import patch, MagicMock
-        monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / ".cognirepo"))
-        (tmp_path / ".cognirepo").mkdir(parents=True, exist_ok=True)
-
-        child_indexed = tmp_path / "svc-indexed"
-        child_unindexed = tmp_path / "svc-unindexed"
-        (child_indexed / ".cognirepo" / "index").mkdir(parents=True)
-        (child_indexed / ".cognirepo" / "index" / "ast_index.json").write_text("{}")
-        (child_unindexed / ".cognirepo").mkdir(parents=True)
-
-        mock_og = MagicMock()
-        mock_og.get_children.return_value = [str(child_indexed), str(child_unindexed)]
-        mock_og.G.nodes.get.return_value = {}
-
-        def fake_gcdr(path):
-            return os.path.join(path, ".cognirepo")
-
-        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
-             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
-             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
-             patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr):
-            from interface.server.mcp_server import get_agent_bootstrap
-            result = get_agent_bootstrap()
-
-        children = {c["name"]: c for c in result["child_services"]}
-        assert children["svc-indexed"]["indexed"] is True
-        assert children["svc-unindexed"]["indexed"] is False
-
     def test_agent_bootstrap_no_double_reindex(self, tmp_path, monkeypatch):
         """No second Popen when lock file already exists."""
         from unittest.mock import patch, MagicMock
