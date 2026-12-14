@@ -817,11 +817,11 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
 
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="retrieve_memory")
-    except Exception:  # pylint: disable=broad-except
-        pass
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="retrieve_memory", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     return results
 
 
@@ -1712,12 +1712,12 @@ def episodic_search(
     """
     with _repo_ctx(repo_path):
         result = search_episodes(query, limit, include_archived)
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="episodic_search", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     _behaviour_record_query(query, result)
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="episodic_search")
-    except Exception:  # pylint: disable=broad-except
-        pass
     return result
 
 
@@ -1842,11 +1842,11 @@ def search_docs(query: str, top_k: int = 5, repo_path: str | None = None) -> dic
         result = _traced("search_docs", _search_docs, query=query)
         if isinstance(result, list):
             result = result[:top_k]
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="search_docs")
-    except Exception:  # pylint: disable=broad-except
-        pass
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="search_docs", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     if isinstance(result, dict):
         return result
     out: dict = {"results": result, "count": len(result)}
@@ -2138,7 +2138,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
         try:
             from data.graph.org_graph import get_org_graph as _gog  # pylint: disable=import-outside-toplevel
             _og = _gog()
-            _children = _og.get_children(target_root)
+            _children = _og.get_children(os.path.realpath(target_root))
             for _cp in _children:
                 _nd = _og.G.nodes.get(_cp, {})
                 _entry: dict = {"name": os.path.basename(_cp), "path": _cp}
