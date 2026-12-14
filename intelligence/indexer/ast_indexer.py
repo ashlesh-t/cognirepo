@@ -149,7 +149,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     # staging/ holds real first-party source (k8s.io/apiserver etc.). Repos that
     # use staging/ as a build artifact dir can re-add it via config.json:
     #   {"indexing": {"skip_dirs": ["staging"]}}
-    "vendor", "third_party", "_output", "_artifacts",
+    "vendor", "_vendor", "third_party", "_output", "_artifacts",
     # Swift / iOS (CocoaPods, SwiftPM, Carthage, Xcode build output)
     "Pods", ".build", "Carthage", "DerivedData",
     # Bazel
@@ -1070,22 +1070,29 @@ def _resolve_import_to_file(
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
+    skip_dirs: "frozenset[str] | None" = None,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
-    Returns a repo-relative path string, or None if not resolvable locally.
+    Returns a repo-relative path string, or None if not resolvable locally or
+    if the resolved path sits under a skipped dependency directory (e.g.
+    ``vendor/``, ``_vendor/``, ``third_party/``).
     """
     # Strip leading dots from relative imports
     module_clean = module.lstrip(".")
     if not module_clean:
         return None
 
+    active_skip = _effective_skip_dirs() if skip_dirs is None else skip_dirs
     parts = module_clean.split(".")
     candidates = [
         os.path.join(*parts) + ".py",
         os.path.join(*parts, "__init__.py"),
     ]
     for candidate in candidates:
+        norm_candidate = candidate.replace("\\", "/")
+        if not _filter_skip_dirs({norm_candidate}, active_skip):
+            continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
             if tracked_files is None or candidate in tracked_files:
@@ -2425,9 +2432,14 @@ class ASTIndexer:
                     _imports = _extract_imports_go(_go_tree, _go_source)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
+                    _active_skip = _effective_skip_dirs()
                     for imp in _imports:
                         _target = _resolve_go_import_to_file(imp["module"], _repo_root)
-                        if _target and _target != rel_path:
+                        if (
+                            _target
+                            and _target != rel_path
+                            and _filter_skip_dirs({_target.replace("\\", "/")}, _active_skip)
+                        ):
                             target_node = make_node_id("FILE", _target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
