@@ -791,6 +791,8 @@ class TestSearchToken:
 class TestLinkRepos:
     def test_link_repos_basic_returns_linked_true(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "service_a").mkdir()
+        (tmp_path / "service_b").mkdir()
         src = str(tmp_path / "service_a")
         dst = str(tmp_path / "service_b")
         result = link_repos(src_repo=src, dst_repo=dst, relationship="imports")
@@ -802,6 +804,8 @@ class TestLinkRepos:
 
     def test_link_repos_calls_api_relationship(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "gateway").mkdir()
+        (tmp_path / "auth_svc").mkdir()
         src = str(tmp_path / "gateway")
         dst = str(tmp_path / "auth_svc")
         result = link_repos(src_repo=src, dst_repo=dst, relationship="calls_api")
@@ -810,6 +814,8 @@ class TestLinkRepos:
     def test_link_repos_with_microservice_metadata(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
         from data.graph.org_graph import get_org_graph, invalidate_org_graph
+        (tmp_path / "api_gateway").mkdir()
+        (tmp_path / "auth_service").mkdir()
         src = str(tmp_path / "api_gateway")
         dst = str(tmp_path / "auth_service")
         result = link_repos(
@@ -835,6 +841,8 @@ class TestLinkRepos:
             ("discovered", "DISCOVERED"),
             ("child_of", "CHILD_OF"),
         ]
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
         for rel, kind in mapping:
             result = link_repos(
                 src_repo=str(tmp_path / "a"),
@@ -845,6 +853,8 @@ class TestLinkRepos:
 
     def test_link_repos_unknown_relationship_defaults_to_discovered(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "x").mkdir()
+        (tmp_path / "y").mkdir()
         result = link_repos(
             src_repo=str(tmp_path / "x"),
             dst_repo=str(tmp_path / "y"),
