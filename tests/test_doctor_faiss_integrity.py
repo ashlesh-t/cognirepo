@@ -73,7 +73,7 @@ def test_cmd_doctor_fails_and_suggests_fix_on_corrupt_faiss_index(
     from interface.cli.main import _cmd_doctor
 
     index_dir = tmp_path / ".cognirepo" / "index"
-    index_dir.mkdir(parents=True)
+    index_dir.mkdir(parents=True, exist_ok=True)
     ast_json = index_dir / "ast_index.json"
     ast_json.write_text(
         json.dumps({"files": {"app.py": {"symbols": [{"name": "run"}]}}}),
