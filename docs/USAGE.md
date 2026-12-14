@@ -89,6 +89,12 @@ docker compose up mcp   # Pure MCP server via stdio
 > the current directory as the repo root, so indexing or watching a subdirectory cannot overwrite the
 > parent repo's index.
 >
+> A command that finds the store in a parent directory also runs from that repo root, so `coverage`,
+> `verify-index`, `summarize`, `doctor`, `prime`, `update-directives` and the rest behave as they do there.
+> Paths you type (`summarize --scope`, `seed --path`) stay relative to where you typed them. `export-spec`
+> still writes `./adapters/` in the current directory, `delete` still removes `./.cognirepo`, and `org` /
+> `repos` take the paths as given.
+>
 > `cognirepo serve` (the MCP server) started in a subdirectory, or with `--project-dir` pointing at one,
 > serves the enclosing repo from its root: it changes its working directory to the directory that holds
 > the `.cognirepo/` it found, and roots its file watcher there. The index stores paths relative to that
@@ -649,6 +655,8 @@ keys are absent entirely when no persona is set OR after clearing one (zero beha
 the pre-402 baseline). An unknown persona name is rejected outright — `{"recorded": false,
 "error": "unknown persona '...' — valid: ['caveman', 'mentor', 'pair']"}` — nothing silently
 no-ops. `"none"` is reserved to mean "clear" — it is not a 4th persona.
+Clearing also turns off a persona set globally with `cognirepo user-prefs --set persona …`, for this repo,
+until it is set from the CLI again.
 
 Exactly three personas, each a concrete behavior delta — never a decorative tone label:
 

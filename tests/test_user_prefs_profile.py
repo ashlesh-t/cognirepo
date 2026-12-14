@@ -109,3 +109,13 @@ def test_bootstrap_framing_has_no_preferences_key_when_none(isolated_cognirepo):
         from interface.server.mcp_server import get_agent_bootstrap
         result = get_agent_bootstrap()
     assert "preferences" not in result["framing"]
+
+
+def test_an_agent_can_clear_a_persona_set_from_the_cli(isolated_cognirepo):
+    """Review of #437: the clear only popped the repo key, so the global persona came straight back."""
+    user_memory.set_preference("persona", "caveman")
+    assert BehaviourTracker().record_user_preference("persona", "none")["cleared"]
+    profile = _profile()
+    assert "active_persona" not in profile and "persona" not in profile["explicit_preferences"]
+    user_memory.set_preference("persona", "mentor")               # a later CLI set is newer: it applies again
+    assert _profile()["active_persona"] == "mentor"

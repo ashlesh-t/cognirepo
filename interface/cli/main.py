@@ -4094,6 +4094,33 @@ def _cmd_delete(args) -> None:
 
 from core.config.lock import LockTimeout, busy_message  # noqa: E402  (module-level so main() can name them)
 
+#: These treat the current directory as the repo root: they must not resolve to a parent repo's store from a
+#: subdirectory (COG-92).
+_CWD_ONLY_COMMANDS = frozenset({"init", "setup", "index-repo", "watch", "insights", "ui", "daemon"})
+
+#: These do not move to the repo root. ``serve`` moves itself (it has ``--project-dir``), ``export-spec`` writes
+#: into the current directory (#304), ``delete`` removes ``./.cognirepo``, and ``org`` / ``repos`` take repo paths.
+_KEEP_CWD_COMMANDS = _CWD_ONLY_COMMANDS | {"serve", "export-spec", "delete", "org", "repos"}
+
+
+def _enter_repo_root(args) -> None:
+    """Run a command that found an enclosing repo's store from that repo's root, like git does (COG-92).
+
+    Finding the store is not enough: index keys and ``git status`` paths are relative to the directory that
+    holds it, so anything that walks, writes or names "the repo" through the cwd has to start there. A no-op
+    for a ``COGNIREPO_DIR`` / global store. Paths the user typed stay relative to where they typed them.
+    """
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    start = os.getcwd()
+    root = repo_root_for(start, get_cognirepo_dir())
+    if root == start:
+        return
+    if getattr(args, "scope", None):  # summarize --scope
+        args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
+    if args.command == "seed" and args.path != ".":
+        args.path = os.path.abspath(args.path)
+    os.chdir(root)
+
 #: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and
 #: no longer routes to a model (#269), so nothing uses their output; they are scheduled for removal.
 _MODEL_STACK_COMMANDS = frozenset({"models", "agents", "test-connection", "setup-env"})
@@ -4945,7 +4972,7 @@ def _main():
 
     # These treat the current directory as the repo root: they must not resolve to a parent repo's
     # store from a subdirectory (COG-92). Every other command finds the repo's store like git does.
-    if args.command in ("init", "setup", "index-repo", "watch", "insights", "ui", "daemon"):
+    if args.command in _CWD_ONLY_COMMANDS:
         from core.config.paths import set_upward_search  # pylint: disable=import-outside-toplevel
         set_upward_search(False)
 
@@ -4981,6 +5008,9 @@ def _main():
                     file=sys.stderr,
                 )
                 sys.exit(1)
+
+    if args.command not in _KEEP_CWD_COMMANDS:
+        _enter_repo_root(args)
 
     # ── non-routable commands ──────────────────────────────────────────────
     if args.command == "setup":

@@ -214,6 +214,59 @@ def test_watch_and_insights_stay_cwd_only(tmp_path, monkeypatch):
         except SystemExit:
             pass
         # --help exits before the switch for some commands; assert via the source of truth instead
-    import inspect
-    src = inspect.getsource(cli._main)
-    assert '"watch", "insights", "ui", "daemon"' in src
+    assert {"watch", "insights", "ui", "daemon"} <= cli._CWD_ONLY_COMMANDS
+
+
+def test_commands_from_a_subdirectory_act_on_the_repo_root(tmp_path):
+    """Review of #437: finding the parent store is not enough, the command must run from the repo root."""
+    import json
+    env = {k: v for k, v in os.environ.items() if k not in ("COGNIREPO_DIR", "COGNIREPO_GLOBAL_DIR")}
+    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(_SRC), COGNIREPO_NO_WATCHER="1")
+    repo = tmp_path / "repo"
+    sub = repo / "src"
+    (sub / "pkg").mkdir(parents=True)
+    (sub / "pkg" / "x.py").write_text("def inner_fn():\n    return 2\n", encoding="utf-8")
+
+    def run(cwd, *cmd, stdin=""):
+        return subprocess.run(cmd, cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
+                              timeout=180, check=False)
+
+    def cli(cwd, *args, **kw):
+        return run(cwd, sys.executable, "-m", "interface.cli.main", *args, **kw)
+
+    def git(*args):
+        assert run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args).returncode == 0
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "x")
+    assert cli(repo, "init", "--non-interactive", "--no-index", "--no-link").returncode == 0
+    assert cli(repo, "index-repo", ".", "--no-watch", "--no-embed").returncode == 0
+
+    res = cli(sub, "summarize", "--scope", "pkg")                  # relative to where it was typed
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not (sub / ".cognirepo").exists()
+    assert (repo / ".cognirepo" / "index" / "summaries.json").is_file()
+
+    res = cli(sub, "coverage")
+    assert res.returncode == 0 and "src/" in res.stdout, res.stdout + res.stderr
+
+    with open(sub / "pkg" / "x.py", "a", encoding="utf-8") as f:
+        f.write("\n\ndef added_fn():\n    return 3\n")
+    res = cli(sub, "verify-index")
+    assert res.returncode == 1 and "src/pkg/x.py" in res.stdout, res.stdout + res.stderr
+
+    assert cli(sub, "prime").returncode == 0
+    cli(sub, "doctor")
+    registry = json.loads((tmp_path / "home" / ".cognirepo" / "repos.json").read_text(encoding="utf-8"))
+    assert [r["path"] for r in registry["repos"]] == [str(repo)]
+
+    res = cli(sub, "update-directives")
+    assert res.returncode == 0, res.stderr
+    assert (repo / ".claude" / "CLAUDE.md").is_file()
+    assert sorted(p.name for p in sub.iterdir()) == ["pkg"]
+
+    cli(sub, "delete", stdin="n\n")                               # still looks at ./.cognirepo only
+    assert (repo / ".cognirepo" / "config.json").is_file()
+    assert cli(sub, "export-spec").returncode == 0
+    assert (sub / "adapters").is_dir() and not (repo / "adapters").exists()

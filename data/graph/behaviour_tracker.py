@@ -129,6 +129,18 @@ def _global_preferences() -> dict:
         return {}
 
 
+def _global_set_after(key: str, repo_entry: dict) -> bool:
+    """True if *key* was set from the CLI after *repo_entry* was written."""
+    try:
+        from data.memory.user_memory import preference_updated_at  # pylint: disable=import-outside-toplevel
+        updated = preference_updated_at(key)
+        if not updated:
+            return False
+        return datetime.fromisoformat(updated) > datetime.fromisoformat(repo_entry.get("updated_at", ""))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 _PERSONAS: dict[str, dict[str, str]] = {
     "mentor": {
         "retrieval_depth": "+1 — include episodic context by default",
@@ -764,8 +776,9 @@ class BehaviourTracker:
         a 4th persona name (COGNIREPO-400-D01 — opt-in must allow opting back out).
         """
         if key == "persona" and value.strip().lower() == "none":
+            # A marker, not a delete: a persona set globally (CLI) must stay off in this repo too.
             prefs = self.data.setdefault("user_preferences", {})
-            prefs.pop("persona", None)
+            prefs["persona"] = {"value": None, "updated_at": _now()}
             self.save()
             return {"key": key, "value": None, "recorded": True, "cleared": True}
         if key == "persona" and value not in _PERSONAS:
@@ -783,11 +796,15 @@ class BehaviourTracker:
 
         Merges the global preferences set with ``cognirepo user-prefs --set`` (``~/.cognirepo/user/``)
         under this repo's own (``record_user_preference``), so a repo-level value wins and a value set
-        from the CLI is visible to agents too (COG-62).
+        from the CLI is visible to agents too (COG-62). A cleared persona (value ``None``) hides the global
+        one until it is set again from the CLI.
         """
         raw = self.data.get("user_preferences", {})
         repo = {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
-        return {**_global_preferences(), **repo}
+        merged = {**_global_preferences(), **repo}
+        if "persona" in repo and repo["persona"] is None and _global_set_after("persona", raw["persona"]):
+            merged["persona"] = _global_preferences()["persona"]
+        return {k: v for k, v in merged.items() if v is not None}
 
     def record_query_rewrite(self, original: str, intent: str, context: str = "") -> dict:
         """
