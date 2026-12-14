@@ -8,21 +8,25 @@
 """
 scripts/community_triage.py — welcome / claim replies for issues and PRs.
 
-Three entry points. The first two are driven by a GitHub Actions event payload:
+Three entry points. Only `claim` reads a GitHub Actions event payload:
 
-    community_triage.py claim   # issue_comment  -> .github/workflows/issue-claim.yml
-    community_triage.py pr      # pull_request_target -> .github/workflows/pr-welcome.yml
-    community_triage.py expire  # daily schedule -> .github/workflows/claim-expiry.yml (no payload)
+    community_triage.py claim   # issue_comment       -> .github/workflows/issue-claim.yml
+    community_triage.py pr      # CI run on a PR      -> .github/workflows/pr-welcome.yml
+    community_triage.py expire  # daily               -> .github/workflows/claim-expiry.yml
+
+`pr` is a sweep, not a `pull_request_target` handler: GitHub blocks that trigger by default in
+public repositories, and a fork PR's `pull_request` token cannot comment. It runs when CI starts or
+finishes on a PR (`workflow_run`), with a schedule as a backup, and reads nothing from the trigger.
 
 Safety properties (do not weaken):
   * Never checks out, imports or executes anything from a PR. It only reads the event
     payload and the GitHub REST API, and only posts comments / assigns issues.
-  * Untrusted text (comment bodies, PR bodies) is read from the event JSON file, never
-    interpolated into a shell command.
+  * Untrusted text (comment bodies, PR bodies) is read from the event JSON file or the REST API,
+    never interpolated into a shell command.
   * Every reply carries a hidden marker. Only markers in BOT comments are trusted.
   * One reply per person per issue. The single exception: someone told "taken" who
     claims again once the issue is free is assigned and welcomed.
-  * Replies are delayed by a random 0..TRIAGE_MAX_DELAY_SECONDS so they do not land at
+  * Claim replies are delayed by a random 0..TRIAGE_MAX_DELAY_SECONDS so they do not land at
     bot speed, and the state is re-read AFTER the delay so a maintainer reply or a
     competing claim made in the meantime is respected.
 """
@@ -49,6 +53,8 @@ CLAIM_HOLD_DAYS = 14
 SAME_USER_WINDOW_MINUTES = 10
 # A bot-made assignment with no open PR linking to the issue lapses after this many days.
 CLAIM_EXPIRY_DAYS = 7
+# The scheduled PR sweep welcomes open PRs created within this window.
+PR_SWEEP_LOOKBACK_HOURS = 48
 
 # ── Claim detection ──────────────────────────────────────────────────────────
 
@@ -140,6 +146,10 @@ If anything is unclear, ask here or on [Discord]({discord}). No question is too 
 
 """ + BOT_SIGNATURE
 
+CLAIM_ACCEPTED_OWN_PR = """Thanks, @{user}! {assign_line} Your PR #{pr} already links to it, so there's nothing else to do here. I'll review the PR and update the status there.
+
+""" + BOT_SIGNATURE
+
 CLAIM_DECLINED_ASSIGNED = """Thanks for your interest, @{user}! This issue is already being worked on by @{assignee}, so I can't assign it to you right now.
 
 There are other open [`good first issue`]({label_url}) items that might suit you.
@@ -170,8 +180,10 @@ PR_WRONG_BASE_EXTRA = (
     "\n⚠️ This PR targets `{base}`. Please retarget it to `{branch}` (Edit → base branch).\n")
 
 ISSUE_PR_OPENED = """@{user} has opened #{pr} for this issue. I'll review it and close this issue once the PR is merged.{note} Please hold off on starting separate work on it in the meantime.
-
+{claim_hint}
 """ + BOT_SIGNATURE
+
+ISSUE_PR_CLAIM_HINT = "\n@{user}, comment `/claim` here if you'd like this issue assigned to you.\n"
 
 
 def marker(kind: str, key: object) -> str:
@@ -225,15 +237,20 @@ def _is_bot(user: dict) -> bool:
 # ── Claim flow ───────────────────────────────────────────────────────────────
 
 def decide_claim(commenter: str, assignees: list[str], open_pr: int | None,
-                 winner: str | None, maintainer_replied: bool) -> tuple[str, dict]:
+                 winner: str | None, maintainer_replied: bool,
+                 own_pr: int | None = None) -> tuple[str, dict]:
     """Pure decision for one claim comment. Returns (action, details).
 
     action: quiet | accept | declined_assigned | declined_pr
+    `own_pr` is an open PR linking to the issue that the commenter opened. Their own PR is not a
+    reason to decline them: they are assigned, and details carry {"pr": own_pr}.
     """
     if maintainer_replied or commenter in assignees:
         return "quiet", {}
     if assignees:
         return "declined_assigned", {"assignee": assignees[0]}
+    if own_pr is not None:
+        return "accept", {"pr": own_pr}
     if open_pr is not None:
         return "declined_pr", {"pr": open_pr}
     if winner and winner != commenter:
@@ -242,12 +259,16 @@ def decide_claim(commenter: str, assignees: list[str], open_pr: int | None,
     return "accept", {}
 
 
-def _open_pr_for_issue(repo: str, number: int) -> int | None:
+def _open_prs_for_issue(repo: str, number: int) -> list[tuple[int, str]]:
+    """(PR number, author login) for each open PR whose description closes issue `number`."""
     prs = gh_api(["repos/" + repo + "/pulls?state=open&per_page=100"]) or []
-    for pr in prs:
-        if number in closing_refs(pr.get("body") or "", repo):
-            return int(pr["number"])
-    return None
+    return [(int(pr["number"]), (pr.get("user") or {}).get("login", "")) for pr in prs
+            if number in closing_refs(pr.get("body") or "", repo)]
+
+
+def _open_pr_for_issue(repo: str, number: int) -> int | None:
+    found = _open_prs_for_issue(repo, number)
+    return found[0][0] if found else None
 
 
 # Claim reply kinds: accepted (assigned), pending (welcomed, assignment failed), declined.
@@ -315,7 +336,10 @@ def run_claim(event: dict, repo: str, max_delay: int) -> str:
                    if "pending" in _replies_to(comments, login)), None)
     winner = holder or _find_winner(comments, comment)
 
-    action, d = decide_claim(commenter, assignees, _open_pr_for_issue(repo, number), winner, maintainer_replied)
+    open_prs = _open_prs_for_issue(repo, number)
+    own_pr = next((pr for pr, author in open_prs if author == commenter), None)
+    action, d = decide_claim(commenter, assignees, open_prs[0][0] if open_prs else None,
+                             winner, maintainer_replied, own_pr=own_pr)
     if "declined" in replied and action != "accept":
         return "skip: already replied"
     links = _links(repo)
@@ -335,8 +359,12 @@ def run_claim(event: dict, repo: str, max_delay: int) -> str:
         kind = "accepted" if ok else "pending"
         assign_line = (f"I've assigned #{number} to you." if ok
                        else f"#{number} is yours. I'll assign it to you shortly.")
-        body = CLAIM_ACCEPTED.format(user=commenter, n=number, assign_line=assign_line,
-                                     branch=REVIEW_TARGET_BRANCH, days=CLAIM_EXPIRY_DAYS, **links)
+        if d.get("pr"):
+            body = CLAIM_ACCEPTED_OWN_PR.format(user=commenter, assign_line=assign_line, pr=d["pr"])
+        else:
+            body = CLAIM_ACCEPTED.format(user=commenter, n=number, assign_line=assign_line,
+                                         branch=REVIEW_TARGET_BRANCH, days=CLAIM_EXPIRY_DAYS,
+                                         **links)
     _post_comment(repo, number, f"{marker('claim-' + kind, commenter)}\n{body}")
     return f"posted: {action}"
 
@@ -351,7 +379,8 @@ def _assigned_by_bot_at(repo: str, number: int, login: str) -> dt.datetime | Non
     if not mine:
         return None
     last = max(mine, key=lambda e: e["created_at"])
-    return _parse_time(last["created_at"]) if _is_bot(last.get("actor") or {}) else None
+    # On an "assigned" event GitHub puts the assignee in `actor`; whoever assigned is in `assigner`.
+    return _parse_time(last["created_at"]) if _is_bot(last.get("assigner") or {}) else None
 
 
 def run_expire(repo: str, now: dt.datetime | None = None) -> list[str]:
@@ -391,21 +420,22 @@ def run_expire(repo: str, now: dt.datetime | None = None) -> list[str]:
 
 
 # ── PR flow ──────────────────────────────────────────────────────────────────
+# GitHub blocks `pull_request_target` by default in public repositories (since 2026-12-02: every
+# run ended in startup_failure), and a fork PR's `pull_request` token cannot comment. So PRs are
+# welcomed by a sweep that runs from the default branch and reads open PRs from the REST API. It
+# never sees PR code, and the markers make it safe to run as often as it is triggered.
 
-def run_pr(event: dict, repo: str, max_delay: int) -> str:
-    pr = event.get("pull_request") or {}
-    author = (pr.get("user") or {}).get("login", "")
-    if (event.get("action") not in {"opened", "reopened"} or _is_bot(pr.get("user") or {})
-            or pr.get("author_association") == "OWNER"):
-        return "skip: not an eligible PR"
-
+def welcome_pr(pr: dict, repo: str) -> str:
+    """Thank one PR and, when its linked issue is not the author's, tell the issue. Idempotent."""
     number = int(pr["number"])
-    _pause(max_delay)
-
+    author = (pr.get("user") or {}).get("login", "")
     pr_comments = _list_comments(repo, number)
     pr_mark = marker("pr", number)
     if _already_posted(pr_comments, pr_mark):
         return "skip: already replied"
+    if any(c.get("author_association") == "OWNER" and not _is_bot(c.get("user") or {})
+           for c in pr_comments):
+        return "skip: maintainer replied"
 
     base = (pr.get("base") or {}).get("ref", "")
     extra = ""
@@ -434,28 +464,53 @@ def run_pr(event: dict, repo: str, max_delay: int) -> str:
     issue_mark = marker("issue-pr", author)
     if _already_posted(issue_comments, issue_mark):
         return "posted: pr thanks (issue already notified)"
-    note = ""
+    note, claim_hint = "", ""
     others = [a for a in assignees if a != author]
     if others:
         note = f" (Heads-up @{others[0]}: this was assigned to you.)"
-    _post_comment(repo, issue_number, f"{issue_mark}\n" + ISSUE_PR_OPENED.format(user=author, pr=number, note=note))
+    else:
+        # GitHub only assigns people who commented on the issue, so the author has to claim it.
+        claim_hint = ISSUE_PR_CLAIM_HINT.format(user=author)
+    _post_comment(repo, issue_number, f"{issue_mark}\n" + ISSUE_PR_OPENED.format(
+        user=author, pr=number, note=note, claim_hint=claim_hint))
     return "posted: pr thanks + issue notice"
+
+
+def run_pr_sweep(repo: str, now: dt.datetime | None = None) -> list[str]:
+    """Welcome contributor PRs opened in the last PR_SWEEP_LOOKBACK_HOURS.
+
+    PRs by the owner or by bots are skipped, and so is any PR a maintainer has already answered by
+    hand. One PR that fails does not stop the sweep.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(hours=PR_SWEEP_LOOKBACK_HOURS)
+    pages = gh_api([f"repos/{repo}/pulls?state=open&per_page=100", "--paginate", "--slurp"]) or []
+    out: list[str] = []
+    for pr in (p for page in pages for p in (page if isinstance(page, list) else [page])):
+        if (_is_bot(pr.get("user") or {}) or pr.get("author_association") == "OWNER"
+                or _parse_time(pr["created_at"]) < cutoff):
+            continue
+        try:
+            result = welcome_pr(pr, repo)
+        except RuntimeError as exc:
+            result = f"error: {exc}"
+        out.append(f"#{pr['number']}: {result}")
+    return out
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[1] not in {"claim", "pr", "expire"}:
         print("usage: community_triage.py claim|pr|expire", file=sys.stderr)
         return 2
-    if argv[1] == "expire":
-        released = run_expire(os.environ["GITHUB_REPOSITORY"])
-        print("\n".join(released) or "nothing to release")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    if argv[1] in {"expire", "pr"}:
+        lines = run_expire(repo) if argv[1] == "expire" else run_pr_sweep(repo)
+        print("\n".join(lines) or "nothing to do")  # visible in the Actions log
         return 0
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
         event = json.load(fh)
-    repo = os.environ["GITHUB_REPOSITORY"]
     max_delay = int(os.environ.get("TRIAGE_MAX_DELAY_SECONDS", DEFAULT_MAX_DELAY_SECONDS))
-    result = (run_claim if argv[1] == "claim" else run_pr)(event, repo, max_delay)
-    print(result)  # visible in the Actions log
+    print(run_claim(event, repo, max_delay))  # visible in the Actions log
     return 0
 
 

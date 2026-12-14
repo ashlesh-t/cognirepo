@@ -269,13 +269,14 @@ class TestContextPackRepoPaths:
         assert "token_count" in result
 
     def test_context_pack_nonexistent_repo_path_returns_gracefully(self, isolated_cognirepo, tmp_path):
-        """MCP context_pack with a non-initialized repo_path returns empty sections, not a crash."""
+        """MCP context_pack with a nonexistent repo_path returns the structured invalid_repo_path error, not a crash."""
         from interface.server.mcp_server import context_pack
-        with patch("interface.tools.context_pack.hybrid_retrieve", return_value=[]):
-            with patch("interface.tools.context_pack.episodic_bm25_filter", return_value=[]):
-                result = context_pack("anything", repo_path=str(tmp_path / "no_such_dir"))
+        bad_path = str(tmp_path / "no_such_dir")
+        result = context_pack("anything", repo_path=bad_path)
         assert isinstance(result, dict)
-        assert "sections" in result
+        assert result.get("code") == "invalid_repo_path"
+        assert result.get("repo_path") == bad_path
+        assert result.get("error")
 
     def test_context_pack_repo_path_preserves_query(self, isolated_cognirepo, tmp_path):
         """Query string must survive the repo_path scoping."""

@@ -61,6 +61,11 @@ def get_preference(key: str, default=None):
     return entry.get("value", default)
 
 
+def preference_updated_at(key: str) -> "str | None":
+    """When *key* was last set (ISO 8601, UTC), or None."""
+    return _load(_BEHAVIOUR_FILE).get(key, {}).get("updated")
+
+
 def list_preferences() -> dict:
     """Return all stored user preferences as {key: value} (timestamps stripped)."""
     return {k: v.get("value") for k, v in _load(_BEHAVIOUR_FILE).items()}
