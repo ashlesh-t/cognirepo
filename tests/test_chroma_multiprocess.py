@@ -153,6 +153,150 @@ class TestMultiProcessAdds:
         assert not corrupt, f"a healthy store was quarantined: {corrupt}"
 
 
+_STALE = "Error executing plan: Internal error: Error creating hnsw segment reader: Nothing found on disk"
+
+
+class TestStaleSegmentRecovery:
+    """A reader that loaded the HNSW segment before a writer in another process put it on disk keeps
+    failing with ``_STALE`` for the life of its client (the racing test above, ~1 in 10 runs). The
+    adapter re-opens the store and retries; any other error still surfaces."""
+
+    def _db(self, tmp_path):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        db = ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        db.add(_vec(1, 0), "only", 0.5)
+        return db
+
+    def test_a_stale_segment_is_reopened_and_the_query_answered(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        db = self._db(tmp_path)
+        stale_col, stale_client = db._col, db._client
+
+        def boom(**_kw):
+            raise InternalError(_STALE)
+        monkeypatch.setattr(stale_col, "query", boom)
+        assert [r["text"] for r in db.search(_vec(1, 0), top_k=1)] == ["only"]
+        assert db._col is not stale_col and db._client is not stale_client
+        assert db.search_with_scores(_vec(1, 0), top_k=1)[0]["text"] == "only"
+
+    def test_other_errors_are_not_swallowed(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        db = self._db(tmp_path)
+        reopened = []
+        monkeypatch.setattr(db, "_reopen", lambda: reopened.append(1))
+
+        def boom(**_kw):
+            raise InternalError("Error executing plan: something else")
+        monkeypatch.setattr(db._col, "query", boom)
+        with pytest.raises(InternalError, match="something else"):
+            db.search(_vec(1, 0), top_k=1)
+        assert not reopened
+
+    def test_a_segment_that_stays_missing_is_raised_after_bounded_retries(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db import chroma_adapter
+        db = self._db(tmp_path)
+        reopened = []
+        monkeypatch.setattr(db, "_reopen", lambda: reopened.append(1))
+
+        def boom(**_kw):
+            raise InternalError(_STALE)
+        monkeypatch.setattr(db._col, "query", boom)
+        with pytest.raises(InternalError, match="Nothing found on disk"):
+            db.search(_vec(1, 0), top_k=1)
+        assert len(reopened) == chroma_adapter._STALE_SEGMENT_TRIES - 1
+
+    def test_reopen_evicts_only_this_store_from_chromas_cache(self, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        db = self._db(tmp_path)
+        other = ChromaDBAdapter(path=str(tmp_path / "other"))
+        other.add(_vec(2, 0), "elsewhere", 0.5)
+        other_system = SharedSystemClient._identifier_to_system[other._client._identifier]
+        db._reopen()
+        assert SharedSystemClient._identifier_to_system[other._client._identifier] is other_system
+        assert other.search(_vec(2, 0), top_k=1)[0]["text"] == "elsewhere"
+        assert db.search(_vec(1, 0), top_k=1)[0]["text"] == "only"
+
+
+_BUSY = "Query error: Database error: error returned from database: (code: 5) database is locked"
+
+
+class TestBusyOpen:
+    """Opening while another process creates or writes the store can hit SQLITE_BUSY in chroma's system
+    start (CI #437 and development b3f88da, 4-6 concurrent openers). Chroma surfaces it either directly or
+    as an ``AttributeError`` from stopping the never-started system, with the busy error chained; and it
+    keeps the half-started system cached under the path. The open is retried; other errors still raise."""
+
+    def _flaky_open(self, monkeypatch, failures):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        real = ChromaDBAdapter._attempt_open
+        calls = []
+
+        def attempt(self, path, name):
+            calls.append(path)
+            if failures:
+                raise failures.pop(0)
+            return real(self, path, name)
+        monkeypatch.setattr(ChromaDBAdapter, "_attempt_open", attempt)
+        return calls
+
+    @staticmethod
+    def _chained_busy():
+        from chromadb.errors import InternalError
+        try:
+            try:
+                raise InternalError(_BUSY)
+            except InternalError:
+                raise AttributeError("'RustBindingsAPI' object has no attribute 'bindings'")  # pylint: disable=raise-missing-from
+        except AttributeError as exc:
+            return exc
+
+    def test_a_busy_open_of_an_existing_store_is_retried(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        ChromaDBAdapter(path=str(tmp_path / "chroma")).add(_vec(1, 0), "kept", 0.5)
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY), self._chained_busy(), InternalError(_BUSY)])
+        db = ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == 4 and db.search(_vec(1, 0), top_k=1)[0]["text"] == "kept"
+
+    def test_a_busy_first_time_creation_is_retried(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY)])
+        db = ChromaDBAdapter(path=str(tmp_path / "new"))
+        db.add(_vec(2, 0), "fresh", 0.5)
+        assert len(calls) == 2 and db.count() == 1
+
+    def test_busy_retries_are_bounded(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db import chroma_adapter
+        monkeypatch.setattr(chroma_adapter.time, "sleep", lambda _s: None)
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY)] * 50)
+        with pytest.raises(InternalError, match="database is locked"):
+            chroma_adapter.ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == chroma_adapter._BUSY_OPEN_TRIES
+
+    def test_other_open_errors_are_not_retried(self, tmp_path, monkeypatch):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        calls = self._flaky_open(monkeypatch, [RuntimeError("disk I/O error")])
+        with pytest.raises(RuntimeError, match="disk I/O error"):
+            ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == 1
+
+    def test_the_half_started_system_is_evicted_before_the_retry(self, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+        from core.vector_db.chroma_adapter import _evict_cached_system, _is_sqlite_busy
+        path = str(tmp_path / "chroma")
+        SharedSystemClient._identifier_to_system[path] = object()      # what a failed start leaves behind
+        SharedSystemClient._identifier_to_refcount[path] = 0
+        _evict_cached_system(path)
+        assert path not in SharedSystemClient._identifier_to_system
+        assert path not in SharedSystemClient._identifier_to_refcount
+        assert _is_sqlite_busy(self._chained_busy()) and not _is_sqlite_busy(RuntimeError("other"))
+
+
 class TestIdAllocation:
     def _db(self, tmp_path):
         from core.vector_db.chroma_adapter import ChromaDBAdapter

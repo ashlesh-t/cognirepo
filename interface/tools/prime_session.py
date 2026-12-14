@@ -19,6 +19,15 @@ import os
 from core.config.paths import get_path
 
 
+def _stuck_tombstones() -> list[str]:
+    """Deleted files hidden but not purged well past the grace window (COGNIREPO-169)."""
+    try:
+        from intelligence.indexer import tombstones  # pylint: disable=import-outside-toplevel
+        return tombstones.expired(grace=max(tombstones.grace_secs() * 5, 300))
+    except Exception:  # pylint: disable=broad-except
+        return []
+
+
 def _detect_blind_spots(index_health: dict) -> list[str]:
     """
     Derive known blind spots from the current index state.
@@ -59,16 +68,20 @@ def _detect_blind_spots(index_health: dict) -> list[str]:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         import os as _os  # pylint: disable=import-outside-toplevel
         kg = KnowledgeGraph()
-        pkl_path = get_path("graph/graph.pkl")
+        from data.graph.backend import graph_store_path  # pylint: disable=import-outside-toplevel
+        pkl_path = graph_store_path()
         pkl_exists = _os.path.exists(pkl_path)
-        if kg.G.number_of_nodes() == 0:
+        # An empty graph is only a problem when something was indexed (#278): a new or empty repo
+        # legitimately has a graph file with 0 nodes, and check 2 above already says nothing is indexed.
+        # (A graph file that cannot be read is quarantined on load, so it never reaches this branch.)
+        if kg.node_count() == 0 and index_health.get("symbols", 0) > 0:
             if pkl_exists:
                 spots.append(
                     "Knowledge graph file exists but loaded empty (likely corrupted). "
                     "Cross-file call relationships unavailable. "
                     "Run: cognirepo index-repo . to rebuild."
                 )
-            elif index_health.get("symbols", 0) > 0:
+            else:
                 spots.append(
                     "Knowledge graph not built — who_calls() and subgraph() unavailable. "
                     "Run: cognirepo index-repo ."
@@ -186,6 +199,29 @@ def _detect_blind_spots(index_health: dict) -> list[str]:
     return spots
 
 
+_RECENT_DECISIONS = 3
+
+
+def _recorded_decisions(limit: int) -> list:
+    """The newest ``record_decision`` entries as ``{text, type, ts[, affected_files]}``, newest first."""
+    from data.memory.episodic_memory import get_history  # pylint: disable=import-outside-toplevel
+    out: list = []
+    for ev in reversed(get_history(limit=500)):
+        meta = ev.get("metadata") or {}
+        if meta.get("type") != "decision":
+            continue
+        summary = str(meta.get("summary") or ev.get("event", "")).strip()
+        rationale = str(meta.get("rationale") or "").strip()
+        item = {"text": (f"{summary} — {rationale}" if rationale else summary)[:600],
+                "type": "decision", "ts": ev.get("time", "")}
+        if meta.get("affected_files"):
+            item["affected_files"] = list(meta["affected_files"])[:5]
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def prime_session() -> dict:
     """
     Generate a session bootstrap brief.
@@ -224,13 +260,23 @@ def prime_session() -> dict:
     except Exception:  # pylint: disable=broad-except
         pass
 
+    # ── decisions recorded with record_decision() (COG-64) ───────────────────
+    # They live in the episodic log, not the learning store above, so they were missing from the
+    # brief. Newest first, ahead of the learnings; the learnings only fill whatever slots remain.
+    try:
+        decisions = _recorded_decisions(limit=_RECENT_DECISIONS)
+        if decisions:
+            brief["recent_decisions"] = (decisions + brief["recent_decisions"])[:_RECENT_DECISIONS]
+    except Exception:  # pylint: disable=broad-except
+        pass
+
     # ── entry points from knowledge graph (top symbols by in-degree) ─────────
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         kg = KnowledgeGraph()
-        if kg.G.number_of_nodes() > 0:
+        if kg.node_count() > 0:
             top = sorted(
-                [(n, d) for n, d in kg.G.in_degree() if not n.startswith("concept::")],
+                [(n, d) for n, d in kg.in_degrees() if not n.startswith("concept::")],
                 key=lambda x: x[1],
                 reverse=True,
             )[:5]
@@ -293,6 +339,12 @@ def prime_session() -> dict:
     # ── known blind spots ─────────────────────────────────────────────────────
     try:
         brief["known_blind_spots"] = _detect_blind_spots(brief["index_health"])
+        _stuck = _stuck_tombstones()
+        if _stuck:
+            brief["known_blind_spots"].append(
+                f"{len(_stuck)} deleted file(s) are hidden but not purged from the index "
+                f"({', '.join(_stuck[:3])}). Run: cognirepo index-repo --changed-only"
+            )
     except Exception:  # pylint: disable=broad-except
         pass  # always best-effort — never block the brief
 

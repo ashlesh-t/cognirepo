@@ -87,6 +87,7 @@ MAX_SESSIONS = DEFAULT_LIMITS["max_sessions"]
 MAX_FILES_PER_SESSION = DEFAULT_LIMITS["max_files_per_session"]
 MAX_COOC_PARTNERS = DEFAULT_LIMITS["max_cooc_partners"]
 MAX_TERMS = DEFAULT_LIMITS["max_terms"]
+MAX_TERM_LENGTH = 40
 MAX_ERROR_FILES = DEFAULT_LIMITS["max_error_files"]
 #: a single prune that drops at least this many entries in total is logged at INFO (an overflow or the
 #: first shrink of an old oversized file); routine one-entry trims are DEBUG
@@ -120,6 +121,27 @@ _MOOD_FLOW_WINDOW = timedelta(minutes=20)
 
 # Reserved "persona" preference values (COGNIREPO-402) — opt-in only, never auto-enabled.
 # Each behavior delta must be concrete (retrieval depth / verbosity / tone), never decorative.
+def _global_preferences() -> dict:
+    """Preferences set from the CLI (``cognirepo user-prefs --set``); empty if none or unreadable."""
+    try:
+        from data.memory.user_memory import list_preferences  # pylint: disable=import-outside-toplevel
+        return {k: v for k, v in list_preferences().items() if not str(k).startswith("memory:")}
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+
+def _global_set_after(key: str, repo_entry: dict) -> bool:
+    """True if *key* was set from the CLI after *repo_entry* was written."""
+    try:
+        from data.memory.user_memory import preference_updated_at  # pylint: disable=import-outside-toplevel
+        updated = preference_updated_at(key)
+        if not updated:
+            return False
+        return datetime.fromisoformat(updated) > datetime.fromisoformat(repo_entry.get("updated_at", ""))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 _PERSONAS: dict[str, dict[str, str]] = {
     "mentor": {
         "retrieval_depth": "+1 — include episodic context by default",
@@ -242,7 +264,9 @@ class BehaviourTracker:
             },
         }
         # read once per tracker, not per edit: record_file_edit runs on every file change
-        self._max_files_per_session = behaviour_limits()["max_files_per_session"]
+        limits = behaviour_limits()
+        self._max_files_per_session = limits["max_files_per_session"]
+        self._max_query_text = limits["max_query_text"]
         self._load()
         # Snapshot of interaction_style as of load time — used by save() to tell
         # apart "this instance's own new queries" from "another writer already
@@ -323,12 +347,28 @@ class BehaviourTracker:
         if n:
             dropped["file_edit_cooccurrence"] = n
 
-        terms = d.get("interaction_style", {}).get("terminology", {})
-        if len(terms) > lim["max_terms"]:
-            top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
-            dropped["terminology"] = len(terms) - len(top)
-            terms.clear()
-            terms.update(top)
+        style = d.get("interaction_style", {})
+        terms = style.get("terminology", {})
+        if terms:
+            if any(len(k) > MAX_TERM_LENGTH for k in terms):
+                merged: dict[str, int] = {}
+                for k, v in terms.items():
+                    tk = k[:MAX_TERM_LENGTH]
+                    merged[tk] = merged.get(tk, 0) + v
+                terms.clear()
+                terms.update(merged)
+            if len(terms) > lim["max_terms"]:
+                top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
+                dropped["terminology"] = len(terms) - len(top)
+                terms.clear()
+                terms.update(top)
+
+        qpatterns = style.get("query_patterns")
+        if isinstance(qpatterns, list):
+            max_qt = lim["max_query_text"]
+            for i, q in enumerate(qpatterns):
+                if isinstance(q, str) and len(q) > max_qt:
+                    qpatterns[i] = q[:max_qt]
 
         for ep in d.get("error_patterns", {}).values():
             if isinstance(ep, dict) and len(ep.get("files", ())) > lim["max_error_files"]:
@@ -426,6 +466,7 @@ class BehaviourTracker:
         Log a retrieval event. Adds QUERY node + QUERIED_WITH edges to graph.
         faiss_rows — parallel list of vector DB row indices for retrieved_symbols.
         """
+        query_text = query_text[:self.__dict__.get("_max_query_text", MAX_QUERY_TEXT)]
         self.data["query_history"][query_id] = {
             "query_text": query_text,
             "timestamp": _now(),
@@ -449,7 +490,8 @@ class BehaviourTracker:
         for word in query_text.lower().split():
             word = word.strip(".,!?;:()'\"")
             if len(word) > 3:
-                terms[word] = terms.get(word, 0) + 1
+                term = word[:MAX_TERM_LENGTH]
+                terms[term] = terms.get(term, 0) + 1
         # infer preferred depth from median query length
         avg_len = sum(len(q) for q in patterns) / max(len(patterns), 1)
         style["preferred_depth"] = (
@@ -637,7 +679,7 @@ class BehaviourTracker:
         if code_focus_pct > 60:
             hints_parts.append("focuses on code/symbols, not prose")
         if top_terms:
-            hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+            hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
 
         # Use cached snapshot when patterns were cleared after summarization
         framing_hints = (
@@ -755,8 +797,9 @@ class BehaviourTracker:
         a 4th persona name (COGNIREPO-400-D01 — opt-in must allow opting back out).
         """
         if key == "persona" and value.strip().lower() == "none":
+            # A marker, not a delete: a persona set globally (CLI) must stay off in this repo too.
             prefs = self.data.setdefault("user_preferences", {})
-            prefs.pop("persona", None)
+            prefs["persona"] = {"value": None, "updated_at": _now()}
             self.save()
             return {"key": key, "value": None, "recorded": True, "cleared": True}
         if key == "persona" and value not in _PERSONAS:
@@ -770,9 +813,19 @@ class BehaviourTracker:
         return {"key": key, "value": value, "recorded": True}
 
     def get_preferences(self) -> dict:
-        """Return {key: value} for all stored user preferences (latest values only)."""
+        """Return {key: value} for all stored user preferences (latest values only).
+
+        Merges the global preferences set with ``cognirepo user-prefs --set`` (``~/.cognirepo/user/``)
+        under this repo's own (``record_user_preference``), so a repo-level value wins and a value set
+        from the CLI is visible to agents too (COG-62). A cleared persona (value ``None``) hides the global
+        one until it is set again from the CLI.
+        """
         raw = self.data.get("user_preferences", {})
-        return {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        repo = {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        merged = {**_global_preferences(), **repo}
+        if "persona" in repo and repo["persona"] is None and _global_set_after("persona", raw["persona"]):
+            merged["persona"] = _global_preferences()["persona"]
+        return {k: v for k, v in merged.items() if v is not None}
 
     def record_query_rewrite(self, original: str, intent: str, context: str = "") -> dict:
         """
@@ -900,7 +953,7 @@ class BehaviourTracker:
             summary = (
                 f"User interaction style: prefers {depth} answers. "
                 f"Most common question type: {top_qtype}. "
-                f"Common terminology: {', '.join(top_terms) if top_terms else 'N/A'}. "
+                f"Common terminology: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms) if top_terms else 'N/A'}. "
                 f"Recent query examples: {' | '.join(q[:80] for q in sample_queries)}."
             )
             self._store_fn(summary, source="interaction_style")
@@ -911,7 +964,7 @@ class BehaviourTracker:
             if top_qtype not in ("N/A", "other"):
                 hints_parts.append(f"often asks '{top_qtype}' questions")
             if top_terms:
-                hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+                hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
             style["framing_hints"] = "; ".join(hints_parts)
             style["last_summarized"] = _now()
             # Clear buffer after summarising so next batch is fresh

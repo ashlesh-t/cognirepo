@@ -14,6 +14,7 @@ Checks that the installed package is self-consistent:
 - cognirepo CLI entry point exists and responds to --version / --help
 """
 import importlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +49,7 @@ def test_hard_dependencies_importable():
         "python-dotenv": "dotenv",
         "httpx": "httpx",
         "anthropic": "anthropic",
+        "chromadb": "chromadb",
     }
     failures = []
     for pkg_name, import_name in hard_deps.items():
@@ -94,4 +96,48 @@ def test_no_dev_path_imports():
     violations = [d for d in dev_only if any(m.startswith(d) for m in loaded)]
     assert not violations, (
         f"Dev-only modules loaded at runtime: {violations}"
+    )
+
+
+def _declared_dependencies() -> dict:
+    """{normalised name: full requirement string} for pyproject [project].dependencies."""
+    import tomllib  # pylint: disable=import-outside-toplevel
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    out = {}
+    for req in data["project"]["dependencies"]:
+        name = re.split(r"[<>=!~\[; ]", req, maxsplit=1)[0]
+        out[name.lower().replace("_", "-")] = req
+    return out
+
+
+def test_default_vector_backend_is_a_declared_dependency():
+    """#305: `init` writes vector_backend "chroma", so chromadb must ship with `pip install cognirepo`.
+
+    requirements.txt is not installed with the wheel, so a dependency present only there passes in
+    the dev venv and fails `doctor` on a clean install.
+    """
+    deps = _declared_dependencies()
+    assert "chromadb" in deps, "chromadb (the default vector backend) is missing from pyproject dependencies"
+
+
+def test_filelock_floor_excludes_vulnerable_releases():
+    """#365: the wheel must not accept a filelock release with the 2026-12-03 advisories (fixed in 4.3.0)."""
+    from packaging.requirements import Requirement  # pylint: disable=import-outside-toplevel
+    spec = Requirement(_declared_dependencies()["filelock"]).specifier
+    assert not list(spec.filter(["3.12.0", "4.2.4", "4.2.12"])), f"{spec} still accepts a vulnerable filelock"
+    assert spec.contains("4.3.0")
+    lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    pins = [Requirement(ln) for ln in lines if ln.startswith("filelock==")]
+    assert len(pins) == 1, "requirements.txt must pin filelock exactly once"
+    pinned = next(iter(pins[0].specifier)).version
+    assert spec.contains(pinned), f"requirements.txt pins filelock {pinned}, outside pyproject's {spec}"
+
+
+def test_chromadb_pin_matches_requirements_txt():
+    """The pyproject pin and requirements.txt must not drift apart."""
+    pinned = _declared_dependencies()["chromadb"]
+    lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert pinned.replace(" ", "") in [ln.strip() for ln in lines], (
+        f"pyproject says {pinned!r}; requirements.txt has "
+        f"{[ln for ln in lines if ln.lower().startswith('chromadb')]}"
     )

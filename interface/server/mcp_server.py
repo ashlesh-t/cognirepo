@@ -14,8 +14,10 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import threading
 import time
+from functools import wraps
 from mcp.server.fastmcp import FastMCP
 
 from core.config.logging import setup_logging, new_trace_id
@@ -39,6 +41,7 @@ from data.memory.learning_store import get_learning_store
 from data.memory.embeddings import evict_model
 from interface.server.learning_middleware import intercept_after_store, intercept_after_episode
 from interface.server.idle_manager import get_idle_manager
+from interface.server import client_session as _cs_mod
 
 _CONFLICT_OVERLAP_THRESHOLD = 0.35  # word-overlap ratio that triggers conflict warning
 
@@ -50,6 +53,109 @@ _TOOL_ACQUIRE_TIMEOUT = float(os.environ.get("COGNIREPO_CB_ACQUIRE_TIMEOUT_SEC",
 _TOOL_SEMAPHORE = threading.BoundedSemaphore(_TOOL_MAX_CONCURRENT)
 
 mcp = FastMCP("cognirepo")
+
+
+class RepoPathError(ValueError):
+    """Raised when an MCP tool receives a repo_path outside the allowed roots."""
+
+    HINT = "Run 'cognirepo init' in that repository to register it in ~/.cognirepo/repos.json."
+
+    def __init__(self, repo_path: str, reason: str, hint: str | None = None):
+        super().__init__(reason)
+        self.repo_path = repo_path
+        self.reason = reason
+        self.hint = hint or self.HINT
+
+    def to_dict(self) -> dict:
+        return {
+            "error": self.reason,
+            "code": "invalid_repo_path",
+            "repo_path": self.repo_path,
+            "hint": self.hint,
+        }
+
+
+def _is_within_root(real_target: str, real_root: str) -> bool:
+    try:
+        return os.path.commonpath([real_target, real_root]) == real_root
+    except ValueError:
+        return False
+
+
+def _allowed_repo_roots() -> list[str]:
+    """Return canonicalized allowed repository roots: the server's own project
+    directory plus every directory registered in ~/.cognirepo/repos.json."""
+    from core.config import repo_registry  # pylint: disable=import-outside-toplevel
+
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str | None) -> None:
+        if not candidate or not isinstance(candidate, str):
+            return
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+        if os.path.isdir(real) and real not in seen:
+            seen.add(real)
+            roots.append(real)
+
+    _add(_server_repo_root())
+    for row in repo_registry.load():
+        _add(row.get("path"))
+    return roots
+
+
+def _resolve_allowed_repo_path(repo_path: str) -> tuple[str, str]:
+    """Validate *repo_path* against the allowed-roots policy (#361).
+
+    Resolves symlinks with ``os.path.realpath`` and verifies that the target is
+    an existing directory equal to or inside either the server's own project
+    directory or a repository registered in ``~/.cognirepo/repos.json``.
+
+    Returns ``(real_target, matched_root)`` on success, or raises
+    :class:`RepoPathError` before any store access or side effect.
+    """
+    if not isinstance(repo_path, str) or not repo_path.strip():
+        raise RepoPathError(str(repo_path), "repo_path must be a non-empty directory path.")
+
+    real_target = os.path.realpath(os.path.abspath(os.path.expanduser(repo_path)))
+    if not os.path.isdir(real_target):
+        raise RepoPathError(
+            repo_path,
+            f"repo_path does not exist or is not a directory: {repo_path}",
+        )
+
+    matches = [root for root in _allowed_repo_roots() if _is_within_root(real_target, root)]
+    if not matches:
+        raise RepoPathError(
+            repo_path,
+            f"repo_path is outside allowed repositories (must be the server project or registered in ~/.cognirepo/repos.json): {repo_path}",
+        )
+    # Prefer the most specific (deepest) matching root.
+    matched_root = max(matches, key=len)
+    return real_target, matched_root
+
+
+_raw_mcp_tool = mcp.tool
+
+
+def _validated_mcp_tool(*dargs, **dkwargs):
+    """Wrap every registered MCP tool so RepoPathError always returns the shared error dict."""
+    raw_decorator = _raw_mcp_tool(*dargs, **dkwargs)
+
+    def _decorate(fn):
+        @wraps(fn)
+        def _wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except RepoPathError as exc:
+                return exc.to_dict()
+
+        return raw_decorator(_wrapped)
+
+    return _decorate
+
+
+mcp.tool = _validated_mcp_tool  # type: ignore[method-assign]
 
 # ── lazy singletons for graph + indexer ──────────────────────────────────────
 _GRAPH = None  # pylint: disable=invalid-name
@@ -82,16 +188,22 @@ def _init_mcp_session() -> None:
 def _record_mcp_tool_call(tool_name: str, query_summary: str, result_summary: str) -> None:
     """Append a tool call as an exchange to the MCP session (best-effort)."""
     global _MCP_SESSION  # pylint: disable=global-statement
-    if _MCP_SESSION is None:
+    cs = _cs_mod.CURRENT.get()
+    if (cs.mcp_session if cs is not None else _MCP_SESSION) is None:
         return
     try:
         from intelligence.orchestrator.session import append_exchange  # pylint: disable=import-outside-toplevel
         with _SESSION_LOCK:
-            _MCP_SESSION = append_exchange(
-                _MCP_SESSION,
-                user_msg=f"[tool:{tool_name}] {query_summary}"[:500],
-                assistant_msg=result_summary[:500],
-            )
+            if cs is not None:        # a shared worker: this client's own log, not the process-wide one
+                cs.mcp_session = append_exchange(
+                    cs.mcp_session, user_msg=f"[tool:{tool_name}] {query_summary}"[:500],
+                    assistant_msg=result_summary[:500])
+            else:
+                _MCP_SESSION = append_exchange(
+                    _MCP_SESSION,
+                    user_msg=f"[tool:{tool_name}] {query_summary}"[:500],
+                    assistant_msg=result_summary[:500],
+                )
     except Exception as exc:  # pylint: disable=broad-except
         logger.debug("MCP session append failed (non-fatal): %s", exc)
 
@@ -108,8 +220,26 @@ def _get_graph():
                 from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
                 _GRAPH = KnowledgeGraph()
                 return _GRAPH
+    if not _backend_is_current(_GRAPH):
+        # storage.graph_backend changed under a running server (console toggle / `graph migrate`): follow it on
+        # the next call rather than keep reading, and saving to, the store that was just migrated away from.
+        with _SINGLETON_LOCK:
+            if not _backend_is_current(_GRAPH):
+                from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+                _GRAPH = KnowledgeGraph()
+                if _INDEXER is not None:
+                    _INDEXER.graph = _GRAPH
+                return _GRAPH
     _revalidate(_GRAPH)
     return _GRAPH
+
+
+def _backend_is_current(graph) -> bool:
+    try:
+        from data.graph.backend import is_current  # pylint: disable=import-outside-toplevel
+        return is_current(graph)
+    except Exception:  # pylint: disable=broad-except
+        return True
 
 
 def _revalidate(obj) -> bool:
@@ -302,9 +432,12 @@ def _repo_ctx(repo_path: str | None):
 
     - repo_path=None  → yields (None, None, None); caller uses module-level singletons
                          and the server's configured cognirepo dir (no change in behaviour).
-    - repo_path=<dir> → resolves storage via get_cognirepo_dir_for_repo(), sets _CTX_DIR
-                         (thread-safe ContextVar), loads fresh KnowledgeGraph + ASTIndexer
-                         for that repo, yields (abs_repo_path, graph, indexer).
+    - repo_path=<dir> → validates *repo_path* against the allowed-roots policy
+                         (server's own project or registered in ~/.cognirepo/repos.json
+                         after os.path.realpath), resolves storage via
+                         get_cognirepo_dir_for_repo(), sets _CTX_DIR (thread-safe
+                         ContextVar), loads fresh KnowledgeGraph + ASTIndexer for that
+                         repo, yields (resolved_repo_path, graph, indexer).
                          Singletons are never mutated, preventing cross-repo leaks.
     """
     if repo_path is None:
@@ -312,8 +445,9 @@ def _repo_ctx(repo_path: str | None):
         return
 
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
-    abs_path = os.path.abspath(repo_path)
-    target_dir = get_cognirepo_dir_for_repo(abs_path)
+    real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+    store_root = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    target_dir = get_cognirepo_dir_for_repo(store_root)
     token = _CTX_DIR.set(target_dir)
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -321,7 +455,7 @@ def _repo_ctx(repo_path: str | None):
         g = KnowledgeGraph()
         idx = ASTIndexer(g)
         idx.load()
-        yield abs_path, g, idx
+        yield store_root, g, idx
     finally:
         _CTX_DIR.reset(token)
 
@@ -452,7 +586,7 @@ _EMPTY_GRAPH_WARNING = {
 
 
 def _graph_is_empty() -> bool:
-    return _get_graph().G.number_of_nodes() == 0
+    return _get_graph().node_count() == 0
 
 
 def _annotate_with_symbol(repo_list: list[dict], symbol: str) -> list[dict]:
@@ -483,6 +617,149 @@ def _annotate_with_symbol(repo_list: list[dict], symbol: str) -> list[dict]:
     return repo_list
 
 
+def _events_summarize(kwargs: dict) -> str:
+    try:
+        from core.events import summarize_args  # pylint: disable=import-outside-toplevel
+        return summarize_args(kwargs)
+    except Exception:  # pylint: disable=broad-except
+        return ""
+
+
+_MCP_CLIENT: str | None = None  # MCP initialize clientInfo.name; one client per stdio process
+_SESSION_ENDED = False
+_CLIENT_ANNOUNCED = False
+_CALL_COUNT = 0                 # tool.start + tool.shed this process emitted: the session's final call_count
+
+
+def _client_name() -> str | None:
+    """The connected client's ``clientInfo.name`` (e.g. ``claude-code``), cached once known.
+
+    Only readable while a request is being handled, so it resolves on the first tool call.
+    """
+    global _MCP_CLIENT  # pylint: disable=global-statement
+    cs = _cs_mod.CURRENT.get()
+    if cs is not None:
+        return cs.client
+    if _MCP_CLIENT is None:
+        try:
+            info = mcp._mcp_server.request_context.session.client_params.clientInfo  # pylint: disable=protected-access
+            _MCP_CLIENT = " ".join(str(info.name).split())[:64] or None
+        except Exception:  # pylint: disable=broad-except
+            pass
+    return _MCP_CLIENT
+
+
+def _emit_tool_event(type_: str, tool_name: str, trace_id: str | None = None, **fields) -> None:
+    """Best-effort live event for the Engram console (#207). Never raises, never blocks a tool call."""
+    try:
+        from core import events  # pylint: disable=import-outside-toplevel
+        global _CALL_COUNT  # pylint: disable=global-statement
+        cs = _cs_mod.CURRENT.get()
+        sid = cs.session_id if cs is not None else (_MCP_SESSION or {}).get("session_id")
+        if type_ in ("tool.start", "tool.shed"):
+            if cs is not None:
+                with cs.lock:
+                    cs.call_count += 1
+            else:
+                _CALL_COUNT += 1
+        events.emit(type_, tool=tool_name, trace_id=trace_id, session_id=sid, client=_client_name(), **fields)
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
+def _emit_session_event(type_: str) -> None:
+    """``session.start`` / ``session.end`` for the console's active-vs-closed view (#208). Best-effort."""
+    global _SESSION_ENDED  # pylint: disable=global-statement
+    try:
+        cs = _cs_mod.CURRENT.get()
+        sid = cs.session_id if cs is not None else (_MCP_SESSION or {}).get("session_id")
+        if not sid:
+            return
+        client = cs.client if cs is not None else _MCP_CLIENT
+        calls = cs.call_count if cs is not None else _CALL_COUNT
+        if type_ == "session.end":
+            if (cs.ended if cs is not None else _SESSION_ENDED):
+                return
+            if cs is not None:
+                cs.ended = True
+            else:
+                _SESSION_ENDED = True
+        from core import events  # pylint: disable=import-outside-toplevel
+        fields: dict = {}
+        if type_ == "session.start":
+            try:
+                import psutil  # pylint: disable=import-outside-toplevel
+                fields["proc_start"] = psutil.Process().create_time()   # tells a reused pid from this process
+            except Exception:  # pylint: disable=broad-except
+                pass
+        events.emit(type_, session_id=sid, client=client, pid=os.getpid(), **fields)
+        from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        store = events._default_store()  # pylint: disable=protected-access
+        if type_ == "session.start":
+            events.record_session(store, sid, client=client, pid=os.getpid(), started=now,
+                                  proc_start=fields.get("proc_start"))
+        else:
+            events.record_session(store, sid, client=client, closed_at=now, last_activity=now,
+                                  call_count=calls)
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
+def _announce_client() -> None:
+    """Learn the connected client's name now (at the first ``tools/list``) instead of at the first tool call,
+    and tell the console: a ``session.client`` event plus the sessions sidecar. Idempotent, never raises."""
+    global _CLIENT_ANNOUNCED  # pylint: disable=global-statement
+    try:
+        cs = _cs_mod.CURRENT.get()
+        name = _client_name()
+        sid = cs.session_id if cs is not None else (_MCP_SESSION or {}).get("session_id")
+        if (cs.announced if cs is not None else _CLIENT_ANNOUNCED) or not name or not sid:
+            return
+        if cs is not None:
+            cs.announced = True
+        else:
+            _CLIENT_ANNOUNCED = True
+        from core import events  # pylint: disable=import-outside-toplevel
+        events.emit("session.client", session_id=sid, client=name, pid=os.getpid())
+        events.record_session(events._default_store(), sid, client=name)  # pylint: disable=protected-access
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
+def _wrap_list_tools_for_client() -> bool:
+    """Hook ``tools/list`` (sent right after ``initialize``) so the client name is known at connect time.
+    Returns False — leaving behaviour unchanged — if the SDK does not expose the handler this way."""
+    try:
+        from mcp import types as _types  # pylint: disable=import-outside-toplevel
+        handlers = mcp._mcp_server.request_handlers  # pylint: disable=protected-access
+        orig = handlers.get(_types.ListToolsRequest)
+        if orig is None or getattr(orig, "_cognirepo_client_hook", False):
+            return orig is not None
+
+        async def _hooked(req):  # noqa: ANN001, ANN202
+            _announce_client()
+            return await orig(req)
+
+        _hooked._cognirepo_client_hook = True  # type: ignore[attr-defined]
+        handlers[_types.ListToolsRequest] = _hooked
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def _store_busy_result(tool_name: str, exc: LockTimeout) -> dict:
+    """Return the same retryable response for traced and lightweight write tools."""
+    logger.warning("mcp.tool.store_busy tool=%s lock=%s", tool_name,
+                   getattr(exc, "lock_path", None) or getattr(exc, "lock_file", "?"))
+    return {"error": busy_message(exc), "busy": True, "retryable": True, "tool": tool_name}
+
+
+def _result_count(result: list) -> int:
+    """Matches in a list result. A hint-only entry reports a miss, so it is not one."""
+    return sum(1 for r in result if not (isinstance(r, dict) and set(r) == {"hint"}))
+
+
 def _traced(tool_name: str, fn, *args, **kwargs):
     """
     Run a tool function with:
@@ -499,6 +776,7 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         get_breaker().check()
     except CircuitOpenError as exc:
         logger.warning("mcp.tool.shed_load tool=%s reason=%s", tool_name, exc)
+        _emit_tool_event("tool.shed", tool_name, reason="circuit_open")
         return {"error": str(exc), "shed": True}
 
     # ── concurrency gate ─────────────────────────────────────────────────────
@@ -511,10 +789,13 @@ def _traced(tool_name: str, fn, *args, **kwargs):
             "Retry in a moment or increase COGNIREPO_CB_MAX_CONCURRENT."
         )
         logger.warning("mcp.tool.congestion tool=%s", tool_name)
+        _emit_tool_event("tool.shed", tool_name, reason="congestion")
         return {"error": msg, "shed": True}
 
     tid = new_trace_id()
     logger.info("mcp.tool.start", extra={"tool": tool_name, "trace_id": tid})
+    _t0 = time.monotonic()
+    _emit_tool_event("tool.start", tool_name, tid, args_summary=_events_summarize(kwargs))
     try:
         result = fn(*args, **kwargs)
         logger.info("mcp.tool.end", extra={"tool": tool_name, "status": "ok"})
@@ -524,38 +805,49 @@ def _traced(tool_name: str, fn, *args, **kwargs):
         _result_summary = (
             f"status={result.get('status','ok')} tokens={result.get('token_count','')} "
             f"sections={len(result.get('sections', []))}"
-            if isinstance(result, dict) else f"{len(result)} results"
+            if isinstance(result, dict) else f"{_result_count(result)} results"
             if isinstance(result, list) else "done"
         )
         _record_mcp_tool_call(tool_name, str(_query)[:200], _result_summary)
+        _emit_tool_event("tool.end", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
+                         result_summary=_result_summary)
         return result
+    except RepoPathError:
+        raise
     except LockTimeout as exc:
         # Another process held a store lock longer than we were willing to wait (StoreBusy from
         # store_lock(), or a raw filelock.Timeout from a lock that has not been moved onto it). Not a
         # crash and not data loss: nothing was written under the lock we could not take. Tell the
         # agent plainly that it can retry, instead of a filelock traceback (COGNIREPO-141).
-        logger.warning("mcp.tool.store_busy tool=%s lock=%s", tool_name,
-                       getattr(exc, "lock_path", None) or getattr(exc, "lock_file", "?"))
-        return {"error": busy_message(exc), "busy": True, "retryable": True, "tool": tool_name}
-    except Exception:
+        _emit_tool_event("tool.error", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
+                         error="StoreBusy", retryable=True)
+        return _store_busy_result(tool_name, exc)
+    except Exception as exc:
         logger.exception("mcp.tool.error", extra={"tool": tool_name})
+        _emit_tool_event("tool.error", tool_name, tid, dur_ms=int((time.monotonic() - _t0) * 1000),
+                         error=type(exc).__name__)    # the class only: a message may carry user data
         raise
     finally:
         _TOOL_SEMAPHORE.release()
 
 
+def _handles_store_busy(fn):
+    """Handle lock contention without adding concurrency gates to lightweight writes."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except LockTimeout as exc:
+            return _store_busy_result(fn.__name__, exc)
+
+    return wrapped
+
+
 @mcp.tool()
 def store_memory(text: str, source: str = "", repo_path: str | None = None) -> dict:
     """
-    Store a semantic memory with an optional source label.
-
-    The response includes a ``conflicts`` list — existing learnings with high
-    word-overlap to the new text.  A non-empty list means a potentially
-    contradictory memory already exists; use ``supersede_learning`` to replace
-    it rather than letting both co-exist.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Store a semantic memory. A non-empty `conflicts` list means a similar memory exists:
+    replace it with supersede_learning.
     """
     with _repo_ctx(repo_path):
         result = _traced("store_memory", _store_memory, text, source)
@@ -576,6 +868,7 @@ def store_memory(text: str, source: str = "", repo_path: str | None = None) -> d
 
 
 @mcp.tool()
+@_handles_store_busy
 def supersede_learning(
     old_id: str,
     new_text: str,
@@ -583,37 +876,29 @@ def supersede_learning(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Deprecate an existing memory (by ID from store_memory conflicts list) and
-    replace it with corrected text.  Use when store_memory returns a conflict
-    that contains incorrect or outdated information.
-
-    old_id is the ChromaDB document ID returned in the conflicts list.
-    Returns: {found_old: bool, new_id: str}
-
-    repo_path: optional absolute path to the target repository.
+    Replace a wrong memory. old_id: ID from store_memory's conflicts list.
     """
     with _repo_ctx(repo_path):
-        # ChromaDB IDs are numeric strings ("0", "42", …).  Remove the old
-        # entry from the vector DB, then store the replacement.
+        # ChromaDB IDs are numeric strings ("0", "42", …).  Verify the old
+        # entry exists in the vector DB before removing it and storing a replacement.
         found_old = False
         new_chroma_id = ""
         try:
             from core.vector_db.factory import get_vector_adapter as _gva  # pylint: disable=import-outside-toplevel
             from data.memory.semantic_memory import SemanticMemory as _SM  # pylint: disable=import-outside-toplevel
             _db = _gva()
-            _db.remove([int(old_id)])
-            found_old = True
+            numeric_id = int(old_id)
+            if _db.exists(numeric_id):
+                _db.remove([numeric_id])
+                found_old = True
+                _sm = _SM()
+                _sm.store(new_text)
+                new_chroma_id = str(_sm.db._next_id - 1)
+        except LockTimeout:
+            # A busy vector store is retryable, not a missing learning-store ID.
+            raise
         except Exception:  # pylint: disable=broad-except
-            # Not a ChromaDB id, or entry already removed — fall through to
-            # learning-store path so the API remains backward-compatible.
-            pass
-
-        # Store replacement in the vector DB regardless (new memory either way).
-        try:
-            _sm = _SM()
-            _sm.store(new_text)
-            new_chroma_id = str(_sm.db._next_id - 1)
-        except Exception:  # pylint: disable=broad-except
+            # Not a numeric vector ID — fall through to learning-store path.
             pass
 
         if not found_old:
@@ -628,11 +913,7 @@ def supersede_learning(
 @mcp.tool()
 def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Retrieve the top-k memories most similar to the query.
-    If include_org=True, also queries sibling repositories in the same organization.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Top-k memories most similar to the query. include_org also queries sibling repos.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)
@@ -654,6 +935,7 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_decision(
     summary: str,
     rationale: str = "",
@@ -661,12 +943,7 @@ def record_decision(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an architectural decision, bug fix rationale, or 'why we did X'.
-    Stored in episodic memory — retrievable via episodic_search in future sessions.
-    Call when a non-obvious architectural decision is made, a bug root-cause is
-    understood, or the user says to 'remember' something.
-    Do NOT call for routine changes — only decisions where WHY is non-obvious.
-    Returns: {stored: True, searchable_via: 'episodic_search'}
+    Record a non-obvious decision or bug root-cause (the WHY). Skip routine changes.
     """
     with _repo_ctx(repo_path):
         log_event(
@@ -684,12 +961,7 @@ def record_decision(
 @mcp.tool()
 def org_search(query: str, top_k: int = 5) -> list:
     """
-    FALLBACK ONLY — use org_wide_search first.
-    Text-match search across org repos when org_wide_search returns nothing.
-    Do NOT call as primary cross-repo search — org_wide_search has broader coverage.
-
-    Use when: org_wide_search returned 0 results, or the index is sparse.
-    Returns a list of results annotated with source repository.
+    FALLBACK: use org_wide_search first; this text-matches org repos when that returns nothing.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -699,17 +971,8 @@ def org_search(query: str, top_k: int = 5) -> list:
 @mcp.tool()
 def org_wide_search(query: str, top_k: int = 5) -> dict:
     """
-    PRIMARY tool for cross-repo queries. Searches memories across ALL registered repos.
-    Use this by default when a query spans multiple services or the answer may live
-    in any repo.  Prefer this over org_search (legacy fallback).
-
-    Use cross_repo_search when you need explicit scope control (project vs org).
-    Use org_search only as a fallback when this returns empty.
-
-    Returns {results, count, repos_searched, repos_skipped} — check repos_skipped
-    if an expected service is missing from results.
-
-    Claude: use this as the default cross-repo search.
+    Default cross-repo search across ALL registered repos. Check repos_skipped in the
+    result if a service is missing. Fallback: org_search.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -725,19 +988,7 @@ def org_wide_search(query: str, top_k: int = 5) -> dict:
 @mcp.tool()
 def cross_repo_search(query: str, scope: str = "project", top_k: int = 5) -> dict:
     """
-    Search knowledge from sibling repositories.
-
-    scope="project" — only repos in same project (recommended, high relevance).
-    scope="org"     — all repos in organization (broader, use sparingly).
-
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty results if no sibling repos are registered.
-
-    Claude: call this when:
-    - lookup_symbol returned empty and the symbol may live in a sibling repo
-    - The architecture question spans multiple services in the same project
-    - User asks "how does X work across the system" or "what does repo Y do"
-    - Importing from a sibling repo and need context on its internals
+    Search sibling repos' memories. scope: "project" (default) or "org" (broad, use sparingly).
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -804,16 +1055,7 @@ def list_org_context() -> dict:
 @mcp.tool()
 def org_dependencies(depth: int = 2) -> dict:
     """
-    Return the bidirectional inter-repo dependency graph for the current organization.
-
-    Shows which services this repo depends on (dependencies) and which services
-    depend on this repo (dependents), up to `depth` hops. Edge kinds:
-      IMPORTS    — manifest-declared package dependency (auto-detected)
-      CALLS_API  — HTTP client calls to another service's endpoint
-      SHARES_SCHEMA — shared models/proto repo
-
-    Claude: call this when the user asks about service dependencies,
-    "what depends on X", or when investigating cross-service call chains.
+    Inter-repo dependency graph (dependencies and dependents) up to `depth` hops.
     """
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
@@ -866,6 +1108,7 @@ def org_dependencies(depth: int = 2) -> dict:
 
 
 @mcp.tool()
+@_handles_store_busy
 def link_repos(
     src_repo: str,
     dst_repo: str,
@@ -876,18 +1119,11 @@ def link_repos(
     api_base_url: str = "",
 ) -> dict:
     """
-    Record a dependency relationship between two repos in the org graph.
-    Call this when you discover that one repo imports from or calls another.
-
-    relationship: 'imports' | 'calls_api' | 'shares_schema' | 'discovered' | 'child_of'
-    src_repo / dst_repo: absolute filesystem paths to the repos.
-    service_type: optional — 'rest_api', 'grpc', 'worker', 'frontend', 'library'
-    port: optional — port number the destination service listens on
-    api_base_url: optional — base URL/path prefix for the destination's API
-
-    Do NOT call for repos not yet registered via cognirepo init.
-    Returns: {linked: True, edge: {src, dst, kind}}
+    Record a dependency between two repos in the org graph. Call when you find that one repo imports or calls another. Only for repos registered via cognirepo init.
+    relationship: imports | calls_api | shares_schema | discovered | child_of src_repo, dst_repo: absolute paths. service_type (optional): rest_api | grpc | worker | frontend | library.
     """
+    src_repo, _ = _resolve_allowed_repo_path(src_repo)
+    dst_repo, _ = _resolve_allowed_repo_path(dst_repo)
     from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
     kind_map = {
         "imports": "IMPORTS",
@@ -969,19 +1205,8 @@ def cross_repo_traverse(
     depth: int = 2,
 ) -> dict:
     """
-    Traverse the org dependency graph from a repo or symbol to find cross-service
-    relationships.
-
-    direction="dependencies" — what does this repo depend on?
-    direction="dependents"   — which services depend on this repo?
-    direction="both"         — return both directions (default)
-
-    If symbol is provided, also reports where that symbol exists in each traversed repo.
-    Requires repos linked via `cognirepo init` (written to org graph).
-    Returns empty if no sibling repos are registered.
-
-    Claude: use this when the user asks "which services use X?",
-    "what does auth-service depend on?", or when tracing a bug across service boundaries.
+    Walk the org dependency graph from start_repo (or the repo owning `symbol`).
+    direction: "dependencies" | "dependents" | "both".
     """
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
 
@@ -1027,31 +1252,107 @@ def cross_repo_traverse(
     return result
 
 
+_UNSUPPORTED_HINT_MIN_SHARE = 0.25
+_unsupported_hint_cache: dict[str, str | None] = {}
+
+
+def _unsupported_language_hint(root: str | None) -> str | None:
+    """Return a hint if the repository has a meaningful share of unsupported code languages."""
+    if not root or not os.path.isdir(root):
+        return None
+    cache_key = os.path.realpath(root)
+    if cache_key in _unsupported_hint_cache:
+        return _unsupported_hint_cache[cache_key]
+
+    from intelligence.indexer.ast_indexer import _effective_skip_dirs  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.language_registry import (  # pylint: disable=import-outside-toplevel
+        known_extensions,
+        supported_language_labels,
+        unsupported_language_label,
+    )
+
+    known = set(known_extensions())
+    skip_dirs = _effective_skip_dirs()
+    supported_count = 0
+    unsupported_count = 0
+    found: set[str] = set()
+
+    for _dirpath, dirnames, filenames in os.walk(cache_key):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fname in filenames:
+            _, ext = os.path.splitext(fname)
+            if not ext:
+                continue
+            if ext in known:
+                supported_count += 1
+            else:
+                label = unsupported_language_label(ext)
+                if label is not None:
+                    unsupported_count += 1
+                    found.add(label)
+
+    total_code = supported_count + unsupported_count
+    if not found or (supported_count > 0 and unsupported_count / total_code < _UNSUPPORTED_HINT_MIN_SHARE):
+        _unsupported_hint_cache[cache_key] = None
+        return None
+
+    supported = supported_language_labels()
+    langs = ", ".join(sorted(found))
+    hint = f"{langs} is not indexed (supported: {', '.join(supported)})"
+    _unsupported_hint_cache[cache_key] = hint
+    return hint
+
+
+def _server_repo_root() -> str | None:
+    """Root of the repo the server was started for; None when its store is not a local .cognirepo/."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+
+    store = os.path.abspath(get_cognirepo_dir())
+    if os.path.basename(store) != ".cognirepo":
+        return None
+    root = os.path.dirname(store)
+    # ~/.cognirepo is the global store, not a repo: walking $HOME would stall the call.
+    return None if os.path.realpath(root) == os.path.realpath(os.path.expanduser("~")) else root
+
+
+def _lookup_miss(name: str, root: str | None, index_empty: bool) -> list:
+    """
+    The result for a symbol that was not found: one hint entry, never a bare [].
+
+    An empty list reads as "this symbol does not exist"; the usual cause is a missing
+    index, a file the index has not seen yet, or a language it does not parse.
+
+    root is the caller's repo_path, None for the server's own repo. Call this outside
+    _repo_ctx(): behaviour tracking loads the server's graph singleton, which would
+    otherwise be bound to that repo.
+    """
+    _behaviour_record_query(name, [])
+    command = f"cognirepo index-repo {shlex.quote(root) if root else '.'}"
+    if index_empty:
+        hint = f"The index is empty, so this lookup cannot tell whether {name!r} exists. Run: {command}"
+    else:
+        hint = f"No definition found for: {name!r}. If it is in a new or changed file, run: {command}"
+    # index-repo reads `git ls-files`, so an untracked new file needs `git add` first.
+    hint += " (in a git repository, `git add` new files first or they are skipped)."
+    unsupported = _unsupported_language_hint(root or _server_repo_root())
+    if unsupported:
+        hint += f" Also, {unsupported}."
+    return [{"hint": hint}]
+
+
 @mcp.tool()
 def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = None) -> list:
     """
-    Return all locations where a symbol is defined or called,
-    with file, line, and type.
-    If include_org=True, also searches sibling repositories in the same organization.
-    Do NOT call for broad concepts — only exact or near-exact symbol names.
-    For concept queries use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    Where a symbol is defined or called. Exact names only; use semantic_search_code
+    for concepts.
     """
-    with _repo_ctx(repo_path) as (_root, g, idx):
-        if g is None:
-            if _graph_is_empty():
-                logger.info("lookup_symbol: graph empty, returning []")
-                return []
+    with _repo_ctx(repo_path) as (_root, _, idx):
+        if idx is None:
             idx = _get_indexer()
-        else:
-            if g.G.number_of_nodes() == 0:
-                logger.info("lookup_symbol: graph empty for repo_path, returning []")
-                return []
-
-        locations = idx.lookup_symbol(name)
-        if not locations:
+        # Symbols come from the AST index, not the graph (which is empty after --no-graph).
+        index_empty = not idx.index_data.get("files")
+        locations = [] if index_empty else idx.lookup_symbol(name)
+        if not locations and not index_empty:
             try:
                 from intelligence.indexer.on_demand import expand_on_access_for_symbol  # pylint: disable=import-outside-toplevel
                 if expand_on_access_for_symbol(name, _root, idx):
@@ -1059,13 +1360,15 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
             except Exception:  # pylint: disable=broad-except
                 pass
         result = []
+        # the index names a method by its bare name, so `Class.method` and a padded name match on that
+        bare_names = {name.strip(), name.strip().rpartition(".")[2]}
         for loc in locations:
             file_path = loc["file"]
             line = loc["line"]
             sym_type = "UNKNOWN"
             file_data = idx.index_data["files"].get(file_path, {})
             for sym in file_data.get("symbols", []):
-                if sym["name"] == name and sym["start_line"] == line:
+                if sym["name"] in bare_names and sym["start_line"] == line:
                     sym_type = sym["type"]
                     break
             result.append({"file": file_path, "line": line, "type": sym_type, "repo": "local"})
@@ -1094,6 +1397,9 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
                 finally:
                     _CTX_DIR.reset(sib_token)
 
+    if not result:
+        return _lookup_miss(name, _root, index_empty)
+
     _behaviour_record_query(name, result)
     return result
 
@@ -1101,20 +1407,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
 @mcp.tool()
 def search_token(word: str, repo_path: str | None = None) -> dict:
     """
-    Word-level reverse-index search.
-
-    Unlike lookup_symbol() which only matches defined symbol names,
-    search_token() finds any word that appears in symbol names,
-    docstrings, or inline comments across the indexed codebase.
-
-    Examples:
-      search_token("background")  → files containing 'background' in names/docs
-      search_token("validate")    → all functions whose docs mention validation
-      search_token("github")      → files where GitHub is referenced in comments
-
-    Returns a list of {file, line} dicts sorted by file path.
-
-    repo_path: optional absolute path to the target repository.
+    Word search across symbol names, docstrings and comments.
     """
     with _repo_ctx(repo_path) as (_root, _g, idx):
         if idx is None:
@@ -1216,15 +1509,8 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Return every caller of a function across the indexed repo.
-
-    First searches the call graph (AST-indexed edges).
-    If empty, falls back to string-literal grep for dynamic dispatch patterns
-    (APScheduler add_job, Django signals, Flask routes, Celery tasks, etc.).
-    Dynamic hits are labelled with found_via=dynamic_dispatch_fallback.
-    Do NOT call if you already know the callers. Expensive on large graphs.
-
-    repo_path: optional absolute path to the target repository.
+    Every caller of a function (call graph, then dynamic-dispatch grep fallback).
+    Expensive on large graphs.
     """
     with _repo_ctx(repo_path) as (repo_root, g, _idx):
         if g is None:
@@ -1233,7 +1519,7 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
             g = _get_graph()
         else:
-            if g.G.number_of_nodes() == 0:
+            if g.node_count() == 0:
                 logger.info("who_calls: graph empty for repo_path, returning empty dict")
                 return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
 
@@ -1247,7 +1533,7 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         if not g.node_exists(callee_node):
             # Try resolved real nodes: any node whose last segment matches function_name
             _candidates = [
-                n for n in g.G.nodes()
+                n for n in g.node_ids()
                 if n.endswith(f"::{function_name}") and not n.startswith("symbol::")
             ]
             if _candidates:
@@ -1261,12 +1547,17 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                     "truncated": len(fallback) > 50,
                 }
 
+        from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
+        _gone = _tomb.hidden()      # deleted, not yet purged (COGNIREPO-169)
+
         def _collect_callers(node: str, found_via: str) -> list[dict]:
             callers: list[dict] = []
-            for caller in g.G.successors(node):
-                edge_data = g.G[node][caller]
+            for caller in g.successors(node):
+                edge_data = g.edge_data(node, caller) or {}
                 if edge_data.get("rel") == EdgeType.CALLS:
-                    node_data = dict(g.G.nodes[caller])
+                    node_data = g.node_attrs(caller)
+                    if node_data.get("file", "") in _gone:
+                        continue
                     callers.append({
                         "caller": caller,
                         "file": node_data.get("file", ""),
@@ -1281,7 +1572,7 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
 
         if not result and _real_callee is None:
             # Check if stub is tagged as resolved/ambiguous and search real nodes too
-            stub_data = dict(g.G.nodes.get(callee_node, {}))
+            stub_data = g.node_attrs(callee_node)
             if stub_data.get("ambiguous") and stub_data.get("candidates"):
                 for cand_file in stub_data["candidates"][:3]:
                     real_node = f"{cand_file}::{function_name}"
@@ -1290,10 +1581,12 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         if not result:
             # Legacy direction: predecessors with CALLED_BY
             _search_node2 = _real_callee or callee_node
-            for caller in g.G.predecessors(_search_node2):
-                edge_data = g.G[caller][_search_node2]
+            for caller in g.predecessors(_search_node2):
+                edge_data = g.edge_data(caller, _search_node2) or {}
                 if edge_data.get("rel") == EdgeType.CALLED_BY:
-                    node_data = dict(g.G.nodes[caller])
+                    node_data = g.node_attrs(caller)
+                    if node_data.get("file", "") in _gone:
+                        continue
                     result.append({
                         "caller": caller,
                         "file": node_data.get("file", ""),
@@ -1306,7 +1599,7 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 result = fallback
             else:
                 # Check if stub exists but is unresolved (function defined but never called)
-                _stub_data = dict(g.G.nodes.get(callee_node, {}))
+                _stub_data = g.node_attrs(callee_node)
                 _note = (
                     f"No callers found for '{function_name}' in graph or via grep fallback. "
                     "For Go receiver methods, ensure the repo is indexed: "
@@ -1406,28 +1699,19 @@ def find_symbol_path(
     to_repo: str = "",
 ) -> dict:
     """
-    Find the shortest call-graph path between two symbols, crossing service
-    boundaries via the org graph when needed.
-
-    Uses weighted Dijkstra (w=1.0→cost 1, w=0.75→1.3, w=0.5→2.0,
-    cross-service org edge→5) to prefer traversal through core entry-point
-    symbols over indirect paths.
-
-    from_symbol : Name of the source symbol.
-    to_symbol   : Name of the destination symbol.
-    from_repo   : Absolute path to source repo (auto-detected if omitted).
-    to_repo     : Absolute path to destination repo (auto-detected if omitted).
-
-    Returns {path, hops, crosses_services, services_traversed} or {error}.
+    Shortest call-graph path between two symbols, crossing services via the org graph.
+    from_repo / to_repo: absolute paths (auto-detected if omitted).
     """
     from data.graph.cross_service_path import find_symbol_path as _find_path  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer as _ASTIndexer  # pylint: disable=import-outside-toplevel
     from intelligence.retrieval.cross_repo import CrossRepoRouter as _CrossRepoRouter  # pylint: disable=import-outside-toplevel
+    resolved_from = _resolve_allowed_repo_path(from_repo)[0] if from_repo else None
+    resolved_to = _resolve_allowed_repo_path(to_repo)[0] if to_repo else None
     return _find_path(
         from_symbol=from_symbol,
         to_symbol=to_symbol,
-        from_repo=from_repo or None,
-        to_repo=to_repo or None,
+        from_repo=resolved_from,
+        to_repo=resolved_to,
         indexer_factory=_ASTIndexer,
         router_factory=_CrossRepoRouter,
     )
@@ -1448,7 +1732,11 @@ def get_service_endpoints(repo_path: str = "") -> dict:
     from intelligence.indexer.endpoint_scanner import load_endpoints  # pylint: disable=import-outside-toplevel
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
 
-    _target = os.path.abspath(repo_path) if repo_path else os.getcwd()
+    if repo_path:
+        real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+        _target = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    else:
+        _target = os.getcwd()
     try:
         _sib_dir = get_cognirepo_dir_for_repo(_target)
         _token = _CTX_DIR.set(_sib_dir)
@@ -1474,7 +1762,7 @@ def subgraph(entity: str, depth: int = 2, repo_path: str | None = None) -> dict:
                 return _EMPTY_GRAPH_WARNING
             g = _get_graph()
         else:
-            if g.G.number_of_nodes() == 0:
+            if g.node_count() == 0:
                 return _EMPTY_GRAPH_WARNING
         _MAX_NODES, _MAX_EDGES = 200, 500
         _MAX_RESPONSE_CHARS = 30_000
@@ -1485,10 +1773,10 @@ def subgraph(entity: str, depth: int = 2, repo_path: str | None = None) -> dict:
         entity_lower = entity.lower()
         fuzzy_candidates = sorted(
             (
-                n for n in g.G.nodes
+                n for n in g.node_ids()
                 if n.lower().endswith(f"::{entity_lower}") or n.lower() == entity_lower
             ),
-            key=g.G.degree,
+            key=g.degree,
             reverse=True,
         )
         for candidate in candidates + fuzzy_candidates:
@@ -1537,12 +1825,7 @@ def episodic_search(
     repo_path: str | None = None,
 ) -> list:
     """
-    Return past episodic events matching a keyword query.
-
-    include_archived: also search events rotated out of the live store
-    (episodic_archive.json). Default False — live store only. Archived hits
-    are tagged {"archived": True}.
-    repo_path: optional absolute path to the target repository.
+    Past episodic events matching a keyword query. include_archived adds rotated-out events.
     """
     with _repo_ctx(repo_path):
         result = search_episodes(query, limit, include_archived)
@@ -1556,16 +1839,14 @@ def episodic_search(
 
 
 @mcp.tool()
+@_handles_store_busy
 def log_episode(
     event: str,
     metadata: dict | None = None,
     repo_path: str | None = None,
 ) -> dict:
     """
-    Log a structured episodic event to the episodic memory store.
-    Use to record what happened: bugs found, code explored, agent actions.
-    Retrievable via episodic_search in future sessions.
-    Do NOT use for architectural decisions — use record_decision instead.
+    Log an episodic event. For decisions use record_decision.
     """
     with _repo_ctx(repo_path):
         log_event(event=event, metadata=metadata or None)
@@ -1589,10 +1870,10 @@ def graph_stats(repo_path: str | None = None) -> dict:
         integrity = g.integrity_report(integrity_root)
         from data.graph.knowledge_graph import PYTHON_BUILTINS  # pylint: disable=import-outside-toplevel
         concept_nodes = [
-            n for n, d in g.G.nodes(data=True)
+            n for n, d in g.nodes_with_data()
             if d.get("type") == "CONCEPT" and n.split("::")[-1] not in PYTHON_BUILTINS
         ]
-        top_concepts = sorted(concept_nodes, key=g.G.degree, reverse=True)[:5]
+        top_concepts = sorted(concept_nodes, key=g.degree, reverse=True)[:5]
         last_indexed = None
         full_indexed_at = None
         index_age_minutes = None
@@ -1660,12 +1941,7 @@ def semantic_search_code(
     repo_path: str | None = None,
 ) -> list:
     """
-    Semantic vector search over indexed code symbols only (no episodic memory
-    mixed in).  Optionally filter by language: "python", "typescript", "go", etc.
-    Do NOT call for exact string matches — use search_token or grep instead.
-    Use for concepts and natural-language queries about what code does.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over code symbols. language filters. Not for exact strings; use search_token.
     """
     with _repo_ctx(repo_path):
         result = _traced("semantic_search_code", _semantic_search_code, query=query, top_k=top_k, language=language)
@@ -1677,11 +1953,7 @@ def semantic_search_code(
 @mcp.tool()
 def search_docs(query: str, top_k: int = 5, repo_path: str | None = None) -> dict:
     """
-    Search indexed documentation files (*.md, *.rst, *.txt) by semantic similarity.
-    Use for: README explanations, architecture docs, decision logs.
-    Do NOT use for code — use semantic_search_code instead.
-
-    repo_path: optional absolute path to the target repository.
+    Semantic search over indexed docs (*.md, *.rst, *.txt). For code use semantic_search_code.
     """
     with _repo_ctx(repo_path):
         result = _traced("search_docs", _search_docs, query=query)
@@ -1712,11 +1984,7 @@ def dependency_graph(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Return import/dependency relationships for a module.
-    direction: "imports" | "imported_by" | "both".
-    depth: transitive traversal depth (1 = direct only).
-
-    repo_path: optional absolute path to the target repository.
+    Import relationships for a module. direction: "imports" | "imported_by" | "both".
     """
     with _repo_ctx(repo_path):
         result = _dependency_graph(module=module, direction=direction, depth=depth)
@@ -1746,16 +2014,8 @@ def explain_change(
 @mcp.tool()
 def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
     """
-    Before implementing a non-trivial instruction, check whether it contradicts a recorded
-    decision or a CLAUDE.md invariant (COGNIREPO-704). ALWAYS advisory — never blocks; a
-    human/agent still makes the final call. Fires only on an actual recorded contradiction
-    (a structured invariant match, or a decision match gated behind a reversal/replacement
-    cue in the instruction itself) — never a vibe or style preference, and never on an
-    ordinary request with no relevant precedent.
-
-    Returns: {"conflicts": [{"type": "invariant"|"decision", "citation": str,
-    "description": str, "suggested_alternative": str, ...}], "advisory": true}
-    `conflicts` is an explicit empty list (not omitted) when nothing was flagged.
+    Before a non-trivial change, check it against recorded decisions and CLAUDE.md
+    invariants. Advisory only. Returns {"conflicts": [...], "advisory": true}.
 
     repo_path: optional absolute path to the target repository.
     """
@@ -1764,13 +2024,14 @@ def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
 
 
 @mcp.tool()
-def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str:
+def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str | dict:
     """
     Retrieve pre-computed architectural summaries.
     scope: 'root' for repo summary, a directory path, or a file path.
 
     repo_path: optional absolute path to the target repository.
     """
+    scope = (scope or "").strip() or "root"
     with _repo_ctx(repo_path):
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         summary_path = get_path("index/summaries.json")
@@ -1800,15 +2061,10 @@ def context_pack(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Budget-pack the most relevant code + episodic context into a token-bounded
-    block ready for injection into the next prompt.  Call this BEFORE reading
-    any source file to avoid wasting tokens on raw file reads.
-    Returns at most max_tokens (default 2000) tokens — much smaller than raw files.
-    Do NOT call for known short files (< 50 lines) — use Read directly instead.
+    Pack relevant code and episodic context into at most max_tokens (positive).
+    Call BEFORE reading source files; skip for files under 50 lines.
 
-    file: optional relative path to scope retrieval to a single file.
-    repo_path: optional absolute path to the target repository. When omitted,
-    defaults to the server's configured project directory.
+    file: relative path to scope retrieval. repo_path: absolute path of the target repo.
     """
     with _repo_ctx(repo_path) as (repo_root, _g, _idx):
         result = _traced(
@@ -1852,28 +2108,8 @@ def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
 @mcp.tool()
 def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     """
-    Single-call session bootstrap for AI agents.  Replaces the 4-call sequence
-    (get_session_brief → get_last_context → get_user_profile → get_error_patterns)
-    with one ~300-token payload.
-
-    Returns:
-      repo          — project name
-      architecture  — 600-char architecture summary
-      hot_symbols   — ["fn:file:line", ...] top 8 symbols by behaviour weight
-      last_focus    — {files, query, agent} from last agent's context_pack
-      framing       — {depth, vocabulary} from user profile (empty if tracking off)
-      mood          — {state, evidence, suggested_adaptation}; neutral/empty on sparse data
-      error_patterns — top 3 recurring errors with prevention hints
-      index_health  — {symbols, files, status}
-      recent_timeline — last 5 entries (past 7 days) merged across sessions,
-                        episodes, decisions, and errors — {ts, kind, summary, ref}
-                        each; see data/memory/timeline.py::merge() for the full
-                        query surface (since/include_archived/limit)
-
-    Claude: call this ONCE at session start instead of the 4 individual calls.
-    Use individual tools only when you need the full detail each provides.
-
-    repo_path: optional absolute path to the target repository.
+    One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path):
         # ── index health ──────────────────────────────────────────────────────
@@ -1946,6 +2182,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     "vocabulary": profile.get("top_terminology", [])[:8],
                     "hints": profile.get("framing_hints", ""),
                 }
+                if profile.get("explicit_preferences"):     # absent when none, so the payload is unchanged (COG-62)
+                    framing["preferences"] = profile["explicit_preferences"]
                 error_patterns = bt.get_error_patterns(min_count=1)[:3]
                 mood = profile.get("mood", mood)
             except Exception:  # pylint: disable=broad-except
@@ -2020,12 +2258,10 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     _entry[_k] = _nd[_k]
             # Check if this child has been indexed
             try:
-                from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
-                _ctok = _CTX_DIR.set(_gcdr(_cp))
-                try:
-                    _entry["indexed"] = os.path.exists(get_path("index/ast_index.json"))
-                finally:
-                    _CTX_DIR.reset(_ctok)
+                from core.config.paths import get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
+                _entry["indexed"] = os.path.exists(
+                    os.path.join(_gcdr(_cp), "index", "ast_index.json")
+                )
             except Exception:  # pylint: disable=broad-except
                 pass
             child_services.append(_entry)
@@ -2055,19 +2291,7 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_last_context(repo_path: str | None = None) -> dict:
     """
-    Return the most recent context snapshot written by context_pack.
-
-    Call this at the START of a session to resume where the previous agent
-    left off. Returns: query, sections, token_count, generated_at, agent,
-    org_graph_summary. Returns {"status": "no_context"} if no snapshot exists.
-
-    Claude: call this automatically at session start when starting work on
-    a known project. It shows what the last agent was looking at, preventing
-    duplicate exploration and token waste.
-
-    Do NOT call on a fresh project that has never run context_pack.
-
-    repo_path: optional absolute path to the target repository.
+    Last context_pack snapshot, to resume the previous agent's work. Call at session start.
     """
     with _repo_ctx(repo_path):
         try:
@@ -2093,19 +2317,8 @@ def get_last_context(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def get_session_brief(repo_path: str | None = None) -> dict:
     """
-    Generate a session bootstrap brief for agent orientation.
-
-    Returns: architecture summary, entry points (most-called symbols),
-    recent decisions from learning store, hot symbols from behaviour tracker,
-    index health (symbol count, file count, last_indexed).
-
-    Claude: call this at the START of a session on an unfamiliar project,
-    or when resuming after a long break. Gives you the full project map in
-    one call — faster than reading files or running grep.
-
-    Do NOT call this repeatedly; call once at session start only.
-
-    repo_path: optional absolute path to the target repository.
+    Session orientation: architecture, entry points, decisions, hot symbols, index health.
+    Call once at session start.
     """
     with _repo_ctx(repo_path):
         from interface.tools.prime_session import prime_session  # pylint: disable=import-outside-toplevel
@@ -2115,23 +2328,21 @@ def get_session_brief(repo_path: str | None = None) -> dict:
 @mcp.tool()
 def generate_insights(since: str = "90d", repo_path: str | None = None) -> dict:
     """
-    Generate/update the repo insights HTML report — a human-readable "what
-    happened in this repo" summary (timeline, decisions, challenges, branch/
-    commit activity, index health), sourced only from real stored records.
-
-    Returns a small pointer, NOT the report content: {status, path, sections,
-    updated_at}. Claude: surface the path/link in your reply — do not quote
-    or reconstruct the report body from this tool's output.
-
-    since: history window, e.g. "90d" (default).
-    repo_path: optional absolute path to the target repository.
+    Generate the repo insights HTML report. Returns a path: surface it, do not
+    reconstruct the report.
     """
     from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
     from intelligence.orchestrator.insights_collector import collect  # pylint: disable=import-outside-toplevel
     from interface.tools import insights as _insights_tool  # pylint: disable=import-outside-toplevel
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
 
-    target = os.path.abspath(repo_path) if repo_path else os.getcwd()
-    model = collect(target, since=since)
+    if repo_path is not None:
+        real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+        target = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    else:
+        target = os.getcwd()
+    validated_since = validate_since(since)
+    model = collect(target, since=validated_since)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     result = _insights_tool.generate(model, target, now)
     with _repo_ctx(repo_path):
@@ -2181,23 +2392,8 @@ def _maybe_add_caveman_suggestion(profile: dict, bt) -> None:
 @mcp.tool()
 def get_user_profile(repo_path: str | None = None) -> dict:
     """
-    Return the user's interaction style profile for Claude to adapt its responses.
-
-    Includes: depth preference, dominant question types, domain vocabulary,
-    code-focus percentage, framing hints, and a mood signal ({state, evidence,
-    suggested_adaptation} — neutral/empty on sparse data) Claude should apply.
-    Precedence: explicit user request > persona > framing_hints/mood.
-    If the user has opted into a persona (COGNIREPO-402, via record_user_preference),
-    the payload additionally carries active_persona + persona_behavior — absent
-    entirely when no persona is set (byte-identical to pre-402 output otherwise).
-    Caveman persona additionally carries output_contract (COGNIREPO-403) — served
-    ONLY when active. After sustained QUICK-tier query usage, the payload may also
-    carry a one-line, dismissible persona_suggestion nudging toward caveman — never
-    auto-enabled.
-
-    Call this at the start of a session to calibrate response style.
-
-    repo_path: optional absolute path to the target repository.
+    Return the user's interaction-style profile (depth, vocabulary, code focus, framing hints, mood) so you can adapt responses. Call at session start. Precedence: explicit user request > persona > framing_hints/mood. If a persona is set, the payload adds active_persona and persona_behavior (caveman also adds output_contract); follow them.
+    repo_path: optional absolute path.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2212,6 +2408,7 @@ def get_user_profile(repo_path: str | None = None) -> dict:
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_user_preference(
     preference_key: str,
     preference_value: str,
@@ -2219,36 +2416,12 @@ def record_user_preference(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Store an explicit user preference or query-rewrite correction.
+Store a durable user preference, query-rewrite correction or persona choice. Call when the user corrects your interpretation, states a repeated preference ("always show code first"), or clarifies what a query means in this codebase. Not for one-off answers.
 
-    **Standard preferences** (preference_key = any label):
-    Store as: record_user_preference("response_format", "code-first, then explanation")
-    Surfaced via get_user_profile()['explicit_preferences'].
-
-    **Query-rewrite corrections** (preference_key = "query_rewrite"):
-    Use when you asked for X but user says they actually meant Y.
-    Store the wrong phrasing as preference_value, intent in context:
-      record_user_preference("query_rewrite", "deploy model", context="user means: update the ML model weights in production, not software deploy")
-    Stored in query_rewrites list; agents apply these before retrieval so future
-    similar queries hit the right code even when phrasing is off.
-
-    **Persona selection** (preference_key = "persona", COGNIREPO-402):
-    Opt-in only — never enable a persona without the user explicitly asking.
-    Valid values: "mentor" (deeper retrieval + full explanations + links to history),
-    "pair" (default-equivalent, mood-aware phrasing), "caveman" (economy/telegraphic
-    output, see COGNIREPO-403). "none" clears a previously-set persona (COGNIREPO-400-D01)
-    — not a 4th persona. An unknown value is rejected, not stored — response
-    includes {"recorded": false, "error": "..."}. Surfaced via
-    get_user_profile()['active_persona'] / ['persona_behavior']. Precedence: explicit
-    user request > persona > framing_hints/mood (see CLAUDE.md).
-
-    Claude: call this when:
-    - User corrects your interpretation ("no, I meant X not Y")
-    - User expresses a repeated preference ("always show code first")
-    - User clarifies what a query actually means in this codebase
-
-    Do NOT call for one-off answers — only for durable preferences that should
-    persist across sessions.
+preference_key:
+- any label: a plain preference, e.g. ("response_format", "code-first"). Read back via get_user_profile.
+- "query_rewrite": preference_value = the wrong phrasing, context = what the user actually means.
+- "persona": only when the user explicitly asks. Values: mentor | pair | caveman | none (clears). Unknown values return {"recorded": false, "error": ...}.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2265,15 +2438,7 @@ def record_user_preference(
 @mcp.tool()
 def get_error_patterns(min_count: int = 1, repo_path: str | None = None) -> list:
     """
-    Return recurring error patterns with prevention hints to avoid repeating mistakes.
-
-    Each entry has: error_type, count, affected files, last_seen, prevention_hint,
-    and the most recent error message for context.
-
-    Use this to guide Claude away from solutions that have historically failed.
-
-    min_count: only return errors seen at least this many times (default 1).
-    repo_path: optional absolute path to the target repository.
+    Recurring errors with prevention hints. min_count: minimum occurrences.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2286,6 +2451,7 @@ def get_error_patterns(min_count: int = 1, repo_path: str | None = None) -> list
 
 
 @mcp.tool()
+@_handles_store_busy
 def record_error(
     error_type: str,
     message: str = "",
@@ -2294,15 +2460,7 @@ def record_error(
     repo_path: str | None = None,
 ) -> dict:
     """
-    Record an error Claude or the user encountered so future sessions can avoid it.
-
-    error_type: exception class name or short label (e.g. "TypeError", "build_failed").
-    message: error message text (truncated to 300 chars).
-    file_path: source file where the error occurred (optional).
-    query_context: the query or action that triggered the error (optional).
-    repo_path: optional absolute path to the target repository.
-
-    Returns: the prevention hint for this error type.
+    Record an error so future sessions avoid it. Returns a prevention hint.
     """
     with _repo_ctx(repo_path) as (_root, g, _idx):
         if g is None:
@@ -2400,6 +2558,85 @@ _REGISTERED_TOOLS: set[str] = {
 }
 
 
+def _prepare_runtime(project_dir: str | None = None) -> None:
+    """Everything a server process needs before it can serve a repo: ``.env``, the repo's storage directory, the
+    lease-based watcher, the opt-in prune scheduler, the repo registry entry and the tool manifest. Shared by
+    ``run_server`` (one stdio client) and the daemon's repo worker (many clients)."""
+    from dotenv import load_dotenv, find_dotenv  # pylint: disable=import-outside-toplevel
+    # usecwd=True: resolve .env from the project directory, not this source file
+    load_dotenv(find_dotenv(usecwd=True))
+    if project_dir:
+        from core.config.paths import (  # pylint: disable=import-outside-toplevel
+            set_cognirepo_dir, get_cognirepo_dir_for_repo,
+        )
+        abs_dir = os.path.abspath(project_dir)
+        if not os.path.isdir(abs_dir):
+            raise SystemExit(f"cognirepo serve: project-dir not found: {abs_dir}")
+        # Resolve correctly: use local .cognirepo/ if present, else global fallback.
+        resolved_dir = get_cognirepo_dir_for_repo(abs_dir)
+        set_cognirepo_dir(resolved_dir)
+        # Discard any singleton loaded before the dir was set.
+        _evict_singletons()
+        logger.info("run_server: project_dir=%s resolved_cognirepo=%s", abs_dir, resolved_dir)
+    # Started in a subdirectory of a repo whose store was found upward (COG-92): serve that repo from
+    # its root, as git does. The index's paths are relative to the root, so the watcher's catch-up
+    # rooted at the subdirectory would see nearly every indexed file as deleted and remove it from the
+    # repo's index; git- and file-reading tools resolve relative paths from the cwd too. One process
+    # serves one repo (the daemon worker also chdirs to its repo), so moving the cwd is safe.
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    _start = os.path.abspath(project_dir) if project_dir else os.getcwd()
+    repo_root = repo_root_for(_start, get_cognirepo_dir())
+    if repo_root != _start:
+        logger.info("run_server: %s is inside the repo at %s; serving from the repo root", _start, repo_root)
+        os.chdir(repo_root)
+    # ── auto-start file watcher (background daemon, keeps index fresh) ────────
+    try:
+        _watch_cfg: dict = {}
+        from core.config.paths import get_path as _get_path  # pylint: disable=import-outside-toplevel
+        _cfg_path = _get_path("config.json")
+        if os.path.exists(_cfg_path):
+            with open(_cfg_path, encoding="utf-8") as _wf:
+                _watch_cfg = json.load(_wf).get("watch", {})
+        if _watch_cfg.get("auto_enabled", True):
+            from interface.cli.main import _start_watcher_bg  # pylint: disable=import-outside-toplevel
+            _start_watcher_bg(repo_root)
+    except Exception:  # pylint: disable=broad-except
+        pass  # watcher is best-effort — never block server startup
+    try:  # opt-in (prune.auto_enabled); one prune per interval across processes, archiving (ops/cron/scheduler.py)
+        from ops.cron.scheduler import start_auto_prune_scheduler  # pylint: disable=import-outside-toplevel
+        start_auto_prune_scheduler()
+    except Exception:  # pylint: disable=broad-except
+        pass  # never block server startup
+    try:  # so `GET /api/v1/repos` lists every repo an agent actually uses (#210); never blocks startup
+        from core.config.repo_registry import register_if_initialised  # pylint: disable=import-outside-toplevel
+        register_if_initialised(repo_root)
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+    _write_manifest()
+
+
+def _start_background_services() -> None:
+    """Embedding-model pre-warm and the memory watchdog (#98). Best-effort; shared by server and worker."""
+    import threading as _threading  # pylint: disable=import-outside-toplevel
+
+    # Pre-warm embedding model in background — reduces first-query latency from ~6s to ~0s
+    def _prewarm():
+        try:
+            from data.memory.embeddings import encode_with_timeout  # pylint: disable=import-outside-toplevel
+            encode_with_timeout("warmup", timeout=60)
+        except Exception:  # pylint: disable=broad-except
+            pass
+    _threading.Thread(target=_prewarm, daemon=True, name="cognirepo-prewarm").start()
+
+    # Degrade (evict + shed load) instead of growing until the kernel OOM-kills us (#98).
+    try:
+        from interface.server.memory_watchdog import start_memory_watchdog  # pylint: disable=import-outside-toplevel
+        start_memory_watchdog([_idle.force_evict])
+    except Exception:  # pylint: disable=broad-except
+        logger.exception("memory watchdog failed to start")
+
+
 def run_server(project_dir: str | None = None) -> None:
     """
     Entry point called by the CLI — writes manifest then starts stdio MCP server.
@@ -2417,57 +2654,22 @@ def run_server(project_dir: str | None = None) -> None:
     Storage defaults to ``~/.cognirepo/storage/<project_hash>/`` to ensure
     isolation between projects even when started without flags.
     """
-    from dotenv import load_dotenv, find_dotenv  # pylint: disable=import-outside-toplevel
-    # usecwd=True: resolve .env from the project directory, not this source file
-    load_dotenv(find_dotenv(usecwd=True))
-    if project_dir:
-        from core.config.paths import (  # pylint: disable=import-outside-toplevel
-            set_cognirepo_dir, get_cognirepo_dir_for_repo,
-        )
-        abs_dir = os.path.abspath(project_dir)
-        if not os.path.isdir(abs_dir):
-            raise SystemExit(f"cognirepo serve: project-dir not found: {abs_dir}")
-        # Resolve correctly: use local .cognirepo/ if present, else global fallback.
-        resolved_dir = get_cognirepo_dir_for_repo(abs_dir)
-        set_cognirepo_dir(resolved_dir)
-        # Discard any singleton loaded before the dir was set.
-        _evict_singletons()
-        logger.info("run_server: project_dir=%s resolved_cognirepo=%s", abs_dir, resolved_dir)
-    # ── auto-start file watcher (background daemon, keeps index fresh) ────────
-    try:
-        _watch_cfg: dict = {}
-        from core.config.paths import get_path as _get_path  # pylint: disable=import-outside-toplevel
-        _cfg_path = _get_path("config.json")
-        if os.path.exists(_cfg_path):
-            with open(_cfg_path, encoding="utf-8") as _wf:
-                _watch_cfg = json.load(_wf).get("watch", {})
-        if _watch_cfg.get("auto_enabled", True):
-            from interface.cli.main import _start_watcher_bg  # pylint: disable=import-outside-toplevel
-            _start_watcher_bg(project_dir or os.getcwd())
-    except Exception:  # pylint: disable=broad-except
-        pass  # watcher is best-effort — never block server startup
-
-    _write_manifest()
+    from core.config.headless import is_headless  # pylint: disable=import-outside-toplevel
+    if is_headless():  # an agent CogniRepo launched headless must not reach CogniRepo again (#88)
+        logger.info("COGNIREPO_HEADLESS set: not starting the MCP server")
+        return
+    _prepare_runtime(project_dir)
     _init_mcp_session()
+    import atexit as _atexit  # pylint: disable=import-outside-toplevel
+    _emit_session_event("session.start")
+    _wrap_list_tools_for_client()
+    _atexit.register(_emit_session_event, "session.end")  # covers exits that skip the finally below
+    _start_background_services()
 
-    # Pre-warm embedding model in background — reduces first-query latency from ~6s to ~0s
-    import threading as _threading  # pylint: disable=import-outside-toplevel
-    def _prewarm():
-        try:
-            from data.memory.embeddings import encode_with_timeout  # pylint: disable=import-outside-toplevel
-            encode_with_timeout("warmup", timeout=60)
-        except Exception:  # pylint: disable=broad-except
-            pass
-    _threading.Thread(target=_prewarm, daemon=True, name="cognirepo-prewarm").start()
-
-    # Degrade (evict + shed load) instead of growing until the kernel OOM-kills us (#98).
     try:
-        from interface.server.memory_watchdog import start_memory_watchdog  # pylint: disable=import-outside-toplevel
-        start_memory_watchdog([_idle.force_evict])
-    except Exception:  # pylint: disable=broad-except
-        logger.exception("memory watchdog failed to start")
-
-    mcp.run(transport="stdio")
+        mcp.run(transport="stdio")
+    finally:
+        _emit_session_event("session.end")
 
 
 if __name__ == "__main__":

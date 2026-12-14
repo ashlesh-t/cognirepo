@@ -170,3 +170,54 @@ def test_org_graph_org_name_from_nodes(fresh_org_graph):
     og.add_repo("/projects/service_b")
     assert isinstance(og.G, object)
     assert len(og.G.nodes) == 2
+
+
+def test_shortest_path_excludes_child_of_hub_and_discovered(fresh_org_graph):
+    from data.graph.org_graph import OrgGraph
+
+    og = OrgGraph()
+    og.add_repo("/hub")
+    og.add_repo("/svc_a", parent_path="/hub")
+    og.add_repo("/svc_b", parent_path="/hub")
+    # Sibling services share a CHILD_OF hub but have no direct call/import link.
+    assert og.shortest_path("/svc_a", "/svc_b") == []
+
+    # DISCOVERED edges are also excluded by default.
+    og.link("/svc_a", "/svc_b", "DISCOVERED")
+    assert og.shortest_path("/svc_a", "/svc_b") == []
+
+    # Real CALLS_API edge is traversed.
+    og.link("/svc_a", "/svc_b", "CALLS_API")
+    assert og.shortest_path("/svc_a", "/svc_b") == ["/svc_a", "/svc_b"]
+
+
+def test_find_symbol_path_no_path_through_child_of_hub(fresh_org_graph, monkeypatch, tmp_path):
+    from data.graph import cross_service_path
+    from data.graph.org_graph import get_org_graph
+
+    hub = tmp_path / "hub"
+    svc_a = tmp_path / "svc_a"
+    svc_b = tmp_path / "svc_b"
+    for p in (hub, svc_a, svc_b):
+        p.mkdir()
+
+    og = get_org_graph()
+    og.add_repo(str(hub))
+    og.add_repo(str(svc_a), parent_path=str(hub))
+    og.add_repo(str(svc_b), parent_path=str(hub))
+
+    monkeypatch.setattr(
+        cross_service_path,
+        "_find_symbol_in_repo",
+        lambda sym, repo, _f: f"{repo}::{sym}",
+    )
+
+    res = cross_service_path.find_symbol_path(
+        "PlaceOrder",
+        "charge",
+        from_repo=str(svc_a),
+        to_repo=str(svc_b),
+    )
+    assert res["path"] == []
+    assert res["hops"] == -1
+    assert "No org-graph path" in res["error"]

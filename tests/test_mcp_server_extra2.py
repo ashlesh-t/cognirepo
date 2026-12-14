@@ -91,6 +91,183 @@ def test_lookup_symbol_unknown():
     assert isinstance(result, list)
 
 
+def test_unsupported_language_hint_detects_scala_and_c(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    (tmp_path / "sleep.c").write_text("void schedule_timeout() {}", encoding="utf-8")
+    hint = _unsupported_language_hint(str(tmp_path))
+    assert hint is not None
+    assert "Scala" in hint
+    assert "C" in hint
+    assert "not indexed" in hint
+
+
+def test_unsupported_language_hint_returns_none_for_supported_repo(tmp_path):
+    from interface.server.mcp_server import _unsupported_language_hint
+
+    (tmp_path / "app.py").write_text("def hello(): pass\n", encoding="utf-8")
+    assert _unsupported_language_hint(str(tmp_path)) is None
+
+
+def test_lookup_symbol_returns_hint_for_scala_and_c_repo(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    (tmp_path / "sleep.c").write_text("void schedule_timeout() {}", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 0
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("KafkaServer", repo_path=str(tmp_path))
+
+    assert len(result) == 1
+    assert "hint" in result[0]
+    assert "Scala" in result[0]["hint"]
+    assert "C" in result[0]["hint"]
+
+
+def test_lookup_symbol_miss_in_python_repo_with_stray_sql_names_no_language(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / "app.py").write_text("def hello(): pass\n", encoding="utf-8")
+    (tmp_path / "schema.sql").write_text("SELECT 1;\n", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 1
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
+
+    assert [set(r) for r in result] == [{"hint"}]
+    assert "cognirepo index-repo " in result[0]["hint"]
+    assert "not indexed" not in result[0]["hint"]
+
+
+def test_lookup_symbol_miss_in_supported_repo_says_to_reindex(tmp_path):
+    from contextlib import contextmanager
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    for i in range(5):
+        (tmp_path / f"mod_{i}.py").write_text(f"def fn_{i}(): pass\n", encoding="utf-8")
+    (tmp_path / "stray.c").write_text("void stray() {}", encoding="utf-8")
+
+    mock_idx = MagicMock()
+    mock_idx.lookup_symbol.return_value = []
+    mock_g = MagicMock()
+    mock_g.node_count.return_value = 5
+
+    @contextmanager
+    def _fake_ctx(_repo_path=None):
+        yield str(tmp_path), mock_g, mock_idx
+
+    with patch.object(mcp_server, "_repo_ctx", _fake_ctx):
+        result = mcp_server.lookup_symbol("missing_symbol", repo_path=str(tmp_path))
+
+    assert [set(r) for r in result] == [{"hint"}]
+    assert "cognirepo index-repo " in result[0]["hint"]
+    assert "not indexed" not in result[0]["hint"]
+
+
+def test_lookup_symbol_miss_without_repo_path_names_unsupported_language(tmp_path, monkeypatch):
+    """Agents normally omit repo_path; the server's own repo must still be checked."""
+    from interface.server import mcp_server
+
+    mcp_server._unsupported_hint_cache.clear()
+    (tmp_path / ".cognirepo").mkdir(exist_ok=True)
+    (tmp_path / "KafkaServer.scala").write_text("class KafkaServer {}", encoding="utf-8")
+    monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(tmp_path / ".cognirepo"))
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: MagicMock(index_data={"files": {}}))
+
+    result = mcp_server.lookup_symbol("KafkaServer")
+
+    assert len(result) == 1
+    assert "cognirepo index-repo ." in result[0]["hint"]
+    assert "Scala is not indexed" in result[0]["hint"]
+
+
+def test_lookup_symbol_on_never_indexed_repo_says_the_index_is_empty(monkeypatch):
+    """"Not found" must not be the answer when there was nothing to search."""
+    from interface.server import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: MagicMock(index_data={"files": {}}))
+
+    hint = mcp_server.lookup_symbol("old_committed_fn")[0]["hint"]
+
+    assert "index is empty" in hint
+    assert "cannot tell whether 'old_committed_fn' exists" in hint
+    assert "No definition found" not in hint
+
+
+def test_lookup_symbol_finds_symbols_when_the_graph_is_empty(monkeypatch):
+    """--no-graph leaves the graph empty but the AST index complete."""
+    from interface.server import mcp_server
+
+    idx = MagicMock(index_data={"files": {"a.py": {"symbols": [{"name": "fn", "start_line": 1, "type": "FUNCTION"}]}}})
+    idx.lookup_symbol.return_value = [{"file": "a.py", "line": 1}]
+    monkeypatch.setattr(mcp_server, "_get_indexer", lambda: idx)
+    monkeypatch.setattr(mcp_server, "_graph_is_empty", lambda: True)
+
+    assert mcp_server.lookup_symbol("fn") == [{"file": "a.py", "line": 1, "type": "FUNCTION", "repo": "local"}]
+
+
+def test_lookup_symbol_miss_on_other_repo_does_not_bind_the_server_graph(tmp_path, monkeypatch):
+    """Behaviour tracking must not build the graph singleton while pointed at repo_path."""
+    from core.config import paths, repo_registry
+    from interface.server import mcp_server
+
+    paths.set_global_dir(str(tmp_path / ".cognirepo-global"))
+    other = tmp_path / "other repo"
+    (other / ".cognirepo").mkdir(parents=True)
+    (other / ".cognirepo" / "config.json").write_text('{"behaviour_tracking": true}', encoding="utf-8")
+    repo_registry.register_repo(str(other))
+    monkeypatch.setattr(mcp_server, "_GRAPH", None)
+
+    hint = mcp_server.lookup_symbol("far_fn", repo_path=str(other))[0]["hint"]
+
+    graph = mcp_server._GRAPH
+    assert graph is None or str(other) not in str(graph._disk_path)
+    assert f"cognirepo index-repo '{other}'" in hint
+
+
+def test_server_repo_root_is_none_for_the_global_store(tmp_path, monkeypatch):
+    """~/.cognirepo is not a repo; a miss must not walk the whole home directory."""
+    from core.config import paths
+    from interface.server import mcp_server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(paths, "get_cognirepo_dir", lambda: str(tmp_path / ".cognirepo"))
+
+    assert mcp_server._server_repo_root() is None
+
+
+def test_result_count_ignores_miss_hints():
+    """Session history must not report a miss as "1 results"."""
+    from interface.server.mcp_server import _result_count
+
+    assert _result_count([{"hint": "No definition found"}]) == 0
+    assert _result_count([{"file": "a.py", "line": 1}]) == 1
+
+
 # ── who_calls ─────────────────────────────────────────────────────────────────
 
 def test_who_calls_returns_dict():
@@ -131,6 +308,17 @@ def test_architecture_overview_root(tmp_path):
     summary_path.write_text(json.dumps(summaries))
     with patch("core.config.paths.get_path", return_value=str(summary_path)):
         result = architecture_overview(scope="root")
+    assert "cognitive" in result
+
+
+@pytest.mark.parametrize("scope", ["", "   ", " root "])
+def test_architecture_overview_blank_scope_is_root(tmp_path, scope):
+    from interface.server.mcp_server import architecture_overview
+    summaries = {"repo": "This is a cognitive infrastructure repo."}
+    summary_path = tmp_path / "summaries.json"
+    summary_path.write_text(json.dumps(summaries))
+    with patch("core.config.paths.get_path", return_value=str(summary_path)):
+        result = architecture_overview(scope=scope)
     assert "cognitive" in result
 
 

@@ -92,6 +92,13 @@ class TestSafeReadHelper:
             return state["calls"] > 1
         assert quarantine_if_stably_corrupt(str(f), readable, settle=0.001) is None and f.exists()
 
+    def test_quarantine_skips_encrypted_ciphertext(self, tmp_path):
+        f = tmp_path / "s.pkl"
+        ciphertext = b"gAAAAA" + b"B" * 64
+        f.write_bytes(ciphertext)
+        assert quarantine_if_stably_corrupt(str(f), lambda: False, settle=0.001) is None
+        assert f.read_bytes() == ciphertext
+
 
 # ── episodic ──────────────────────────────────────────────────────────────────
 
@@ -265,9 +272,12 @@ class TestLocalVectorDB:
         with mock.patch("core.config.safe_read.time.sleep"):
             db = LocalVectorDB()
             db.save()
-        directory = os.path.dirname(_index_file())
-        kept = _names(directory, "semantic.index.corrupt-")
-        assert len(kept) == 1 and open(os.path.join(directory, kept[0]), "rb").read() == b"junk"
+        # The flat file is a hard link into the pinned generation (#140): the quarantined bytes
+        # sit beside it in that generation's directory.
+        gen_root = os.path.join(os.path.dirname(_index_file()), "semantic.gen")
+        kept = [os.path.join(gen_root, g, n) for g in os.listdir(gen_root) if g.startswith("gen-")
+                for n in _names(os.path.join(gen_root, g), "semantic.index.corrupt-")]
+        assert len(kept) == 1 and open(kept[0], "rb").read() == b"junk"
         assert faiss.read_index(_index_file()).ntotal == 0
 
     def test_locked_metadata_is_never_quarantined(self, isolated_cognirepo):
@@ -334,7 +344,12 @@ class TestASTIndexerLoad:
                     idx.save()
             assert open(index_file, "rb").read() == b"{broken"
             idx.save()                                   # stable corruption → quarantine, then write
-        kept = _names(os.path.dirname(index_file), "ast_index.json.corrupt-")
+        # The flat file is a hard link into the pinned generation (#140), so the quarantined bytes
+        # sit beside it in that generation's directory.
+        index_dir = os.path.dirname(index_file)
+        kept = _names(index_dir, "ast_index.json.corrupt-") + [
+            n for g in os.listdir(os.path.join(index_dir, "ast.gen")) if g.startswith("gen-")
+            for n in _names(os.path.join(index_dir, "ast.gen", g), "ast_index.json.corrupt-")]
         assert len(kept) == 1
         assert json.load(open(index_file))["files"] == {}
 
@@ -384,3 +399,56 @@ class TestASTIndexerLoad:
         assert os.path.exists(scratch), "sweep must not delete files without the lock"
         self._idx().load()                               # lock free + old enough → swept
         assert not os.path.exists(scratch)
+
+
+# ── knowledge graph readers (#307 / COG-110) ──────────────────────────────────
+
+class TestGraphReadersLeaveDirectoryUnchanged:
+    """lookup-symbol / graph-stats / who-calls / subgraph on a corrupt graph file change nothing."""
+
+    @staticmethod
+    def _corrupt_graph(backend: str, monkeypatch):
+        from data.graph import backend as gb
+        monkeypatch.setenv(gb.ENV_VAR, backend)
+        if backend == "sqlite":
+            from data.graph.sqlite_graph import sqlite_file
+            path = sqlite_file()
+            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(path).write_bytes(b"not a sqlite database" * 50)
+            return path
+        from data.graph.knowledge_graph import KnowledgeGraph, _graph_file
+        kg = KnowledgeGraph()
+        kg.add_node("symbol::apply_async", "CONCEPT")
+        kg.save()
+        path = _graph_file()
+        with open(path, "r+b") as f:
+            f.truncate(100)
+        return path
+
+    @staticmethod
+    def _snapshot(path):
+        directory = pathlib.Path(path).parent
+        return {
+            p.name: (p.stat().st_size, p.read_bytes())
+            for p in sorted(directory.iterdir(), key=lambda item: item.name)
+        }
+
+    @pytest.mark.filterwarnings("ignore::UserWarning")
+    @pytest.mark.parametrize("backend", ["networkx", "sqlite"])
+    @pytest.mark.parametrize("tool", ["lookup_symbol", "who_calls", "subgraph", "graph_stats"])
+    def test_graph_tools_leave_directory_unchanged(self, backend, tool, monkeypatch):
+        import interface.server.mcp_server as srv
+        path = self._corrupt_graph(backend, monkeypatch)
+        before = self._snapshot(path)
+        # Drop cached MCP singletons so the tool loads fresh from the corrupt file;
+        # conftest._reset_singletons also resets srv._GRAPH/_INDEXER on teardown.
+        srv._evict_singletons()
+        args = {"lookup_symbol": ("apply_async",), "who_calls": ("apply_async",),
+                "subgraph": ("apply_async",), "graph_stats": ()}[tool]
+        fn = getattr(srv, tool)
+        fn = getattr(fn, "fn", fn)                      # FastMCP may wrap the function
+        with mock.patch("core.config.safe_read.time.sleep"):
+            fn(*args)
+        srv._evict_singletons()
+        assert self._snapshot(path) == before
+

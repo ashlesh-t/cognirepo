@@ -7,11 +7,9 @@
 """
 Model Router — the top-level orchestration entry point.
 
-NOTE: `cognirepo ask` uses this module only for the classifier and
-try_local_resolve() — both are zero-API. The model dispatch path (STANDARD+
-tier) requires the [providers] extra and an API key. MCP tools never touch
-this module.
-Install providers: pip install 'cognirepo[providers]'
+NOTE: `cognirepo ask` is local-only by design (#269): it uses this module only for the classifier and
+try_local_resolve(), both zero-API. route() / stream_route() and the adapters below are no longer reachable from
+the CLI and are deprecated (scheduled for removal). MCP tools never touch this module.
 
 route(query) pipeline
 ─────────────────────
@@ -35,17 +33,26 @@ import traceback
 from dataclasses import dataclass
 from typing import Generator
 
-from intelligence.orchestrator.classifier import ADAPTER_STANDALONE_DEFAULTS, ClassifierResult, classify, DEFAULT_MODELS_BY_PROVIDER
+from intelligence.orchestrator.classifier import (
+    ADAPTER_STANDALONE_DEFAULTS, CLI_TIER_ALIASES, ClassifierResult, classify, DEFAULT_MODELS_BY_PROVIDER,
+    resolve_model,
+)
+from intelligence.orchestrator import gateway
 from intelligence.orchestrator.context_builder import ContextBundle, build as build_context
 from intelligence.orchestrator.model_adapters.anthropic_adapter import ModelResponse
 from intelligence.orchestrator.model_adapters.errors import ModelCallError
 
 logger = logging.getLogger(__name__)
 
-from core.config.paths import get_path
+from core.config.paths import get_cognirepo_dir, get_path
 
 def _config_file() -> str:
     return get_path("config.json")
+
+def _ast_index_file() -> str:
+    # Resolve through the store lookup so `ask` works from a subdirectory (COG-92).
+    # Not get_path(): that creates index/ as a side effect of a read-only probe.
+    return os.path.join(get_cognirepo_dir(), "index", "ast_index.json")
 
 def _error_log_dir() -> str:
     return get_path("errors")
@@ -202,6 +209,7 @@ def route(
             tool_manifest=bundle.tool_manifest,
             max_tokens=max_tokens,
             messages_history=messages_history,
+            tier=clf.tier,
         )
     except ModelCallError as exc:
         error_msg = f"ModelCallError [{clf.provider}/{clf.model}]: {exc.message}"
@@ -235,6 +243,13 @@ def route(
             error=error_msg,
         )
 
+    if response.truncated:
+        return RouteResult(
+            response=response, classifier=clf, bundle=bundle,
+            error="The model reached its output token limit before completing the reply. "
+                  "Increase the output budget or ask for a shorter answer.",
+        )
+
     # ── 5. post-process ───────────────────────────────────────────────────────
     _post_process(query=query, clf=clf, bundle=bundle, response=response)
 
@@ -246,12 +261,13 @@ def route(
 # ── provider availability + fallback chain ────────────────────────────────────
 
 #: Priority order for provider fallback (most capable first)
-_PROVIDER_PRIORITY = ["anthropic", "gemini", "grok", "openai"]
+_PROVIDER_PRIORITY = ["anthropic", "gemini", "grok", "openai", "gateway"]
 
 #: Default model IDs per provider — sourced from orchestrator/classifier.py (single source of truth)
 _PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     **DEFAULT_MODELS_BY_PROVIDER,
     "grok": ADAPTER_STANDALONE_DEFAULTS["grok"],  # grok not in base classifier; extend here
+    "gateway": "",  # a gateway's catalogue is its own: no default, only a pin or a discovered model under `prefer`
 }
 
 
@@ -266,7 +282,81 @@ def _available_providers() -> list[str]:
         available.append("grok")
     if os.environ.get("OPENAI_API_KEY"):
         available.append("openai")
+    if gateway.configured():  # needs both a valid URL and a key; last, so real vendor keys come first
+        available.append("gateway")
     return available
+
+
+#: Backend names of agent CLIs used as headless completion engines: "<agent>-cli" (see model_adapters/cli_adapter.py).
+_CLI_SUFFIX = "-cli"
+
+
+def _is_cli_backend(provider: str) -> bool:
+    return provider.endswith(_CLI_SUFFIX)
+
+
+def _cli_backends() -> list[str]:
+    """Enabled, usable agent-CLI backends as provider names. Never raises (a broken status file means none)."""
+    try:
+        from intelligence.orchestrator.provider_status import enabled_cli_backends  # pylint: disable=import-outside-toplevel
+        return [f"{a}{_CLI_SUFFIX}" for a in enabled_cli_backends(_load_config())]
+    except Exception:  # pylint: disable=broad-except
+        return []
+
+
+def _prefers_cli() -> bool:
+    return _load_config().get("provider_preference") == "cli"
+
+
+def _ordered_backends(primary_provider: str | None) -> list[str]:
+    """API providers (primary first, then priority order) and enabled CLI backends, best first.
+
+    API keys come before CLIs unless config ``provider_preference`` is ``"cli"``. With only API keys this is
+    exactly the previous ordering.
+    """
+    available = _available_providers()
+    api: list[str] = []
+    if primary_provider in available:
+        api.append(primary_provider)  # type: ignore[arg-type]
+    for p in _PROVIDER_PRIORITY:
+        if p in available and p not in api:
+            api.append(p)
+    cli = _cli_backends()
+    return cli + api if cli and _prefers_cli() else api + cli
+
+
+def _model_for(provider: str, tier: str | None, primary_provider: str | None = None, primary_model: str | None = None) -> str:
+    """Model id to send ``provider``: a CLI alias, or the classifier's pick / the provider default for an API
+    provider, passed through ``resolve_model`` (a no-op until `cognirepo models refresh` has cached something)."""
+    if _is_cli_backend(provider):
+        return CLI_TIER_ALIASES.get(provider[: -len(_CLI_SUFFIX)], {}).get(tier or "", "")
+    if provider == "gateway" and tier == "QUICK":
+        tier = "STANDARD"  # a vendor falls back to its cheap default for QUICK; a gateway has none, so the cheapest tier
+    if primary_model and provider == primary_provider:
+        baseline = primary_model
+    else:
+        baseline = _PROVIDER_DEFAULT_MODELS.get(provider, primary_model or DEFAULT_MODELS_BY_PROVIDER["anthropic"])
+    return resolve_model(provider, tier, baseline, _load_config())
+
+
+def _no_model(provider: str, model_id: str) -> bool:
+    """True when ``provider`` has nothing to send. Only a gateway can be in that state (no pin and no ``prefer``): an
+    agent CLI's empty model means "use the CLI's own default", and an API provider always has a hardcoded one."""
+    return provider == "gateway" and not model_id
+
+
+def _usable_backends(backends: list[str], tier: str | None) -> list[str]:
+    """``backends`` without a gateway that has no model for ``tier`` (it is skipped, never guessed)."""
+    return [b for b in backends if b != "gateway" or _model_for(b, tier)]
+
+
+def _note_cli_result(provider: str, ok: bool) -> None:
+    if _is_cli_backend(provider):
+        try:
+            from intelligence.orchestrator.provider_status import mark_result  # pylint: disable=import-outside-toplevel
+            mark_result(provider[: -len(_CLI_SUFFIX)], ok)
+        except Exception:  # pylint: disable=broad-except
+            pass
 
 
 def _dispatch_with_fallback(
@@ -277,21 +367,14 @@ def _dispatch_with_fallback(
     tool_manifest: list[dict],
     max_tokens: int,
     messages_history: list[dict] | None = None,
+    tier: str | None = None,
 ) -> ModelResponse:
     """
-    Try the primary provider first, then fall back through available providers.
+    Try the primary provider first, then fall back through available backends (API keys, then enabled CLIs).
 
-    Raises :class:`ModelCallError` only after all providers have been exhausted.
+    Raises :class:`ModelCallError` only after all backends have been exhausted.
     """
-    available = _available_providers()
-
-    # Build ordered provider list: primary first, then remaining available providers
-    ordered: list[str] = []
-    if primary_provider in available:
-        ordered.append(primary_provider)
-    for p in _PROVIDER_PRIORITY:
-        if p in available and p not in ordered:
-            ordered.append(p)
+    ordered = _ordered_backends(primary_provider)
 
     if not ordered:
         # No keys configured — try the primary anyway (let it fail with a clear error)
@@ -299,22 +382,42 @@ def _dispatch_with_fallback(
 
     last_exc: Exception | None = None
     for i, provider in enumerate(ordered):
-        model_id = (
-            primary_model if provider == primary_provider
-            else _PROVIDER_DEFAULT_MODELS.get(provider, primary_model)
-        )
+        model_id = _model_for(provider, tier, primary_provider, primary_model)
+        if _no_model(provider, model_id):
+            last_exc = ModelCallError(
+                provider, None,
+                "no model chosen for this tier: pin one under model_overrides.pin.gateway or set "
+                f"{gateway.ENV_PREFER} and run `cognirepo models refresh`",
+            )
+            if i == len(ordered) - 1:
+                raise last_exc
+            continue
         is_fallback = i > 0
         if is_fallback:
             logger.debug("Falling back from %s to %s/%s", ordered[i - 1], provider, model_id)
         try:
-            return _call_adapter(
+            result = _call_adapter(
                 query=query, provider=provider, model_id=model_id,
                 system_prompt=system_prompt, tool_manifest=tool_manifest,
                 max_tokens=max_tokens, messages_history=messages_history,
             )
+            _note_cli_result(provider, True)
+            return result
         except ModelCallError as exc:
             last_exc = exc
-            if exc.status_code in ModelCallError.NON_RETRYABLE_CODES or i == len(ordered) - 1:
+            if exc.status_code == 401:
+                _note_cli_result(provider, False)
+            elif exc.status_code == 404 and not _is_cli_backend(provider):
+                try:  # the key cannot see this model: stop picking it until the next `models refresh`
+                    from intelligence.orchestrator.model_discovery import deny  # pylint: disable=import-outside-toplevel
+                    deny(provider, model_id)
+                except Exception:  # pylint: disable=broad-except
+                    pass
+            # A non-retryable API error (bad key, bad request) stops the chain, unless an agent CLI is still
+            # waiting: that is exactly the "key path failed, use the CLI" case. A failing CLI never stops it.
+            cli_left = any(_is_cli_backend(p) for p in ordered[i + 1:])
+            stop = exc.status_code in ModelCallError.NON_RETRYABLE_CODES and not _is_cli_backend(provider) and not cli_left
+            if stop or i == len(ordered) - 1:
                 raise
             continue
 
@@ -333,11 +436,11 @@ def _promote_to_standard(
     by re-classifying and dispatching to the best available provider.
     Returns None if no provider is available.
     """
-    available = _available_providers()
+    available = _usable_backends(_ordered_backends(None), "STANDARD")
     if not available:
         return None
     provider = available[0]
-    model_id = _PROVIDER_DEFAULT_MODELS.get(provider, DEFAULT_MODELS_BY_PROVIDER["anthropic"])
+    model_id = _model_for(provider, "STANDARD")
     try:
         return _call_adapter(
             query=query, provider=provider, model_id=model_id,
@@ -393,9 +496,15 @@ def _call_adapter(
     if provider == "grok":
         from intelligence.orchestrator.model_adapters import grok_adapter  # pylint: disable=import-outside-toplevel
         return grok_adapter.call(**kwargs)
+    if provider == "gateway":
+        from intelligence.orchestrator.model_adapters import gateway_adapter  # pylint: disable=import-outside-toplevel
+        return gateway_adapter.call(**kwargs)
     if provider in ("openai", "azure", "ollama", "lmstudio"):
         from intelligence.orchestrator.model_adapters import openai_adapter  # pylint: disable=import-outside-toplevel
         return openai_adapter.call(**kwargs)
+    if _is_cli_backend(provider):
+        from intelligence.orchestrator.model_adapters import cli_adapter  # pylint: disable=import-outside-toplevel
+        return cli_adapter.call(agent=provider[: -len(_CLI_SUFFIX)], **kwargs)
     raise ValueError(f"Unknown provider: {provider!r}")
 
 
@@ -470,7 +579,7 @@ def _lookup_symbol(symbol: str, _bundle) -> str | None:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
 
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        if not os.path.exists(_ast_index_file()):
             return None
 
         kg = KnowledgeGraph()
@@ -502,16 +611,17 @@ def _who_calls(func_name: str, _bundle) -> str | None:
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
 
-        if not os.path.exists(".cognirepo/graph/graph.pkl"):
+        from data.graph.backend import graph_store_path  # pylint: disable=import-outside-toplevel
+        if not os.path.exists(graph_store_path()):
             return None
 
         kg = KnowledgeGraph()
-        graph = kg.G
+        graph = kg
         target = f"symbol::{func_name}"
 
-        if not graph.has_node(target):
+        if not graph.node_exists(target):
             lower_f = func_name.lower()
-            for n in graph.nodes():
+            for n in graph.node_ids():
                 if n.startswith("symbol::") and n[8:].lower() == lower_f:
                     target = n
                     func_name = n[8:]
@@ -519,7 +629,7 @@ def _who_calls(func_name: str, _bundle) -> str | None:
             else:
                 return f"No call graph data for `{func_name}`."
 
-        callers = list(graph.predecessors(target))
+        callers = graph.predecessors(target)
         if not callers:
             return f"No recorded callers for `{func_name}`."
         lines = [f"Callers of `{func_name}`:"]
@@ -534,10 +644,11 @@ def _who_calls(func_name: str, _bundle) -> str | None:
 def _list_files() -> str | None:
     """Return indexed file list from the AST index."""
     try:
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        index_file = _ast_index_file()
+        if not os.path.exists(index_file):
             return None
 
-        with open(".cognirepo/index/ast_index.json", encoding="utf-8") as f:
+        with open(index_file, encoding="utf-8") as f:
             data = json.load(f)
         files = sorted(data.get("files", {}).keys())
         if not files:
@@ -555,8 +666,7 @@ def _graph_stats() -> str | None:
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         kg = KnowledgeGraph()
-        graph = kg.G
-        return f"Knowledge graph: {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges."
+        return f"Knowledge graph: {kg.node_count()} nodes, {kg.edge_count()} edges."
     except Exception:  # pylint: disable=broad-except
         return None
 
@@ -623,10 +733,18 @@ def stream_route(
     full_text: list[str] = []
     usage: dict = {}
 
+    provider, model_id = clf.provider, clf.model
+    if provider != "local":  # an enabled CLI replaces a primary that has no usable API key (or when preferred)
+        first = next(iter(_usable_backends(_ordered_backends(provider), clf.tier)), None)
+        if first is not None and first != provider and (_is_cli_backend(first) or first == "gateway"):
+            provider, model_id = first, _model_for(first, clf.tier)
+        else:
+            model_id = _model_for(provider, clf.tier, provider, clf.model)
+
     gen = _stream_dispatch(
         query=query,
-        provider=clf.provider,
-        model_id=clf.model,
+        provider=provider,
+        model_id=model_id,
         system_prompt=bundle.system_prompt,
         tool_manifest=bundle.tool_manifest,
         max_tokens=max_tokens,
@@ -652,8 +770,8 @@ def stream_route(
     # Post-process after stream completes (runs before caller's StopIteration)
     response = ModelResponse(
         text="".join(full_text),
-        model=clf.model,
-        provider=clf.provider,
+        model=model_id,
+        provider=provider,
         usage=usage,
     )
     _post_process(query=query, clf=clf, bundle=bundle, response=response)
@@ -686,10 +804,10 @@ def _stream_dispatch(
         except NoLocalAnswer:
             # Promote to STANDARD — fall back to first available provider
             logger.info("local_adapter (stream): no answer, promoting to STANDARD")
-            available = _available_providers()
+            available = _usable_backends(_ordered_backends(None), "STANDARD")
             if available:
                 promoted_provider = available[0]
-                promoted_model = _PROVIDER_DEFAULT_MODELS.get(promoted_provider, DEFAULT_MODELS_BY_PROVIDER["anthropic"])
+                promoted_model = _model_for(promoted_provider, "STANDARD")
                 kwargs["model_id"] = promoted_model
                 del kwargs["stream"]
                 kwargs["stream"] = True
@@ -710,9 +828,22 @@ def _stream_dispatch(
     if provider == "grok":
         from intelligence.orchestrator.model_adapters import grok_adapter  # pylint: disable=import-outside-toplevel
         return (yield from grok_adapter.call(**kwargs))
+    if provider == "gateway":
+        from intelligence.orchestrator.model_adapters import gateway_adapter  # pylint: disable=import-outside-toplevel
+        return (yield from gateway_adapter.call(**kwargs))
     if provider in ("openai", "azure", "ollama", "lmstudio"):
         from intelligence.orchestrator.model_adapters import openai_adapter  # pylint: disable=import-outside-toplevel
         return (yield from openai_adapter.call(**kwargs))
+    if _is_cli_backend(provider):
+        from intelligence.orchestrator.model_adapters import cli_adapter  # pylint: disable=import-outside-toplevel
+        try:
+            usage = yield from cli_adapter.call(agent=provider[: -len(_CLI_SUFFIX)], **kwargs)
+        except ModelCallError as exc:
+            if exc.status_code == 401:
+                _note_cli_result(provider, False)
+            raise
+        _note_cli_result(provider, True)
+        return usage
     raise ValueError(f"Unknown provider: {provider!r}")
 
 

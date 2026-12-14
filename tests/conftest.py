@@ -17,9 +17,9 @@ Tests never touch a real OS keychain: those that exercise encryption mock
 """
 from __future__ import annotations
 
-import gc
 import json
 import os
+import sys
 from unittest.mock import MagicMock
 
 import psutil
@@ -43,7 +43,7 @@ def mock_embeddings():
     import numpy as np
 
     with MagicMock() as mock_engine:
-        def fake_embed(texts):
+        def fake_embed(texts, batch_size=256, **_kw):
             results = []
             # List of keywords that tests look for. 
             # Order matters: we pick the FIRST matching keyword to define the vector.
@@ -99,8 +99,6 @@ def memory_circuit_breaker():
             "Aborting to prevent system crash.",
             returncode=3,
         )
-    yield
-    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -110,8 +108,8 @@ def _reset_singletons():
 
     Each test gets isolated tmp_path storage, but Python module globals
     (FAISS indices, BM25 corpora, hybrid caches, learning store, circuit
-    breaker) persist for the process lifetime. Nulling them here lets
-    CPython and C-extension allocators reclaim memory before the next test.
+    breaker) persist for the process lifetime. Nulling them here drops the
+    references; do not add gc.collect() - per test it was ~2/3 of the suite's run time.
     """
     yield
     _null_attrs = [
@@ -135,8 +133,6 @@ def _reset_singletons():
                 setattr(_mod, _attr, _reset_val)
         except Exception:  # pylint: disable=broad-except
             pass
-
-    gc.collect()
 
 
 # Secrets generated at import time — never stored as literals in source.
@@ -235,6 +231,10 @@ def isolated_cognirepo(tmp_path, monkeypatch):
     # Change CWD so relative paths land in tmp
     monkeypatch.chdir(tmp_path)
 
+    # A developer's own gateway must not leak into a test (it would add a provider and change routing)
+    for _var in ("COGNIREPO_GATEWAY_BASE_URL", "COGNIREPO_GATEWAY_API_KEY", "COGNIREPO_GATEWAY_PREFER"):
+        monkeypatch.delenv(_var, raising=False)
+
     # Inject secrets via env vars (mirrors CI / Docker behaviour)
 
     # Create required subdirectories
@@ -266,6 +266,17 @@ def isolated_cognirepo(tmp_path, monkeypatch):
         json.dump(config, f)
 
     yield tmp_path
+
+    # A SqliteGraph a test mutated without save()/close() holds an open transaction and a 5s idle-commit
+    # timer; left alone it fires during a later test in the same xdist worker (#342). Only touch the
+    # module if something imported it — don't pay for (or trigger) the import otherwise.
+    _sqlite_graph = sys.modules.get("data.graph.sqlite_graph")
+    if _sqlite_graph is not None:
+        for _g in list(_sqlite_graph._OPEN):  # pylint: disable=protected-access
+            try:
+                _g.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
 
 
 @pytest.fixture

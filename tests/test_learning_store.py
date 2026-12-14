@@ -224,6 +224,23 @@ def test_composite_supersede_end_to_end(tmp_path, monkeypatch):
     assert sup["new_id"] in ids
 
 
+def test_supersede_unknown_id_returns_error_and_stores_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNIREPO_GLOBAL_DIR", str(tmp_path / "global"))
+    proj_store = ProjectLearningStore(project_dir=str(tmp_path / "proj"))
+    res_proj = proj_store.supersede_learning("does-not-exist", "should not store", "fact")
+    assert res_proj["found_old"] is False
+    assert res_proj["new_id"] is None
+    assert "error" in res_proj
+    assert proj_store.retrieve_learnings("should not store", top_k=5) == []
+
+    comp_store = CompositeLearningStore(project_dir=str(tmp_path / "proj"))
+    res_comp = comp_store.supersede_learning("does-not-exist", "should not store", "fact")
+    assert res_comp["found_old"] is False
+    assert res_comp["new_id"] is None
+    assert "error" in res_comp
+    assert comp_store.retrieve_learnings("should not store", top_k=5) == []
+
+
 # ── detect_conflicts ──────────────────────────────────────────────────────────
 
 def test_detect_conflicts_returns_similar_records(tmp_path):

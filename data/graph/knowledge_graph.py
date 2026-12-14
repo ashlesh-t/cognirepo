@@ -12,9 +12,12 @@ Node types  : FILE, FUNCTION, CLASS, CONCEPT, QUERY, SESSION, USER_ACTION
 Edge types  : RELATES_TO, DEFINED_IN, CALLED_BY, QUERIED_WITH, CO_OCCURS
 
 Persistence : pickle to .cognirepo/graph/graph.pkl
-              On load failure (corruption, version drift, etc.) the unreadable file is
-              quarantined to graph.pkl.corrupt-<unix_ts> and an empty graph is started —
-              mirrors ast_indexer.py's ast_index.json .corrupt self-heal.
+              On load failure (corruption, version drift, etc.) a READER never touches the
+              file: it retries briefly, warns, and starts with an empty in-memory graph
+              (COGNIREPO-135 / #307). Only a WRITER quarantines — save() under store_lock
+              moves a file that stays unreadable AND unchanged to graph.pkl.corrupt-<unix_ts>
+              (core.config.safe_read.quarantine_if_stably_corrupt), and refuses to save over
+              one that is merely unreadable right now. Mirrors the other stores.
               Exception: an intact but undecryptable (Fernet) file is never quarantined
               and never overwritten — see GraphLockedError (COGNIREPO-97).
 Journal     : while indexing, mutations are appended to .cognirepo/graph/graph.journal
@@ -42,7 +45,11 @@ import networkx as nx
 
 
 from core.config.paths import get_path
-from core.config.lock import store_lock
+from core.config.lock import _LOCK_FILENAME as _STORE_LOCK_FILENAME, store_lock
+from core.config.safe_read import (
+    StoreUnreadableError, looks_encrypted, quarantine_if_stably_corrupt, read_retry,
+)
+from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
 
 # Python builtins + common dunder names that must never dominate the concept
@@ -90,11 +97,10 @@ PYTHON_BUILTINS: frozenset[str] = frozenset({
 _UNSYNCED_OPS_CAP = 200_000
 _UNSYNCED_COST_CAP = 64 << 20  # estimated bytes (see _op_cost) — bounds attr-heavy ops too
 
-_FERNET_PREFIX = b"gAAAAA"  # every Fernet token starts with version byte 0x80, base64'd
-
 
 class GraphLockedError(RuntimeError):
-    """graph.pkl is encrypted and cannot be decrypted here; saving would destroy it."""
+    """The graph cannot be saved: its files cannot be read here (no key, wrong key, damage); saving would destroy
+    them. ``str()`` says which."""
 
 
 def _graph_file() -> str:
@@ -160,6 +166,20 @@ class EdgeType:  # pylint: disable=too-few-public-methods
     SIMILAR_TO = "SIMILAR_TO"  # embedding-distance near-duplicate symbols (added both directions)
 
 
+class UndirectedView:  # pylint: disable=too-few-public-methods
+    """Frozen undirected copy of the graph for hop-distance queries (see ``undirected_snapshot``)."""
+
+    def __init__(self, graph: "nx.Graph") -> None:
+        self._g = graph
+
+    def hops(self, src: str, dst: str) -> int | None:
+        """Hop distance ignoring direction; None if either node is missing or they are not connected."""
+        try:
+            return nx.shortest_path_length(self._g, src, dst)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return None
+
+
 class KnowledgeGraph:
     """Thin wrapper around a networkx DiGraph with CogniRepo-specific conventions."""
 
@@ -175,9 +195,29 @@ class KnowledgeGraph:
     _flush_secs = 30.0
     _last_flush = 0.0
     _locked = False
+    _lock_reason = ""            # why it is locked, in words the user can act on (set by _lock)
+    _load_error: StoreUnreadableError | None = None
     _disk_stamp: tuple | None = None
     _lease: "_journal.WriterLease | None" = None
     _pending_overflow = False
+    _deltas: tuple = ()          # per-instance list on first use; see _record_delta (#209)
+    _delta_count = 0
+    _delta_overflow = False
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        # ``KnowledgeGraph()`` hands back the backend the repo is configured for (#115): the
+        # in-memory networkx graph by default, or ``SqliteGraph`` (a subclass) when
+        # ``storage.graph_backend`` is ``sqlite``. ~50 call sites construct it by name, so the
+        # choice lives here instead of at each of them. Subclasses are never redirected.
+        if cls is KnowledgeGraph:
+            from data.graph.backend import graph_class  # pylint: disable=import-outside-toplevel
+            target = graph_class()
+            # Only a real subclass of *this* class: tests (and a reloaded module) can leave two copies of
+            # it alive, and an instance of the other copy would skip __init__.
+            if issubclass(target, cls):
+                cls = target
+        # object.__new__, not super(): zero-argument super() rejects a ``cls`` from an older copy of this class.
+        return object.__new__(cls)
 
     def __init__(self) -> None:
         self.G: nx.DiGraph = nx.DiGraph()  # pylint: disable=invalid-name
@@ -285,6 +325,8 @@ class KnowledgeGraph:
         # The disk is authoritative on (re)load: drop stale in-memory state and any lock
         # left by an earlier unreadable journal/pickle — _load_base()/replay re-set it.
         self._locked = False
+        self._lock_reason = ""
+        self._load_error = None  # set by _load_base() when graph.pkl is unreadable; save() decides
         self.G = nx.DiGraph()
         self._load_base()
         # Seed from the marker pickled inside the graph so segment numbers keep rising
@@ -295,72 +337,135 @@ class KnowledgeGraph:
             self._replay_journal()
         self._disk_stamp = stamp
 
+    @staticmethod
+    def _read_graph_once(path: str) -> "nx.DiGraph":
+        """Read + decrypt + unpickle graph.pkl once. Pure: never writes, renames or deletes.
+
+        Raises ``StoreUnreadableError(locked=True)`` (``__cause__`` = the decrypt failure, if any)
+        for ciphertext we cannot decrypt, and whatever pickle/OS error the bytes produce otherwise.
+        """
+        with open(path, "rb") as f:
+            raw = f.read()
+        from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
+        encrypt, project_id = get_storage_config()
+        decrypt_error: Exception | None = None
+        if encrypt:
+            from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
+            try:
+                raw = decrypt_bytes(raw, get_or_create_key(project_id))
+            except Exception as exc:  # pylint: disable=broad-except
+                # The file may have been written unencrypted (e.g. by a
+                # process that resolved the wrong config context before
+                # the _CTX_DIR fix). Fall through and try plaintext —
+                # it will be encrypted on the next save().
+                decrypt_error = exc
+        if looks_encrypted(raw):
+            # Still ciphertext: decryption is unavailable (no keyring in
+            # this interpreter) or the key is wrong. The file is intact.
+            raise StoreUnreadableError(path, "encrypted, cannot decrypt", locked=True) from decrypt_error
+        return pickle.loads(raw)  # nosec B301
+
     def _load_base(self) -> None:
-        """Load graph from disk; decrypt if needed."""
-        if not os.path.exists(_graph_file()):
+        """Load graph from disk; decrypt if needed.
+
+        A reader NEVER mutates the store (COGNIREPO-135, #307): an unreadable graph.pkl may be a
+        writer mid-swap or a missing key, so it is retried, warned about and left exactly where it
+        is. Quarantine is the writer's decision — see ``_resolve_load_error_locked``.
+        """
+        path = _graph_file()
+        if not os.path.exists(path):
             self._disk_stamp = None
             return
-        stamp = self._stat_stamp(_graph_file())
+        stamp = self._stat_stamp(path)
         try:
-            with open(_graph_file(), "rb") as f:
-                raw = f.read()
-            from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
-            encrypt, project_id = get_storage_config()
-            decrypt_error: Exception | None = None
-            if encrypt:
-                from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
-                try:
-                    raw = decrypt_bytes(raw, get_or_create_key(project_id))
-                except Exception as exc:  # pylint: disable=broad-except
-                    # The file may have been written unencrypted (e.g. by a
-                    # process that resolved the wrong config context before
-                    # the _CTX_DIR fix). Fall through and try plaintext —
-                    # it will be encrypted on the next save().
-                    decrypt_error = exc
-            if raw.startswith(_FERNET_PREFIX):
-                # Still ciphertext: decryption is unavailable (no keyring in
-                # this interpreter) or the key is wrong. The file is intact —
-                # do NOT quarantine it (COGNIREPO-97) and do NOT let save()
-                # overwrite it with the empty graph we start with here.
-                self._locked = True
-                self.G = nx.DiGraph()
-                self._disk_stamp = stamp
+            # Any error is worth a retry (UnpicklingError/EOFError are not ValueErrors); a
+            # locked-ciphertext StoreUnreadableError is final and propagates at once.
+            self.G = read_retry(path, lambda: self._read_graph_once(path), retry_on=(Exception,))
+            self._locked = False
+            self._disk_stamp = stamp
+        except FileNotFoundError:   # removed between exists() and open(): same as absent
+            self._disk_stamp = None
+        except StoreUnreadableError as exc:
+            self.G = nx.DiGraph()
+            self._disk_stamp = stamp
+            if exc.locked:
+                from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
+                self._lock(
+                    f"{path} is encrypted and cannot be decrypted: "
+                    f"{explain_key_failure(exc.__cause__)} Refusing to overwrite it with an empty graph."
+                )
                 warnings.warn(
-                    f"KnowledgeGraph: {_graph_file()} is encrypted but could not be "
-                    f"decrypted ({decrypt_error or 'storage.encrypt is off'}). "
-                    "The file was left untouched; starting with an empty in-memory graph "
-                    "and refusing to save. Install the security extras in this interpreter "
-                    "(pipx inject cognirepo keyring cryptography).",
+                    f"KnowledgeGraph: {self._lock_reason} The file was left untouched; starting with "
+                    "an empty in-memory graph.",
                     stacklevel=2,
                 )
                 return
-            self._locked = False
-            self.G = pickle.loads(raw)  # nosec B301
-            self._disk_stamp = stamp
-        except Exception as exc:  # pylint: disable=broad-except
-            quarantine_path = f"{_graph_file()}.corrupt-{int(time.time())}"
-            try:
-                os.replace(_graph_file(), quarantine_path)
-            except OSError:
-                quarantine_path = None
+            # Unreadable, not provably corrupt. Remember it so save() (the writer) can re-check under
+            # the lock and quarantine only if it stays unreadable AND unchanged.
+            self._load_error = exc
             warnings.warn(
-                f"KnowledgeGraph: could not load {_graph_file()} ({exc}). "
-                + (
-                    f"Quarantined the corrupt file to {quarantine_path}. "
-                    if quarantine_path
-                    else ""
-                )
-                + "Starting with an empty graph. Re-run `cognirepo index-repo` to rebuild.",
+                f"KnowledgeGraph: could not load {path} ({exc.reason}). The file was left untouched; "
+                "starting with an empty in-memory graph. A later write quarantines it only if it stays "
+                "unreadable; re-run `cognirepo index-repo` to rebuild.",
                 stacklevel=2,
             )
-            self.G = nx.DiGraph()
-            self._disk_stamp = None
+
+    def _resolve_load_error_locked(self) -> None:
+        """Writer-side gate, called by save() under store_lock (COGNIREPO-135, #307).
+
+        The in-memory fallback is empty; saving it over a file that was only *momentarily* unreadable
+        would destroy a good graph. So: readable now -> reload and rebase onto it; unreadable but
+        still changing -> raise; unreadable and unchanged -> quarantine (bytes kept in
+        ``graph.pkl.corrupt-<ts>``) and let the save proceed with the fresh state.
+        """
+        err = self._load_error
+        if err is None:
+            return
+        path = _graph_file()
+
+        def _readable() -> bool:
+            try:
+                self._read_graph_once(path)
+                return True
+            except StoreUnreadableError as locked_exc:
+                if locked_exc.locked:
+                    raise
+                return False
+            except Exception:  # pylint: disable=broad-except
+                return False        # pickle can raise nearly anything on bad bytes; quarantine re-checks stability
+
+        try:
+            if not os.path.exists(path) or _readable():
+                self._rebase()          # healed, or gone: pick up whatever is on disk now (clears the error)
+                return
+            if quarantine_if_stably_corrupt(path, _readable) is None:
+                raise err
+        except StoreUnreadableError as locked_exc:
+            if not locked_exc.locked:
+                raise
+            from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
+            self._lock(
+                f"{path} is encrypted and cannot be decrypted: "
+                f"{explain_key_failure(locked_exc.__cause__)} Refusing to overwrite it with an empty graph."
+            )
+            raise self._locked_error() from locked_exc
+        self._load_error = None
+        self._disk_stamp = None     # the file we were synced to is gone; nothing left to compare against
 
     def load(self) -> None:
         """Public alias for reloading the graph from disk."""
         self._load()
 
     # ── journal (COGNIREPO-109) ────────────────────────────────────────────────
+
+    def _lock(self, reason: str) -> None:
+        """Refuse to save from now on (until the next load finds the files readable), and remember why."""
+        self._locked = True
+        self._lock_reason = reason
+
+    def _locked_error(self, doing: str = "") -> GraphLockedError:
+        """The error for an attempt to write while locked; it carries the reason the graph was locked."""
+        return GraphLockedError(self._lock_reason or f"{_graph_file()} is locked and cannot be {doing or 'saved'}.")
 
     @staticmethod
     def _journal_key() -> bytes | None:
@@ -384,16 +489,28 @@ class KnowledgeGraph:
             return
         base_seq = self._journal_seq  # marker (full load) or last applied seq (incremental)
         try:
-            for seq, ops, end in _journal.iter_segments(path, self._journal_key(), start):
+            key = self._journal_key()
+        except Exception as exc:  # pylint: disable=broad-except
+            # storage.encrypt is on and the key is not reachable. Nothing is wrong with the files, so this is not
+            # "damage": say what is missing, and leave the journal (and graph.pkl) exactly as they are.
+            from core.security.encryption import explain_key_failure  # pylint: disable=import-outside-toplevel
+            self._lock(
+                f"storage.encrypt is on and the encryption key is not available, so the graph "
+                f"({_graph_file()} and its journal) cannot be read or saved: {explain_key_failure(exc)}"
+            )
+            warnings.warn(f"KnowledgeGraph: {self._lock_reason} Nothing on disk was changed.", stacklevel=2)
+            return
+        try:
+            for seq, ops, end in _journal.iter_segments(path, key, start):
                 if seq > base_seq:  # else: already folded into graph.pkl
                     for op in ops:
                         self._apply(op)
                 self._journal_seq = max(self._journal_seq, seq)
                 self._journal_bytes = end
         except Exception as exc:  # pylint: disable=broad-except
-            # Intact but unreadable (wrong/missing key, damaged record). Never delete it
+            # Intact but unreadable (wrong key, damaged record). Never delete it
             # and never let save() compact around it.
-            self._locked = True
+            self._lock(f"{path} could not be read ({exc}); the journal was left untouched.")
             warnings.warn(
                 f"KnowledgeGraph: {path} could not be read ({exc}). The journal was left "
                 "untouched and saving is disabled until it is readable again. Restore the "
@@ -415,7 +532,7 @@ class KnowledgeGraph:
         ``_pending`` in addition to the live graph.
         """
         if self._locked:
-            raise GraphLockedError("graph is locked; cannot journal")
+            raise self._locked_error("journalled")
         path = _journal_file()
         lease = _journal.WriterLease(path)
         lease.acquire(wait)
@@ -469,7 +586,7 @@ class KnowledgeGraph:
         if not self._pending:
             return
         if self._locked:
-            raise GraphLockedError("graph is locked; cannot journal")
+            raise self._locked_error("journalled")
         key = self._journal_key()
         path = _journal_file()
         with store_lock():
@@ -496,6 +613,7 @@ class KnowledgeGraph:
         self._pending = []
         self._pending_cost = 0
         self._last_flush = time.monotonic()
+        self._publish_deltas()
 
     def maybe_flush(self) -> None:
         """Flush if enough ops, estimated bytes or time accumulated. Never raises: a
@@ -567,7 +685,10 @@ class KnowledgeGraph:
             raise ValueError(f"unknown graph journal op {kind!r}")
 
     def _do(self, op: tuple) -> None:
+        delta = _graph_seq.delta_for(self.G, op)   # what this op will change; before it is applied
         self._apply(op)
+        if delta is not None:
+            self._record_delta(delta)
         if self._journal_active:
             self._remember(op)
             self._pending_cost += _op_cost(op)
@@ -579,6 +700,52 @@ class KnowledgeGraph:
             self._pending_cost += _op_cost(op)
         else:
             self._pending_overflow = True
+
+    def _record_delta(self, delta: dict) -> None:
+        """Remember a mutation until its batch is published (flush_journal / save). Bounded: past
+        ``MAX_BATCH_TOTAL`` only the count is kept and the batch is published as ``reset``."""
+        self._delta_count += 1
+        if self._delta_count > _graph_seq.MAX_BATCH_TOTAL:
+            self._delta_overflow = True
+            self._deltas = []
+            return
+        if not isinstance(self._deltas, list):
+            self._deltas = []
+        self._deltas.append(delta)
+
+    def _delta_store(self) -> str:
+        """Store directory ``graph.delta`` events and ``graph.seq`` belong to.
+
+        The pickle graph writes synchronously into the current context's store, so that is where
+        its batch becomes durable. ``SqliteGraph`` overrides this: its idle-commit timer runs on a
+        thread that inherits no ``_repo_ctx()``, so it must name the store it was opened against."""
+        from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+        return str(get_cognirepo_dir())
+
+    def _publish_deltas(self) -> None:
+        """Bump ``graph_seq`` and emit one ``graph.delta`` event for the batch just made durable.
+        Best-effort: never raises, so it can never fail a flush or a save (#209)."""
+        ops = list(self._deltas) if isinstance(self._deltas, list) else []
+        count, overflow = self._delta_count, self._delta_overflow
+        self._deltas, self._delta_count, self._delta_overflow = [], 0, False
+        if not count:
+            return
+        try:
+            from core import events  # pylint: disable=import-outside-toplevel
+            store = self._delta_store()
+            with store_lock(lock_path=os.path.join(store, _STORE_LOCK_FILENAME)):
+                seq = _graph_seq.read(store) + 1
+                if overflow or events.metadata_only():   # node ids reveal code structure: counts only
+                    events.emit("graph.delta", store_dir=store, graph_seq=seq, reset=True, op_count=count)
+                else:
+                    step = _graph_seq.MAX_BATCH_OPS
+                    parts = max(1, -(-len(ops) // step))
+                    for i in range(parts):
+                        events.emit("graph.delta", store_dir=store, graph_seq=seq, ops=ops[i * step:(i + 1) * step],
+                                    part=i + 1, parts=parts, op_count=count)
+                _graph_seq.bump(store)     # only now can a reader see this number: all its parts exist
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     def _remember(self, op: tuple) -> None:
         try:
@@ -594,11 +761,7 @@ class KnowledgeGraph:
         """
         from data.memory.circuit_breaker import get_breaker  # pylint: disable=import-outside-toplevel
         if self._locked:
-            raise GraphLockedError(
-                f"{_graph_file()} is encrypted and could not be decrypted in this "
-                "interpreter; refusing to overwrite it with an empty graph. "
-                "Install keyring + cryptography (pipx inject cognirepo keyring cryptography)."
-            )
+            raise self._locked_error()
         breaker = get_breaker()
         breaker.check()
         os.makedirs(os.path.dirname(_graph_file()), exist_ok=True)
@@ -612,6 +775,9 @@ class KnowledgeGraph:
             from core.security.encryption import get_or_create_key  # pylint: disable=import-outside-toplevel
             enc_key = get_or_create_key(project_id)
         with store_lock():
+            self._resolve_load_error_locked()   # may rebase, quarantine, or raise: see its docstring
+            if self._locked:
+                raise self._locked_error()
             # Compare-and-swap: if graph.pkl / graph.journal changed since we last synced,
             # rebase onto the fresh state instead of overwriting it (COGNIREPO-139).
             if self._disk_stamp is not None and self._full_stamp() != self._disk_stamp:
@@ -619,7 +785,7 @@ class KnowledgeGraph:
                 if self._locked:
                     raise GraphLockedError(
                         f"{_graph_file()} or its journal became unreadable during rebase; "
-                        "refusing to save."
+                        f"refusing to save. {self._lock_reason}".rstrip()
                     )
             # Marker pickled WITH the graph: replay skips journal records <= this seq, so a
             # crash between os.replace() below and the journal unlink cannot double-apply.
@@ -669,6 +835,9 @@ class KnowledgeGraph:
         self._pending_overflow = False
         self._disk_stamp = self._full_stamp()
         self._disk_path = _graph_file()
+        self._publish_deltas()
+        from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+        _graph_seq.write_stats(str(get_cognirepo_dir()), self.G.number_of_nodes(), self.G.number_of_edges())
         breaker.record_success()
 
     def _compact_journal_locked(self) -> None:
@@ -755,15 +924,15 @@ class KnowledgeGraph:
           AST index has files. A fragment left by an earlier incremental run fails this.
         """
         if self._locked:
-            return False, "the graph on disk is encrypted and cannot be decrypted here"
-        if self.G.graph.get(self.COMPLETE_KEY):
+            return False, self._lock_reason or "the graph on disk is encrypted and cannot be decrypted here"
+        if self.graph_attr(self.COMPLETE_KEY):
             return True, ""
-        if self.G.number_of_nodes() == 0:
+        if self.node_count() == 0:
             return False, ("there is no graph on disk (missing, quarantined, never built, "
                            "or disabled for this repo)")
         if not indexed_files:
             return False, "the graph is not marked complete and there is no AST index to verify it against"
-        file_nodes = sum(1 for _n, d in self.G.nodes(data=True) if d.get("type") == NodeType.FILE)
+        file_nodes = self.count_nodes_of_type(NodeType.FILE)
         if file_nodes * 2 < indexed_files:
             return False, (f"the graph covers {file_nodes} files but the AST index has "
                            f"{indexed_files} — it looks like a fragment, not a full graph")
@@ -771,7 +940,8 @@ class KnowledgeGraph:
 
     def remove_node_edges(self, node_id: str) -> None:
         """Remove all edges incident to node_id (but keep the node)."""
-        edges = list(self.G.in_edges(node_id)) + list(self.G.out_edges(node_id))
+        edges = ([(p, node_id) for p in self.predecessors(node_id)]
+                 + [(node_id, c) for c in self.successors(node_id)])
         for src, dst in edges:
             self.remove_edge(src, dst)
 
@@ -804,25 +974,25 @@ class KnowledgeGraph:
         # outside reference (COGNIREPO-128): a symbol's own DEFINED_IN edge to its FILE node,
         # or a call to another symbol of the same file, must not make us keep a stub.
         going = set(file_nodes)
-        if self.G.has_node(file_path):
+        if self.node_exists(file_path):
             going.add(file_path)
         # Stubs that point at nodes we are removing may lose their last edge; remember them.
         maybe_orphaned = {
-            nbr for nid in going if self.G.has_node(nid)
-            for nbr in (*self.G.predecessors(nid), *self.G.successors(nid))
+            nbr for nid in going if self.node_exists(nid)
+            for nbr in (*self.predecessors(nid), *self.successors(nid))
             if nbr not in going and self._is_stub(nbr)
         }
         for nid in file_nodes:
-            if self.G.has_node(nid):
+            if self.node_exists(nid):
                 self._redirect_edges_to_stub(nid, going)
                 self.remove_node(nid)
                 removed.append(nid)
         # FILE node's node_id == rel_path (see make_node_id("FILE", name) → name)
-        if self.G.has_node(file_path):
+        if self.node_exists(file_path):
             self.remove_node(file_path)
             removed.append(file_path)
         for stub in maybe_orphaned:
-            if self.G.has_node(stub) and self.G.degree(stub) == 0:
+            if self.node_exists(stub) and self.degree(stub) == 0:
                 self.remove_node(stub)
         return removed
 
@@ -830,7 +1000,7 @@ class KnowledgeGraph:
         """True for an unresolved ``symbol::<name>`` CONCEPT stub."""
         return (
             node_id.startswith("symbol::")
-            and self.G.nodes.get(node_id, {}).get("type") == NodeType.CONCEPT
+            and self.node_attrs(node_id).get("type") == NodeType.CONCEPT
         )
 
     def orphan_stubs(self) -> list[str]:
@@ -863,12 +1033,12 @@ class KnowledgeGraph:
         the symbol's DEFINED_IN edge to the FILE node made every deleted function leave an
         orphan, unresolved, degree-0 stub behind (COGNIREPO-128).
         """
-        node_data = self.G.nodes.get(nid, {})
+        node_data = self.node_attrs(nid)
         if node_data.get("type") not in (NodeType.FUNCTION, NodeType.CLASS):
             return  # only symbol nodes participate in call/inherit stub edges
 
-        predecessors = [p for p in self.G.predecessors(nid) if p not in exclude]
-        successors = [s for s in self.G.successors(nid) if s not in exclude]
+        predecessors = [p for p in self.predecessors(nid) if p not in exclude]
+        successors = [s for s in self.successors(nid) if s not in exclude]
         # "Referenced from outside" = an incoming CALLED_BY (a caller outside the file) or
         # INHERITS (a subclass outside the file). Adjacency alone is not enough: call edges are
         # stored in BOTH directions (caller→callee CALLED_BY, callee→caller CALLS), so a deleted
@@ -877,7 +1047,7 @@ class KnowledgeGraph:
         # An edge with no relation label at all (older graphs) can't be proven harmless, so it
         # counts as a reference — keeping a stub is safe, dropping a real edge is not.
         referenced = any(
-            self.G[p][nid].get("rel") in (None, EdgeType.CALLED_BY, EdgeType.INHERITS)
+            (self.edge_data(p, nid) or {}).get("rel") in (None, EdgeType.CALLED_BY, EdgeType.INHERITS)
             for p in predecessors
         )
         if not referenced:
@@ -892,17 +1062,17 @@ class KnowledgeGraph:
         for pred in predecessors:
             if pred == stub:
                 continue
-            if not self.G.has_edge(pred, stub):
+            if not self.has_edge(pred, stub):
                 self.copy_edge(pred, nid, pred, stub)
         for succ in successors:
             if succ == stub:
                 continue
-            if not self.G.has_edge(stub, succ):
+            if not self.has_edge(stub, succ):
                 self.copy_edge(nid, succ, stub, succ)
 
     def copy_edge(self, src: str, dst: str, new_src: str, new_dst: str) -> None:
         """Re-create edge (src, dst) as (new_src, new_dst) with identical attributes."""
-        data = dict(self.G[src][dst])
+        data = dict(self.edge_data(src, dst) or {})
         rel = data.pop("rel", None)
         weight = data.pop("weight", None)
         self._do(("e", new_src, new_dst, rel, weight, data))
@@ -912,6 +1082,89 @@ class KnowledgeGraph:
     def node_exists(self, node_id: str) -> bool:
         """Return True if node_id is present in the graph."""
         return self.G.has_node(node_id)
+
+    # ── read facade (#115) ───────────────────────────────────────────────────
+    # Everything outside this class reads the graph through these methods, never through ``.G``,
+    # so the storage behind them can change (SQLite, ADR 002) without touching ~65 call sites.
+    # They return plain lists/dicts (copies), never live networkx views: a caller can iterate
+    # while the graph is mutated, and nothing networkx-specific leaks out.
+
+    def graph_attr(self, key: str, default: Any = None) -> Any:
+        """A graph-level attribute (e.g. the ``complete`` marker); ``default`` when unset."""
+        return self.G.graph.get(key, default)
+
+    def count_nodes_of_type(self, node_type: str) -> int:
+        """Number of nodes whose ``type`` is *node_type*."""
+        return sum(1 for _n, d in self.G.nodes(data=True) if d.get("type") == node_type)
+
+    def isolated_node_ids(self) -> list[str]:
+        """Ids of nodes with no edges at all (degree 0)."""
+        return [n for n in self.G.nodes() if self.G.degree(n) == 0]
+
+    def top_degree_ids(self, limit: int) -> list[str]:
+        """The *limit* highest-degree node ids, highest first (ties in graph order)."""
+        return sorted(self.G.nodes(), key=self.G.degree, reverse=True)[:max(0, limit)]
+
+    def node_count(self) -> int:
+        """Number of nodes."""
+        return self.G.number_of_nodes()
+
+    def edge_count(self) -> int:
+        """Number of edges."""
+        return self.G.number_of_edges()
+
+    def has_edge(self, src: str, dst: str) -> bool:
+        """True if the directed edge src -> dst exists."""
+        return self.G.has_edge(src, dst)
+
+    def node_ids(self) -> list[str]:
+        """All node ids (a snapshot list)."""
+        return list(self.G.nodes())
+
+    def nodes_with_data(self) -> list[tuple[str, dict]]:
+        """All ``(node_id, attrs)`` pairs (a snapshot; attrs are copies)."""
+        return [(n, dict(d)) for n, d in self.G.nodes(data=True)]
+
+    def node_attrs(self, node_id: str) -> dict:
+        """Attributes of a node (a copy); ``{}`` if the node does not exist."""
+        return dict(self.G.nodes[node_id]) if self.G.has_node(node_id) else {}
+
+    def successors(self, node_id: str) -> list[str]:
+        """Targets of edges leaving node_id (callees, for CALLS); ``[]`` if the node is missing."""
+        return list(self.G.successors(node_id)) if self.G.has_node(node_id) else []
+
+    def predecessors(self, node_id: str) -> list[str]:
+        """Sources of edges entering node_id (callers, for CALLS); ``[]`` if the node is missing."""
+        return list(self.G.predecessors(node_id)) if self.G.has_node(node_id) else []
+
+    def edge_data(self, src: str, dst: str) -> dict | None:
+        """Attributes of the edge src -> dst (a copy), or None if there is no such edge."""
+        data = self.G.get_edge_data(src, dst)
+        return None if data is None else dict(data)
+
+    def degree(self, node_id: str) -> int:
+        """In + out degree; 0 if the node is missing."""
+        return self.G.degree(node_id) if self.G.has_node(node_id) else 0
+
+    def edges_with_data(self) -> list[tuple[str, str, dict]]:
+        """All ``(src, dst, attrs)`` triples (a snapshot; attrs are copies)."""
+        return [(u, v, dict(d)) for u, v, d in self.G.edges(data=True)]
+
+    def in_degrees(self) -> list[tuple[str, int]]:
+        """``(node_id, in_degree)`` for every node."""
+        return list(self.G.in_degree())
+
+    def undirected_snapshot(self) -> "UndirectedView":
+        """A frozen undirected copy for repeated proximity queries (build once, ask many times)."""
+        return UndirectedView(self.G.to_undirected())
+
+    def path_between(self, src: str, dst: str, undirected: bool = False) -> list[str] | None:
+        """Shortest node path src -> dst, or None. ``undirected=True`` ignores edge direction."""
+        graph = self.G.to_undirected() if undirected else self.G
+        try:
+            return nx.shortest_path(graph, src, dst)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return None
 
     def get_neighbours(
         self,
@@ -924,7 +1177,7 @@ class KnowledgeGraph:
         Optionally filter by edge rel type.
         Returns list of {"node_id", "type", "hops", ...node_attrs}.
         """
-        if not self.G.has_node(node_id):
+        if not self.node_exists(node_id):
             return []
 
         from collections import deque  # pylint: disable=import-outside-toplevel
@@ -937,15 +1190,14 @@ class KnowledgeGraph:
             current_hops = visited[current]
             if current_hops >= depth:
                 continue
-            for neighbor in self.G.successors(current):
+            for neighbor in self.successors(current):
                 if neighbor in visited:
                     continue
-                edge_data = self.G[current][neighbor]
-                if edge_type and edge_data.get("rel") != edge_type:
+                if edge_type and (self.edge_data(current, neighbor) or {}).get("rel") != edge_type:
                     continue
                 hops = current_hops + 1
                 visited[neighbor] = hops
-                node_data = dict(self.G.nodes[neighbor])
+                node_data = self.node_attrs(neighbor)
                 node_data["node_id"] = neighbor
                 node_data["hops"] = hops
                 results.append(node_data)
@@ -991,7 +1243,14 @@ class KnowledgeGraph:
         if not self.G.has_node(node_id):
             return {"nodes": [], "edges": []}
 
+        # ``order`` keeps the breadth-first visit order (start node first,
+        # then depth 1, then depth 2, ...); ``visited`` is only for membership.
+        # Building the result from ``order`` instead of iterating the set keeps
+        # the output the same on every run (set order follows string hashing,
+        # which changes with PYTHONHASHSEED), and means callers that trim the
+        # lists from the end drop the farthest nodes and edges first (#404).
         visited: set[str] = {node_id}
+        order: list[str] = [node_id]
         frontier: list[str] = [node_id]
         truncated = False
         for _ in range(max(radius, 0)):
@@ -1005,6 +1264,7 @@ class KnowledgeGraph:
                     if self.G.degree(nb) > hub_degree_limit:
                         continue  # hub node — skip, never expand
                     visited.add(nb)
+                    order.append(nb)
                     next_frontier.append(nb)
                     if len(visited) >= max_nodes:
                         truncated = True
@@ -1014,7 +1274,7 @@ class KnowledgeGraph:
             frontier = next_frontier
 
         nodes = []
-        for n in visited:
+        for n in order:
             d = self.G.nodes[n]
             # Skip builtin names — they add noise, not signal, to neighbourhoods
             bare = n.split("::")[-1]
@@ -1024,10 +1284,18 @@ class KnowledgeGraph:
             entry["node_id"] = n
             nodes.append(entry)
 
+        # Collect every edge between visited nodes, then order them by how
+        # close their endpoints are to the start node before applying
+        # max_edges, so the start node's own edges are kept first.
+        pos = {n: i for i, n in enumerate(order)}
+        candidates = [
+            (u, v, d) for u, v, d in self.G.edges(order, data=True) if v in visited
+        ]
+        candidates.sort(
+            key=lambda e: (min(pos[e[0]], pos[e[1]]), max(pos[e[0]], pos[e[1]]))
+        )
         edges = []
-        for u, v, d in self.G.edges(visited, data=True):
-            if v not in visited:
-                continue
+        for u, v, d in candidates:
             if len(edges) >= max_edges:
                 truncated = True
                 break

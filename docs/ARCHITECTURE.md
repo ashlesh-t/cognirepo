@@ -51,7 +51,7 @@ behavior, thread it in as an optional keyword-only callback (e.g. `store_fn`,
 
 ## System Overview
 
-![alt text](cognirepo-workflow.png)
+![CogniRepo workflow diagram](../cognirepo-workflow.png)
 
 ---
 
@@ -116,6 +116,8 @@ Do not call FAISS or the graph directly from tools — always go through `Hybrid
 | Module | Responsibility |
 |--------|---------------|
 | `data/graph/knowledge_graph.py` | NetworkX DiGraph: FILE, FUNCTION, CLASS, CONCEPT, QUERY, SESSION, USER_ACTION, MEMORY nodes |
+| `data/graph/backend.py`, `sqlite_graph.py`, `sqlite_import.py` | Opt-in SQLite (WAL) backend for the same `KnowledgeGraph` API: `storage.graph_backend: sqlite` makes `KnowledgeGraph()` return `SqliteGraph` (indexed queries, transactions instead of journal + rebase, bounded path searches); first open imports `graph.pkl`; `storage.encrypt` forces the pickle backend (ADR 002, #115) |
+| `data/graph/graph_seq.py` | Graph-wide change counter (`graph/graph.seq`) and delta description; `KnowledgeGraph` publishes a `graph.delta` event per durable batch (#209) |
 | `data/graph/behaviour_tracker.py` | Tracks access frequency per symbol; weights retrieval signals |
 
 Node types (`NodeType` constants in `data/graph/knowledge_graph.py`):
@@ -149,7 +151,15 @@ See `docs/architecture/graph.md` for the full schema with query examples.
 | Module | Responsibility |
 |--------|---------------|
 | `intelligence/indexer/ast_indexer.py` | Multi-language AST parser + symbol extractor + FAISS ingestion |
-| `intelligence/indexer/file_watcher.py` | Watchdog-based hot reload — indexes on file change, prunes on delete |
+| `intelligence/indexer/file_watcher.py` | Watchdog-based hot reload — indexes on file change, prunes on delete; events go through a bounded queue drained by one consumer thread (#117) |
+| `intelligence/indexer/watch_queue.py` | `WatchQueue`: the bounded, coalescing FIFO between the watcher's event thread and its indexing consumer; `read_status()` for `index/watch_queue.json` (#117) |
+| `core/config/generation.py` | `GenerationStore` — publishes a multi-file store as one immutable generation behind an atomic `CURRENT` pointer |
+
+**On-disk consistency.** `ast_index.json`, `ast.index`, `ast_metadata.json` and `manifest.json` are
+written as one generation under `.cognirepo/index/ast.gen/gen-N/` and made live by atomically replacing
+`ast.gen/CURRENT`. Readers pin a generation, so they never see a mix of old and new files; a crash
+mid-save leaves the previous generation current. The flat `index/*` files are hard links to the current
+generation. The semantic store (`vector_db/semantic.gen/`) works the same way. See [ADR 001](adr/001-storage-consistency.md) for the consistency model per data class.
 
 Supported languages: Python (stdlib `ast`), TypeScript, JavaScript, Go, Rust, Ruby, Java, C#, C++, Swift, Kotlin, PHP (tree-sitter).
 
@@ -180,6 +190,10 @@ Use `get_storage_adapter()` factory (`core/vector_db/__init__.py`) — do not in
 |--------|---------------|
 | `intelligence/orchestrator/classifier.py` | Query complexity classifier — QUICK / STANDARD / COMPLEX / EXPERT |
 | `intelligence/orchestrator/router.py` | Routes QUICK to Gemini Flash, COMPLEX to Claude Opus, etc. |
+| `intelligence/orchestrator/model_adapters/cli_adapter.py` | An installed agent CLI (`claude`, `codex`, `gemini`) as a headless text-in/text-out backend: neutral empty cwd, tools / MCP / hooks / session files off, API-key env vars stripped, `COGNIREPO_HEADLESS=1` set so CogniRepo never calls itself through the agent. Reached from `router.py` as backend `<agent>-cli` (`_ordered_backends()`): API keys first, enabled CLIs as the fallback or the only path, or CLIs first with `provider_preference: "cli"`. |
+| `intelligence/orchestrator/model_discovery.py` | Opt-in `cognirepo models refresh`: per-provider list calls (headers only, 5 s / 8 s caps), tiering via `classifier.assign_tier`, 24 h cache in `provider_status.json`, and `pick_for_tier()` which the router reads through `classifier.resolve_model`. No network outside `refresh` |
+| `intelligence/orchestrator/provider_status.py` | Which agent CLIs are installed / enabled / known to work (local detection, readiness, `enable`/`disable`/`probe`), state in `~/.cognirepo/provider_status.json` |
+| `core/config/headless.py` | `is_headless()` — the recursion guard checked by `cognirepo serve`, the MCP server and the prompt-submit hook |
 | `intelligence/orchestrator/insights_collector.py` | `collect(repo_root, since)` — COGNIREPO-301: aggregates the merged timeline, git history (`interface/tools/git_utils.py`), behaviour hot symbols, and graph stats/integrity into one read-only InsightsModel dict for the EPIC-300 repo-insights report. No MCP tool wrapper yet. |
 
 Do not hardcode model names outside `intelligence/orchestrator/classifier.py`.
@@ -200,6 +214,14 @@ Key modules:
 - `interface/cli/init_project.py` — `cognirepo init` scaffolding, idempotent
 - `interface/cli/wizard.py` — interactive terminal wizard
 - `interface/cli/daemon.py` — per-repo watcher lease (one watcher per repo), heartbeat, systemd unit generation
+- `interface/ui/autostart/` — `systemd` / `launchd` / `schtasks` backends behind `install(name, argv, cwd)` / `uninstall(name)` (#146)
+- `interface/ui/console_install.py` — git-managed console under `<global>/console/`: `resolve()` (offline), `ensure()` (the only `git clone`), `validate()` (manifest + sha256), `ManifestStaticFiles`, `update()` / `rollback()` (staged copy → atomic swap, `console.prev/`) (#215, #216)
+- `interface/ui/daemon_view.py` — read-only daemon state for `GET /api/v1/daemon` and the repo list (never starts the daemon) (#120)
+- `interface/daemon/` — the opt-in per-user daemon (#116): `protocol.py` (length-prefixed JSON-RPC), `rpc_server.py` (threaded Unix-socket server, peer-uid check), `supervisor.py` (`cognirepod`: hands out repo workers, reaps idle ones), `worker.py` (the normal server code with one repo fixed, serving many agents; per-client `ClientSession` from `interface/server/client_session.py`), `client.py` (find/start the daemon, `WorkerLink`), `proxy.py` (thin MCP stdio proxy used by `serve`), `cli.py` (`cognirepo daemon`), `paths.py` (run dir + settings)
+- `interface/ui/jobs.py` — `FileJob`: a detached `cognirepo` subprocess whose run/result state lives in files (survives a UI restart); used by the `prune` service (#213)
+- `interface/ui/settings.py` — the single `config.json` write the control API makes (`watch.auto_enabled`, under the store lock); `services.py` also hosts the `index` (incremental `--changed-only`) and `hooks` services (#211)
+- `interface/ui/store_metrics.py` — Prometheus collector deriving `/metrics` from the store (events, graph/index/watcher files); `interface/ui/processes.py` — `GET /processes` rows; `core/store_stats.py` — cached store size accounting (#212)
+- `interface/ui/repo_select.py` — resolves `?repo=` against the registry/org links/served repo only (never a filesystem path); `core/config/repo_registry.py` also holds org-link merge, `scan`, `resolve` (#210)
 - `interface/cli/seed.py` — seed behaviour graph from git history
 
 ---

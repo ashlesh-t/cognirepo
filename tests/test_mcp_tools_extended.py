@@ -177,15 +177,24 @@ def test_record_user_preference_persona_unknown_value_rejected():
 
 # ── supersede_learning ────────────────────────────────────────────────────────
 
-def test_supersede_learning_nonexistent_id():
+@pytest.mark.parametrize("old_id", ["nonexistent-id-12345", "999999"])
+def test_supersede_learning_nonexistent_id(old_id):
+    from core.vector_db.factory import get_vector_adapter
     from interface.server.mcp_server import supersede_learning
+
+    before_count = get_vector_adapter().count()
     result = supersede_learning(
-        old_id="nonexistent-id-12345",
+        old_id=old_id,
         new_text="updated memory text for testing",
         learning_type="fact",
     )
+    after_count = get_vector_adapter().count()
+
     assert isinstance(result, dict)
-    assert "found_old" in result or "new_id" in result or result
+    assert result["found_old"] is False
+    assert result["new_id"] is None
+    assert "error" in result
+    assert after_count == before_count
 
 
 # ── get_agent_bootstrap ───────────────────────────────────────────────────────
@@ -305,6 +314,20 @@ def test_semantic_search_code_python_filter():
     from interface.server.mcp_server import semantic_search_code
     result = semantic_search_code("retrieve memory", language="python")
     assert isinstance(result, list)
+
+
+@pytest.mark.parametrize("bad_query", ["", "   ", "\t\n"])
+def test_context_pack_rejects_empty_query(bad_query):
+    from interface.server.mcp_server import context_pack
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        context_pack(query=bad_query)
+
+
+@pytest.mark.parametrize("bad_query", ["", "   ", "\t\n"])
+def test_semantic_search_code_rejects_empty_query(bad_query):
+    from interface.server.mcp_server import semantic_search_code
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        semantic_search_code(query=bad_query)
 
 
 # ── cross_repo_traverse ───────────────────────────────────────────────────────

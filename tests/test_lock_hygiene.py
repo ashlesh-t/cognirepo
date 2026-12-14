@@ -8,6 +8,7 @@ keyring ran while holding the store lock; ``last_context.json`` (in $HOME) was g
 repo-local lock and its read-modify-write read the old file outside the lock; nothing enforced the
 "never nest two different store locks" rule.
 """
+import asyncio
 import json
 import logging
 import os
@@ -295,6 +296,91 @@ class TestLastContext:
 
 
 class TestSurfaces:
+    @pytest.mark.parametrize("tool_name, arguments", [
+        ("log_episode", {"event": "reviewed the retry behavior"}),
+        ("record_decision", {"summary": "use bounded lock waits"}),
+    ])
+    def test_busy_writes_through_mcp(self, isolated_cognirepo, monkeypatch, tool_name, arguments):
+        from data.memory import episodic_memory
+        from interface.server import mcp_server
+
+        monkeypatch.setattr(episodic_memory, "store_lock", lambda: store_lock(timeout=0.05))
+        captured = []
+        monkeypatch.setattr(mcp_server, "intercept_after_episode", lambda *a, **k: captured.append(a))
+        holder, release = _held_in_thread(store_lock())
+        try:
+            content = asyncio.run(mcp_server.mcp.call_tool(tool_name, arguments))
+            result = json.loads(content[0].text)
+        finally:
+            release.set()
+            holder.join(10)
+
+        assert result["busy"] is True and result["retryable"] is True
+        assert result["tool"] == tool_name and "retry" in result["error"]
+        assert "logged" not in result and "stored" not in result
+        assert episodic_memory.get_history() == []
+        assert captured == []
+
+        # Once the holder releases the lock, a retry must persist exactly one event.
+        content = asyncio.run(mcp_server.mcp.call_tool(tool_name, arguments))
+        result = json.loads(content[0].text)
+        assert result.get("logged", result.get("stored")) is True
+        assert len(episodic_memory.get_history()) == 1
+
+    @pytest.mark.parametrize("tool_name, arguments", [
+        ("supersede_learning", {"old_id": "missing", "new_text": "updated fact"}),
+        ("record_user_preference", {"preference_key": "style", "preference_value": "brief"}),
+        ("record_error", {"error_type": "ValueError"}),
+        ("link_repos", {"src_repo": "/repo-a", "dst_repo": "/repo-b"}),
+    ])
+    def test_other_write_tools_report_busy(self, isolated_cognirepo, tmp_path, monkeypatch,
+                                          tool_name, arguments):
+        from interface.server import mcp_server
+
+        def busy(*_args, **_kwargs):
+            raise StoreBusy("/x/cognirepo.lock", 0.05)
+
+        call_args = dict(arguments)
+        if tool_name == "link_repos":
+            repo_a = tmp_path / "repo-a"
+            repo_b = tmp_path / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            call_args = {"src_repo": str(repo_a), "dst_repo": str(repo_b)}
+
+        monkeypatch.setattr(mcp_server, "_behaviour_enabled", lambda: True)
+        monkeypatch.setattr(lockmod._ReentrantStoreLock, "acquire", busy)
+        content = asyncio.run(mcp_server.mcp.call_tool(tool_name, call_args))
+        result = json.loads(content[0].text)
+        assert result["busy"] is True and result["retryable"] is True
+        assert result["tool"] == tool_name and "retry" in result["error"]
+
+    def test_busy_vector_supersede_does_not_fall_back(self, isolated_cognirepo, monkeypatch):
+        from core.vector_db import factory
+        from data.memory import learning_store
+        from interface.server import mcp_server
+
+        def busy():
+            raise StoreBusy("/x/cognirepo.lock", 0.05)
+
+        def unexpected_fallback():
+            pytest.fail("a vector-store timeout must not fall back to the learning store")
+
+        monkeypatch.setattr(factory, "get_vector_adapter", busy)
+        monkeypatch.setattr(learning_store, "get_learning_store", unexpected_fallback)
+        result = mcp_server.supersede_learning("42", "updated fact")
+        assert result["busy"] is True and result["tool"] == "supersede_learning"
+
+    def test_unrelated_write_errors_still_propagate(self, isolated_cognirepo, monkeypatch):
+        from interface.server import mcp_server
+
+        def broken(**_kwargs):
+            raise ValueError("invalid event")
+
+        monkeypatch.setattr(mcp_server, "log_event", broken)
+        with pytest.raises(ValueError, match="invalid event"):
+            mcp_server.log_episode("event")
+
     def test_mcp_tools_return_a_structured_busy_result(self, isolated_cognirepo):
         from interface.server import mcp_server
 
@@ -465,7 +551,14 @@ class TestAnyLockTimeoutIsReportedAsBusy:
         import pathlib
         import re
         root = pathlib.Path(__file__).resolve().parents[1]
-        allowed = {"core/config/lock.py", "data/graph/journal.py"}      # store_lock itself; the lease (JournalBusy)
+        # store_lock itself; the lease (JournalBusy); the event log's leaf lock (#207): emit() runs inside
+        # store_lock sections (watcher flush) and must not nest a second store lock, so it uses its own
+        # lock with a 0.25 s timeout and DROPS the event on contention rather than ever waiting.
+        # The daemon's two locks are process-lifecycle locks in the run directory, not store locks: the supervisor
+        # holds `daemon.lock` for its whole life (liveness = lock held), and clients take `start.lock` once to
+        # start it. store_lock's hold-time warnings and re-entrancy bookkeeping do not apply to either (#116).
+        allowed = {"core/config/lock.py", "data/graph/journal.py", "core/events.py",
+                   "interface/daemon/supervisor.py", "interface/daemon/client.py"}
         offenders = []
         for sub in ("core", "data", "intelligence", "interface"):
             for p in (root / sub).rglob("*.py"):

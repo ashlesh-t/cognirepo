@@ -72,6 +72,10 @@ class VectorStorageAdapter(ABC):
     def count(self) -> int:
         """Return total number of stored vectors."""
 
+    def exists(self, row_id: int) -> bool:
+        """Return True if *row_id* exists and is active in the vector store."""
+        return False
+
     @abstractmethod
     def persist(self) -> None:
         """Flush any in-memory state to the underlying storage medium."""

@@ -59,13 +59,17 @@ def _warn(msg: str) -> None:
 
 
 # ── prompt primitives ─────────────────────────────────────────────────────────
+#
+# EOF (stdin closed, a pipe that ran dry) takes the prompt's default so a scripted run still finishes.
+# Ctrl-C is NOT an answer: it propagates as KeyboardInterrupt so the caller can cancel (#276). It used to take
+# the default too, so at "Proceed with this configuration?" (default yes) it confirmed the setup.
 
 def _ask_yn(prompt: str, default: bool = True) -> bool:
     hint = _c(_DIM, "(Y/n)" if default else "(y/N)")
     while True:
         try:
             raw = input(f"  {_c(_CYAN, '?')} {prompt} {hint}: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print()
             return default
         if raw == "":
@@ -82,7 +86,7 @@ def _ask_text(prompt: str, default: str) -> str:
         raw = input(
             f"  {_c(_CYAN, '?')} {prompt} {_c(_DIM, f'[{default}]')}: "
         ).strip()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         print()
         return default
     return raw if raw else default
@@ -107,7 +111,7 @@ def _ask_choice(
             raw = input(
                 f"\n  {_c(_DIM, f'Enter 1–{len(choices)} [default {default + 1}]')}: "
             ).strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print()
             return default
         if raw == "":
@@ -181,6 +185,8 @@ def _is_pipx() -> bool:
 
 def _is_externally_managed() -> bool:
     """Return True if system Python is PEP 668 externally managed (Arch, Debian 12+, Ubuntu 24.04+)."""
+    if sys.prefix != sys.base_prefix:  # inside a venv: PEP 668 does not apply
+        return False
     import sysconfig  # pylint: disable=import-outside-toplevel
     stdlib = sysconfig.get_path("stdlib")
     if stdlib and os.path.exists(os.path.join(stdlib, "EXTERNALLY-MANAGED")):
@@ -258,7 +264,7 @@ def _ask_multiselect_fallback(prompt: str, candidates: list) -> list:
     print(f"\n  {_c(_DIM, 'Enter numbers separated by commas (e.g. 1,2,3), or Enter for all:')}")
     try:
         raw = input("  > ").strip()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         print()
         return list(candidates)
     if not raw:
@@ -389,7 +395,7 @@ def _ask_fuzzy_add(root: str, already_shown: list) -> list:
     print(f"\n  {_c(_DIM, '+ Add unlisted services (comma-separated names, fuzzy match) or Enter to skip:')}")
     try:
         raw = input("  > ").strip()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         print()
         return []
     if not raw:
@@ -516,7 +522,12 @@ def _animate_indexing(name: str, done_event: threading.Event) -> None:
 
 # ── main wizard entry point ───────────────────────────────────────────────────
 
-def run_wizard() -> dict:
+def _saved_bool(value: object, default: bool) -> bool:
+    """A boolean setting read back from config.json; anything else (missing, hand-edited to a string) is *default*."""
+    return value if isinstance(value, bool) else default
+
+
+def run_wizard(saved: dict | None = None) -> dict:
     """
     Run the interactive init wizard. Returns a configuration dict with keys:
 
@@ -533,10 +544,19 @@ def run_wizard() -> dict:
       orchestrator_mode bool  True if child_repos is non-empty
 
     Vector storage is fixed: FAISS for AST indexing, ChromaDB for semantic text.
+
+    *saved* is the repo's current config.json (read from disk when omitted). Its values are what the prompts offer
+    as their defaults, so re-running the wizard and pressing Enter keeps the repo as it is (#280); a repo with no
+    config gets the fixed first-run defaults.
     """
+    if saved is None:
+        from interface.cli.init_project import saved_config  # pylint: disable=import-outside-toplevel
+        saved = saved_config()
+    saved_storage = saved.get("storage") if isinstance(saved.get("storage"), dict) else {}
+    saved_org = saved.get("org") if isinstance(saved.get("org"), str) and saved.get("org") else None
+    saved_project = saved.get("project") if isinstance(saved.get("project"), str) and saved.get("project") else None
     # Microservice detection deferred until user opts in (step 8).
     _candidates: list = []
-    STEPS = 9
 
     print()
     print("  ╔══════════════════════════════════════════════════════╗")
@@ -547,20 +567,36 @@ def run_wizard() -> dict:
     print(f"  {_c(_DIM, 'Press Enter to accept the bracketed defaults.')}")
     print(f"  {_c(_DIM, 'Settings are saved to .cognirepo/config.json.')}")
 
+    from intelligence.indexer.ast_indexer import _LARGE_REPO_TIER_THRESHOLD  # pylint: disable=import-outside-toplevel
+    source_count = _count_source_files(os.getcwd())
+    show_indexing_strategy = source_count >= _LARGE_REPO_TIER_THRESHOLD
+    steps = 9 if show_indexing_strategy else 8
+    step_offset = 0 if show_indexing_strategy else 1
     cfg: dict = {}
 
     # ── 1. Project name ───────────────────────────────────────────────────────
-    _section(1, STEPS, "Project name",
+    _section(1, steps, "Project name",
              "Used to namespace data in global AI tool configs (Claude, Gemini, Cursor).")
+    _saved_name = saved.get("project_name")
     cfg["project_name"] = _ask_text(
-        "Project name", default=os.path.basename(os.getcwd())
+        "Project name",
+        default=_saved_name if isinstance(_saved_name, str) and _saved_name else os.path.basename(os.getcwd()),
     )
 
     # ── 2. Encryption ─────────────────────────────────────────────────────────
-    _section(2, STEPS, "Storage",
+    _section(2, steps, "Storage",
              "Encryption uses Fernet AES-128 (key in OS keychain).\n"
              "  Vector storage is fixed: FAISS for AST indexing, ChromaDB for semantic text.")
-    cfg["encrypt"] = _ask_yn("Enable encryption at rest?", default=False)
+    _was_encrypted = _saved_bool(saved_storage.get("encrypt"), False)
+    cfg["encrypt"] = _ask_yn("Enable encryption at rest?", default=_was_encrypted)
+    if _was_encrypted and not cfg["encrypt"]:
+        # Lowering it is the one change that can make the repo look broken: the files already on disk stay
+        # encrypted, and with storage.encrypt off they cannot be read (the graph loads empty and refuses to save).
+        _warn("This repo is encrypted. Turning encryption off leaves its existing files encrypted and unreadable "
+              "until you turn it back on.")
+        if not _ask_yn("Turn encryption off anyway?", default=False):
+            cfg["encrypt"] = True
+            print(f"  {_c(_DIM, '  Keeping encryption on.')}")
     if cfg["encrypt"]:
         print(f"  {_c(_DIM, '  Installing cognirepo[security] ...')}", end="", flush=True)
         if _pip_install("security"):
@@ -576,11 +612,11 @@ def run_wizard() -> dict:
         _warn("chromadb install failed — run: pip install chromadb")
 
     # ── 3. Behaviour tracking opt-in ─────────────────────────────────────────
-    _section(3, STEPS, "Behaviour profiling",
+    _section(3, steps, "Behaviour profiling",
              "Tracks query patterns to personalise AI agent responses over time.")
     cfg["behaviour_tracking"] = _ask_yn(
         "Enable user behaviour profiling? (opt-in)",
-        default=False,
+        default=_saved_bool(saved.get("behaviour_tracking"), False),
     )
     if cfg["behaviour_tracking"]:
         print(f"  {_c(_DIM, '  Stored in .cognirepo/graph/behaviour.json')}")
@@ -589,7 +625,7 @@ def run_wizard() -> dict:
         print(f"  {_c(_DIM, '  Disable anytime: set behaviour_tracking=false in .cognirepo/config.json')}")
 
     # ── 4. Language support ───────────────────────────────────────────────────
-    _section(4, STEPS, "Extended language support",  # noqa: E501
+    _section(4, steps, "Extended language support",  # noqa: E501
              "Adds tree-sitter parsers for JS/TS, Java, Go, Rust, C/C++.")
     cfg["install_languages"] = _ask_yn(
         "Install extended language parsers?", default=False
@@ -598,6 +634,18 @@ def run_wizard() -> dict:
         print(f"  {_c(_DIM, '  Installing cognirepo[languages] ...')}", end="", flush=True)
         if _pip_install("languages"):
             _ok("cognirepo[languages] installed")
+            from importlib import invalidate_caches  # pylint: disable=import-outside-toplevel
+            from intelligence.indexer.language_registry import clear_cache  # pylint: disable=import-outside-toplevel
+
+            # The pre-scan can cache a grammar that did not exist before installation.
+            invalidate_caches()
+            clear_cache()
+            source_count = _count_source_files(os.getcwd())
+            if not show_indexing_strategy and source_count >= _LARGE_REPO_TIER_THRESHOLD:
+                show_indexing_strategy = True
+                steps = 9
+                step_offset = 0
+                print("  Added an indexing strategy step for the newly supported files.")
         else:
             _warn("Install failed — run: pip install cognirepo[languages]")
 
@@ -606,11 +654,9 @@ def run_wizard() -> dict:
     # indexer always does a full index anyway, so asking would be a pointless
     # extra prompt for the common case (COGNIREPO-500-D02 AC2).
     cfg["tier"] = None  # None → let the indexer decide (current auto behavior)
-    from intelligence.indexer.ast_indexer import _LARGE_REPO_TIER_THRESHOLD  # pylint: disable=import-outside-toplevel
-    _n_src = _count_source_files(os.getcwd())
-    if _n_src >= _LARGE_REPO_TIER_THRESHOLD:
-        _section(5, STEPS, "Indexing strategy",
-                 f"{_n_src:,} source files detected — large enough that indexing speed "
+    if show_indexing_strategy:
+        _section(5, steps, "Indexing strategy",
+                 f"{source_count:,} source files detected — large enough that indexing speed "
                  "vs. completeness is a real tradeoff here.")
         _tier_idx = _ask_choice(
             "How should the first index run?",
@@ -631,7 +677,7 @@ def run_wizard() -> dict:
         cfg["tier"] = None if _tier_idx == 0 else "all"
 
     # ── 6. AI tool MCP integration ────────────────────────────────────────────
-    _section(6, STEPS, "AI tool MCP integration",
+    _section(6 - step_offset, steps, "AI tool MCP integration",
              "Wire CogniRepo memory + code search into Claude / Gemini / Cursor / VS Code.")
     mcp_idx = _ask_choice(
         "Set up MCP server for:",
@@ -670,11 +716,11 @@ def run_wizard() -> dict:
     cfg["mcp_global"] = False  # always project-scoped; global registration removed
 
     # ── 7. Cross-agent context handoff ───────────────────────────────────────
-    _section(7, STEPS, "Cross-agent context handoff",
+    _section(7 - step_offset, steps, "Cross-agent context handoff",
              "Share last session context between Claude, Gemini, and Cursor automatically.")
     cfg["autosave_context"] = _ask_yn(
         "Enable cross-agent context handoff? (saves last query context to ~/.cognirepo/<repo>/)",
-        default=True,
+        default=_saved_bool(saved.get("autosave_context"), True),
     )
     if cfg["autosave_context"]:
         print(f"  {_c(_DIM, '  Each context_pack call writes a snapshot other agents can read.')}")
@@ -682,15 +728,18 @@ def run_wizard() -> dict:
         print(f"  {_c(_DIM, '  Sessions stay isolated. Enable later: set autosave_context=true in config.json')}")
 
     # ── 8. Organization + Project ─────────────────────────────────────────────
-    _section(8, STEPS, "Organisation & Project",
+    _section(8 - step_offset, steps, "Organisation & Project",
              "Group repos for cross-repo knowledge sharing.")
     from core.config.orgs import list_orgs, list_projects, create_project  # pylint: disable=import-outside-toplevel
     orgs = list_orgs()
     org_choices = ["None / Personal project"]
     org_choices.extend(list(orgs.keys()))
+    if saved_org and saved_org not in orgs:
+        org_choices.append(saved_org)  # linked in config.json but unknown to this machine's registry: keep it selectable
     org_choices.append("Create new organization...")
 
-    org_idx = _ask_choice("Join organization:", org_choices, default=0)
+    org_idx = _ask_choice("Join organization:", org_choices,
+                          default=org_choices.index(saved_org) if saved_org else 0)
 
     cfg["org"] = None
     cfg["project"] = None
@@ -705,12 +754,19 @@ def run_wizard() -> dict:
         cfg["org"] = org_choices[org_idx]
 
     if cfg["org"]:
-        want_project = _ask_yn("Link to a project within this org?", default=True)
+        _same_org = cfg["org"] == saved_org  # the saved project only means something inside the saved org
+        want_project = _ask_yn("Link to a project within this org?", default=bool(saved_project) if _same_org else True)
         if want_project:
             existing = list_projects(cfg["org"])
-            proj_choices = list(existing.keys()) + ["Create new project..."]
+            proj_names = list(existing.keys())
+            if _same_org and saved_project and saved_project not in proj_names:
+                proj_names.append(saved_project)
+            proj_choices = proj_names + ["Create new project..."]
             if len(proj_choices) > 1:
-                proj_idx = _ask_choice("Select project:", proj_choices, default=0)
+                proj_idx = _ask_choice(
+                    "Select project:", proj_choices,
+                    default=proj_names.index(saved_project) if _same_org and saved_project else 0,
+                )
                 if proj_idx == len(proj_choices) - 1:
                     proj_name = _ask_text("Project name", default="main")
                     proj_desc = _ask_text("Description (optional)", default="")
@@ -727,7 +783,7 @@ def run_wizard() -> dict:
                     cfg["project"] = proj_name
 
     # ── 9. Microservice detection (opt-in) ───────────────────────────────────
-    _section(9, STEPS, "Microservice architecture",
+    _section(9 - step_offset, steps, "Microservice architecture",
              "Does this repo contain or orchestrate multiple microservices?")
     _is_microservice_repo = _ask_yn(
         "Is this repo part of a microservice architecture?", default=False

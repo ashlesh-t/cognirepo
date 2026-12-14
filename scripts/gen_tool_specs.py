@@ -66,11 +66,11 @@ def regenerate(check: bool = False) -> bool:
     if check:
         return changed
 
-    # openai_spec.export() calls _write_manifest() internally (same _build_manifest()
-    # output) and also regenerates openai_tools.json + cursor_mcp_config.json — one
-    # call keeps manifest.json in sync with those two derived files.
+    # Write manifest.json and regenerate the checked-in adapter files in the repo.
+    from interface.server.mcp_server import _write_manifest  # pylint: disable=import-outside-toplevel
     from interface.adapters.openai_spec import export  # pylint: disable=import-outside-toplevel
-    export()
+    _write_manifest()
+    export(out_dir=str(REPO_ROOT / "interface" / "adapters"))
     GLAMA_PATH.write_text(after_glama, encoding="utf-8")
 
     print(f"[gen_tool_specs] wrote {manifest_path} ({len(manifest['tools'])} tools)", file=sys.stderr)

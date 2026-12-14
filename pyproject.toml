@@ -1,6 +1,6 @@
 [project]
 name = "cognirepo"
-version = "2.5.0"
+version = "2.6.0"
 description = "Local cognitive infrastructure layer for AI agents"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -23,14 +23,17 @@ dependencies = [
     # core
     "faiss-cpu==1.13.2",
     "numpy==2.4.4",
+    # Default semantic-memory backend (storage.vector_backend = "chroma", the value `init` writes
+    # and the fallback when the key is absent). Must be declared here: requirements.txt is not
+    # installed with the wheel, so a plain `pip install cognirepo` failed `doctor` (#305).
+    # Keep the pin in step with requirements.txt.
+    "chromadb==1.5.9",
     # ONNX-based embeddings — no PyTorch/CUDA. ~50 MB install vs ~2 GB.
     # Same model (all-MiniLM-L6-v2, dim=384) as before.
     "fastembed>=0.3.6",
     # MCP server
     "mcp[cli]==1.30.0",
-    # REST API + Server
-    "fastapi>=0.115.0",
-    "uvicorn>=0.30.0",
+    # HTTP client
     "httpx>=0.27.0",
     # graph + indexer
     "networkx>=3.3",
@@ -43,13 +46,13 @@ dependencies = [
     # BM25 keyword retrieval (episodic search)
     "rank-bm25>=0.2.2",
     # cross-process file locking (concurrent agent writes)
-    "filelock>=3.12",
+    # 4.3.0 is the first release without the advisories of 2026-12-03 (CVE-2026-1443xx/-1444xx, #365).
+    "filelock>=4.3.0",
     # token counting — hard dependency, no silent fallback
     "tiktoken>=0.7",
     # system metrics + connectivity
     "psutil>=6.0",
     "requests>=2.33",
-    "python-multipart>=0.0.30",
 ]
 
 [project.urls]
@@ -87,12 +90,24 @@ security = [
 cli = [
     "tqdm>=4.60",
 ]
+ui = [
+    # Local control API behind `cognirepo ui` (interface/ui). Not needed by the
+    # MCP server or the CLI. Install: pip install 'cognirepo[ui]'
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "python-multipart>=0.0.30",
+]
 providers = [
-    # Model routing for `cognirepo ask`. Not required for MCP index server.
+    # Deprecated: `cognirepo ask` is local-only (#269); only the deprecated model commands use these SDKs.
     # Install: pip install 'cognirepo[providers]'
     "anthropic>=0.87.0",
     "google-genai>=0.3",
     "openai>=1.0",
+]
+metrics = [
+    # Prometheus counters plus the `cognirepo metrics` scrape endpoint.
+    # Install: pip install 'cognirepo[metrics]'
+    "prometheus-client>=0.20",
 ]
 gpu = [
     # GPU-accelerated embeddings via sentence-transformers + PyTorch CUDA.
@@ -112,6 +127,10 @@ dev = [
     "prometheus-client>=0.20",
     "build>=1.0",
     "bcrypt>=4.0",
+    # interface/ui tests
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "python-multipart>=0.0.30",
     # Include providers so tests can import router/adapters without install hint
     "anthropic>=0.87.0",
     "google-genai>=0.3",
@@ -170,7 +189,6 @@ omit = [
     "setup.py",
     # Background / CLI-interactive / org-runtime modules with 0% pytest coverage.
     # These require live network, org setup, or interactive TTY — not unit-testable.
-    "interface/cli/release_check.py",
     "interface/cli/wizard.py",
     "interface/cli/seed.py",
     "intelligence/indexer/doc_ingester.py",

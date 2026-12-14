@@ -12,11 +12,15 @@ Complete command reference for the `cognirepo` CLI.
 |------|-------------|
 | `-h`, `--help` | Show help and exit |
 
+A command stopped with Ctrl-C prints `Interrupted, closing gracefully.` and exits **130** (128 + SIGINT, what a shell
+reports for an interrupted command), so `cognirepo index-repo . && next-step` does not carry on. It used to exit 0.
+Commands that stop on Ctrl-C by design (`watch`, `daemon`, the metrics server) handle it themselves.
+
 ---
 
 ## cognirepo init
 
-Scaffold `.cognirepo/` and write `config.json`. Safe to re-run (idempotent).
+Scaffold `.cognirepo/` and write `config.json`. Safe to re-run (idempotent): on a repo that already has a `config.json`, only the settings you pass or answer are changed. `storage.encrypt`, `storage.vector_backend`, `autosave_context`, `behaviour_tracking` and the organisation are otherwise left as they are, and missing keys get their defaults. Turning one off takes an explicit answer or an edit of `config.json`.
 
 ```bash
 cognirepo init [OPTIONS]
@@ -28,7 +32,7 @@ cognirepo init [OPTIONS]
 | `--daemon`, `-d` | `False` | Run file watcher as a background daemon |
 | `--non-interactive` | `False` | Use all defaults without prompting (for CI) |
 | `--no-graph` | `False` | Disable knowledge-graph building entirely. For repos over 10k files a lightweight graph (entry-point symbols only) is built automatically; this skips it |
-| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below) |
+| `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below). PATH must exist, be a directory, and not be this repo itself; an unregistered parent is still accepted and registered automatically. |
 | `--no-link` | `False` | Skip org-graph linking (standalone repo, no parent) |
 | `--service-type TYPE` | — | Microservice type: `rest_api` \| `grpc` \| `worker` \| `frontend` \| `library` \| `other` |
 | `--port PORT` | — | Port the service listens on (stored in the org-graph metadata) |
@@ -46,7 +50,7 @@ cognirepo index-repo [PATH] [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `PATH` | `.` | Directory to index |
+| `PATH` | `.` | Directory to index. The index goes to that directory's own `.cognirepo/`, as if the command had been run there (it must have been initialised with `cognirepo init`). `--files` paths are relative to it |
 | `--no-watch` | `False` | Do not start the file watcher after indexing |
 | `--daemon`, `-d` | `False` | Run the watcher as a background daemon: a fresh detached `watch --foreground` process (~100 MB), not a fork of this one, so it does not carry the indexing run's embedder/FAISS/AST heap |
 | `--no-embed` | `False` | Skip FAISS embedding (AST/symbol index + graph only). The post-commit hook passes it so a commit never loads the embedding model; vectors for those files catch up on the next full index |
@@ -56,14 +60,16 @@ cognirepo index-repo [PATH] [OPTIONS]
 | `--tier {1,2,all}` | auto | `1`: high-weight files only (fast bootstrap, the rest is queued); `2`: resume the queued background pass; `all`: full index regardless of size |
 | `--remove-lock LOCK_PATH` | — | Delete the file at `LOCK_PATH` after indexing (used by the background reindex to release its lock) |
 
-`cognirepo install-hooks` writes a post-commit hook that runs `index-repo --files <changed> --no-watch --no-embed`. Its extension filter is generated from `language_registry` (every mapped extension). The hook logs to `.cognirepo/hook.log` (rotated at 256 KiB) and records its last outcome in `.cognirepo/hook.last` (`ts`/`exit`/`files`); `doctor` and `get_session_brief` report a failed run. Re-run `install-hooks` after upgrading — it replaces an outdated cognirepo block in place and leaves your own hook lines alone.
+**Failures are reported, not swallowed.** If indexing a file raises during `--files` / `--changed-only`, the rest of the batch is still saved, the failed files are listed on stderr and the command exits `1` (`--changed-only` then does not record the commit as indexed). If the embedding model cannot run (`fastembed` missing, model not downloadable, out of memory) the file is still indexed — AST and graph are updated and its symbols simply have no vector, as with `--no-embed` — and one warning is logged. (Before this, such a failure removed the file's graph nodes and saved the loss while printing `Re-indexed 0 changed file(s)`.)
+
+`cognirepo install-hooks` writes a post-commit hook that runs `index-repo --files <changed> --no-watch --no-embed` (more than 1000 changed files runs a full `index-repo .` instead). Its extension filter is generated from `language_registry` (every mapped extension). The hook logs to `.cognirepo/hook.log` (rotated at 256 KiB) and records its last outcome in `.cognirepo/hook.last` (`ts`/`exit`/`files`); `doctor` and `get_session_brief` report a failed run. Re-run `install-hooks` after upgrading — it replaces an outdated cognirepo block in place and leaves your own hook lines alone.
 
 ---
 
 ## cognirepo summarize
 
 
-Generate hierarchical architectural summaries via LLM.
+Generate hierarchical architectural summaries from the AST index. Local: no LLM and no API key.
 
 ```bash
 cognirepo summarize [OPTIONS]
@@ -71,8 +77,8 @@ cognirepo summarize [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--scope DIR` | whole repo | Restrict summarization to files under this directory prefix (e.g. `pkg/`) |
-| `--embed-only` | `False` | Skip text summarization; only embed the existing `summaries.json` into FAISS. Used automatically by the background pass for large repos |
+| `--scope DIR` | whole repo | Restrict summarization to files under this directory prefix (e.g. `pkg/`); exits with status `1` if `DIR` does not exist or has no matching summaries |
+| `--embed-only` | `False` | Skip text summarization; only embed the existing `summaries.json` into FAISS (honoring `--scope` when provided). Used automatically by the background pass for large repos |
 
 ---
 
@@ -100,7 +106,7 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `create NAME` | Create a new local organization |
 | `list` | List all local organizations and their member repos |
 | `link ORG [PATH]` / `unlink ORG [PATH]` | Add / remove a repo (default: the current directory) |
-| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`) |
+| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
 | `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
@@ -141,16 +147,33 @@ cognirepo doctor [OPTIONS]
 |------|---------|-------------|
 | `--verbose`, `-v` | `False` | Show optional component checks |
 | `--fix` | `False` | Auto-fix FAISS corruption or dimension mismatch |
-| `--release-check` | `False` | Also run release-readiness checks (v0.x references, old tier names in docs) |
+| `--release-check` | `False` | Scan Markdown documentation for legacy release references and deprecated tier names, excluding changelogs, planning documents and migration history |
 | `--json` | `False` | Output the diagnostics as JSON (machine-readable); combine with `--resources` for the resource report |
 | `--resources` | `False` | Instead of the health checks, print where memory and disk go: every cognirepo process (resident memory, age, repo, stale flag), the size of each `.cognirepo/` subdirectory with its largest files, and set-aside/left-over files (quarantines, `.stale`, scratch). Read-only; add `--json` for scripts. See [RESOURCES.md](RESOURCES.md) |
+
+**Exit code:** `0` healthy, `1` warnings only, `2` any error. A clean `pip install cognirepo`, `init` and `index-repo` exits `0`. Two things never count: no agent MCP config in the repo (shown as `○ AI tools`, since CogniRepo works from the CLI without one) and a missing tree-sitter grammar for a language the repo has no files in. A missing grammar for a language the repo *does* have is one warning (exit `1`) naming those languages, with `pip install 'cognirepo[languages]'`; `-v` also lists the grammars that are absent but unused.
 
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
 `storage.encrypt: true` it reports missing `keyring`/`cryptography` or an unusable keyring backend there,
 and it warns when that install is a stale copy of the current working tree, printing the exact
-`pipx inject` / `pipx install --force` command.
+`pipx inject` / `pipx install --force` command. With `storage.encrypt: true` it also warns which stores
+encryption does **not** cover (the default Chroma store, vector files, AST index, …; see `SECURITY.md`).
+
+---
+
+## cognirepo encrypt-stores
+
+```
+cognirepo encrypt-stores [--decrypt] [--dry-run]
+```
+
+Encrypts (or, with `--decrypt`, restores to plaintext) project learnings, global learnings and every org
+project-memory metadata file immediately, rather than on each store's next save. Each file is encrypted,
+decrypted again and compared before it replaces the original; a locked or unverifiable file is left
+untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
+Exit code 1 if any file failed or was skipped.
 
 ---
 
@@ -181,7 +204,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 | Arg | Description |
 |-----|-------------|
 | `QUERY` | Natural language search query |
-| `--top-k INT` | Number of results (default: 5) |
+| `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
 
 ---
@@ -233,8 +256,13 @@ cognirepo prune [OPTIONS]
 | `--dry-run` | `False` | Show what would be pruned without removing |
 | `--archive` | `False` | Archive pruned entries instead of deleting |
 | `--aggressive` | `False` | Use a lower threshold (0.05) |
-| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. `--aggressive` is the same as `--threshold 0.05` |
+| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.05` |
 | `--verbose` | `False` | List every memory considered (implied by `--dry-run`) |
+| `--json` | `False` | Print the summary as one JSON line (the last line of output); the console parses it. A dry run's summary includes a `preview` of what would be pruned |
+
+The memory store is read, scored and rewritten under one store lock, copying vectors from the existing FAISS index (no
+embedding model needed), so concurrent `store_memory` calls are not lost. It works with `storage.encrypt` on, and archives are
+encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
 
 ---
 
@@ -254,6 +282,10 @@ cognirepo setup [--no-index] [--targets claude cursor vscode]
 
 Detects `.cursor/`, `.vscode/`, and `.claude/` and writes the appropriate MCP connector config for each.
 
+**Re-running `setup`** on a configured repo is safe: the wizard offers the repo's current values (project name, encryption, behaviour profiling, context handoff, organisation, project) as its defaults, so pressing Enter at every prompt leaves `.cognirepo/config.json` unchanged. A different answer is applied, except that turning encryption off on an encrypted repo asks a second, separate question (default No), because the files already on disk stay encrypted and unreadable until it is turned back on. The vector backend is not asked; an existing repo keeps its own and a new one gets `chroma`. The health check and the other steps run as before.
+
+**Cancelling.** Ctrl-C at any wizard prompt, including the last one ("Proceed with this configuration?", which defaults to yes), cancels: `Setup cancelled. Nothing was changed in this repo.` and exit code 130. The wizard only asks; `.cognirepo/`, `.mcp.json`, `.claude/` and `.env` are written after you confirm, so nothing exists to clean up. (Extras the wizard installs as you answer, such as `cognirepo[security]`, stay installed.) A closed stdin (EOF, for example `setup < /dev/null`) is not a keypress and still takes each prompt's default. `cognirepo init` cancels the same way.
+
 ---
 
 ## cognirepo migrate-config
@@ -270,7 +302,8 @@ cognirepo migrate-config --dry-run # preview changes without writing
 ## cognirepo ask
 
 
-Send a single query through the full orchestrator pipeline (classifier → context builder → model router) without entering the REPL.
+Answer a natural-language question from the local index. **`ask` never calls a model and needs no API key or agent CLI**:
+CogniRepo supplies context to the AI agent you already use; it is not a second model client.
 
 ```bash
 cognirepo ask "QUERY" [OPTIONS]
@@ -278,9 +311,18 @@ cognirepo ask "QUERY" [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `QUERY` | — | Natural-language query (optional; omitted, it reads from the prompt) |
-| `--verbose`, `-v` | `False` | Show the classifier tier and the matched source |
+| `QUERY` | — | Natural-language query. Without one it prints the usage and exits 2 |
+| `--verbose`, `-v` | `False` | Show the classifier tier and score |
 | `--top-k N` | `5` | Number of symbols to retrieve for context |
+
+What it can answer: `where is <symbol>`, `who calls <function>`, `list files`, `graph stats` / `how many nodes`,
+`recent history` / `what did I do`, and how-to questions about CogniRepo (the embedded docs index).
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Answered from the local index |
+| `1` | No local answer. The reason is on stderr and names the MCP tools that can (`context_pack`, `episodic_search`, `lookup_symbol`, `who_calls`) |
+| `2` | No question given |
 
 ---
 
@@ -362,7 +404,8 @@ cognirepo seed [--path DIR] [--dry-run] [--from-git] [--comments]
 ## cognirepo sessions
 
 
-List recent conversation sessions.
+List recent conversation sessions. The MCP server records one per agent session (the tool calls it served);
+`cognirepo ask` does not create one.
 
 ```bash
 cognirepo sessions [--limit N]
@@ -380,14 +423,15 @@ cognirepo sessions [--limit N]
 Manage the background file-watcher. There are no `start` / `stop` / `status` subcommands: starting is `--ensure-running` (or `--foreground` under a supervisor), status is `--status`, and stopping is `cognirepo list -n <PID_OR_NAME> --stop` (see [`list`](#cognirepo-list)).
 
 ```bash
-cognirepo watch [--status | --ensure-running | --foreground] [--path DIR]
+cognirepo watch [--status | --ensure-running | --serve | --autostart on|off] [--path DIR]
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--status` | `False` | Print daemon status: PID, heartbeat age, last reindex |
 | `--ensure-running` | `False` | Start the watcher (a fresh background process) if it is not running or its heartbeat is stale (> 60 s) |
-| `--foreground`, `--daemon-foreground` | `False` | Run the watcher in the foreground under the crash guard — what the generated systemd/launchd unit runs. Registers itself, logs to stderr, stops cleanly on SIGTERM. `--daemon-foreground` is the name older generated units use |
+| `--serve`, `--foreground`, `--daemon-foreground` | `False` | Run the watcher in the foreground under the crash guard — what the autostart service runs; catches up on changes made while it was down first. Registers itself, logs to stderr, stops cleanly on SIGTERM. `--daemon-foreground` is the name older generated units use |
+| `--autostart on\|off` | unset | `on`: install a per-repo user service (systemd / launchd / Task Scheduler) that runs `watch --serve` at login and restarts it after a crash; `off`: remove it. Idempotent. See [CONFIGURATION](CONFIGURATION.md#always-on-watcher-watch---autostart) |
 | `--path DIR` | `.` | Repo root to watch |
 
 **One watcher per repo (COGNIREPO-138).** However many processes try to start a watcher — `watch --daemon`,
@@ -481,13 +525,33 @@ cognirepo subgraph ENTITY [OPTIONS]
 
 ## cognirepo graph
 
-Knowledge-graph integrity maintenance: `repair`, `restore` and `prune-quarantine`. All three are dry-run unless `--apply` is given.
+Knowledge-graph maintenance: integrity (`repair`, `restore` and `prune-quarantine`, all dry-run unless `--apply` is given) and
+storage (`backend`, `migrate`).
 
 ```bash
 cognirepo graph repair [--apply]
 cognirepo graph restore [--apply] [--force]
 cognirepo graph prune-quarantine [--days N] [--apply]
+cognirepo graph backend [--json]
+cognirepo graph migrate --to networkx|sqlite [--dry-run] [--replace] [--stop-watcher] [--json]
 ```
+
+**Graph storage** (networkx pickle or SQLite; see [ADR 002](adr/002-sqlite-graph-store.md) and the README's
+[which to use](../README.md#graph-storage-networkx-or-sqlite)):
+
+* `backend` — the backend in force (and what the config file says, if an environment override or encryption makes them
+  differ), each file's size, node/edge counts, how many cognirepo processes are attached, a **recommendation with its
+  reasons**, a warning when the unused backend's file is newer, and the command to switch.
+* `migrate --to X` — copy the graph to backend X, **verify it** (node/edge counts, graph attributes, a sample of node and
+  edge attributes), and only then switch `storage.graph_backend`. Works both ways. The source is never modified. Takes the
+  index writer lease (exit `75` if an index run holds it). Refuses with exit `2` when a watcher is running (use
+  `--stop-watcher`: it is stopped and restarted afterwards; a watcher embedded in an agent's server is left alone and follows the
+  switch itself), when the target already exists (`--replace` sets it aside as `<file>.replaced-<timestamp>`, a pickle's journal
+  with it), when there is nothing to migrate from, or when `storage.encrypt` is on (SQLite is not encrypted yet). A failed
+  verification undoes the copy and changes nothing.
+* `--dry-run` shows sizes, the memory the copy needs, what would be set aside and any blockers, and changes nothing.
+  `--json` prints one JSON object per line: `{"phase", "done", "total"}` progress, then `{"result": "ok", "summary": …}` or
+  `{"result": "error", "code", "message"}`. Exit codes: `0` ok, `75` busy, `2` refused, `1` failed.
 
 | Command / flag | Default | Description |
 |------|---------|-------------|
@@ -503,7 +567,7 @@ Why not just purge them: quarantined files are **not necessarily corrupt**. Code
 
 ## cognirepo export-spec
 
-Export OpenAI / Cursor tool specs to `adapters/` and print the OpenAI tools JSON on stdout, so `cognirepo export-spec > spec.json` works.
+Export OpenAI / Cursor tool specs to `./adapters/` in the current working directory and print the OpenAI tools JSON on stdout, so `cognirepo export-spec > spec.json` works.
 
 ```bash
 cognirepo export-spec
@@ -562,7 +626,7 @@ cognirepo graph-stats
 
 ## cognirepo install-hooks
 
-Write the git post-commit hook that keeps the index fresh: it runs `cognirepo index-repo --files <changed> --no-watch --no-embed` in the background after each commit.
+Write the git hooks that keep the index fresh. `post-commit` runs `cognirepo index-repo --files <changed> --no-watch --no-embed` in the background after each commit; `post-checkout` (branch switch), `post-merge` and `post-rewrite` (rebase) run it over the files that differ between the two commits, deleted files included. More than 1000 changed files runs a full `index-repo` instead. File checkouts, same-commit switches and `--amend` are ignored.
 
 ```bash
 cognirepo install-hooks
@@ -574,7 +638,7 @@ Idempotent. An outdated cognirepo block is replaced in place and any lines of yo
 
 ## cognirepo uninstall-hooks
 
-Remove the cognirepo block from `.git/hooks/post-commit`.
+Remove the cognirepo block from `post-commit`, `post-checkout`, `post-merge` and `post-rewrite`.
 
 ```bash
 cognirepo uninstall-hooks
@@ -602,6 +666,8 @@ cognirepo verify-index [OPTIONS]
 
 Live terminal view of background indexing and Tier-2 FAISS embedding progress.
 
+Redirected output, `NO_COLOR`, and `TERM=dumb` produce plain progress snapshots without screen clearing.
+
 ```bash
 cognirepo index-progress [OPTIONS]
 ```
@@ -617,19 +683,23 @@ cognirepo index-progress [OPTIONS]
 
 Verify an API key and connectivity for a model provider.
 
+> **Deprecated since 2.6.0.** `cognirepo ask` answers from the local index and no longer calls a model, so nothing uses model API keys, agent-CLI backends or model lists any more. This command is scheduled for removal in a later release.
+
 ```bash
 cognirepo test-connection [OPTIONS]
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--provider {anthropic,gemini,grok,openai}` | none (tests all configured) | Provider to test; omit to test every configured provider |
+| `--provider {anthropic,gemini,grok,openai,gateway}` | none (tests all configured) | Provider to test; omit to test every configured provider. `gateway` sends one 10-token call to the model chosen for the `STANDARD` tier ([CONFIGURATION.md](CONFIGURATION.md#gateway)) and says what to set when there is none |
 
 ---
 
 ## cognirepo setup-env
 
 Interactive wizard to set and verify model-provider API keys.
+
+> **Deprecated since 2.6.0.** `cognirepo ask` answers from the local index and no longer calls a model, so nothing uses model API keys, agent-CLI backends or model lists any more. This command is scheduled for removal in a later release.
 
 ```bash
 cognirepo setup-env [OPTIONS]
@@ -644,7 +714,7 @@ cognirepo setup-env [OPTIONS]
 
 ## cognirepo metrics
 
-Serve Prometheus `/metrics` on a standalone HTTP port — for MCP-only deployments where the MCP server process itself isn't reachable over HTTP.
+Serve Prometheus `/metrics` on a standalone HTTP port for the repo in the current directory — for MCP-only deployments where the MCP server process itself isn't reachable over HTTP. The numbers are derived from the repo's store (event log, graph/index/watcher files, directory sizes), so they reflect every CogniRepo process, not just this one. Series list: [UI_API.md](UI_API.md#processes-audit-and-metrics).
 
 ```bash
 cognirepo metrics [OPTIONS]
@@ -654,6 +724,159 @@ cognirepo metrics [OPTIONS]
 |------|---------|-------------|
 | `--host HOST` | `127.0.0.1` | Bind host |
 | `--port PORT` | `9090` | Port to listen on |
+
+Requires the optional `metrics` extra (`pip install 'cognirepo[metrics]'`). Without it the command
+prints an install hint and exits 1 without binding the port, so a missing dependency cannot look
+like a healthy server answering `501`.
+
+---
+
+## cognirepo ui
+
+Start the local-only control API (`/api/v1`) and open the Engram console. See [UI_API.md](UI_API.md).
+
+```bash
+cognirepo ui [OPTIONS]
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--host HOST` | `127.0.0.1` | Bind address. Non-loopback is refused without `--unsafe-bind` |
+| `--port PORT` | `8731` | Port (a free port is used if the default is busy) |
+| `--no-open` | off | Do not open a browser; print the tokenised URL |
+| `--update` | off | Fetch the latest console build from git, verify it and swap it in (previous build kept). Explicit only — never automatic |
+| `--update --check` | off | Only report the available console version |
+| `--update --rollback` | off | Restore the previous console build (`<global>/console.prev/`) |
+| `--no-console-fetch` | off | Do not clone the console from git if `<global>/console/` is missing (air-gapped use) |
+| `--stop` | off | Stop the running UI server |
+| `--autostart on\|off` | — | Enable/disable starting at login (systemd `--user` / launchd / Task Scheduler). Opt-in, loopback-only |
+| `--allow-origin ORIGIN` | — | Extra exact `Origin` to allow (repeatable; never a wildcard) |
+| `--unsafe-bind` | off | **Dangerous:** allow a non-loopback bind |
+| `--serve` | off | Run the server in the foreground (used internally and by autostart) |
+
+---
+
+## cognirepo daemon
+
+Manage the optional per-user daemon, `cognirepod` (#116). Off by default; see [DAEMON.md](DAEMON.md).
+
+```bash
+cognirepo daemon start            # start it now (otherwise the first `serve` starts it, if enabled)
+cognirepo daemon status [--json]  # supervisor + one row per repo worker
+cognirepo daemon stop             # stop the supervisor and every worker
+cognirepo daemon restart
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `start` | Start the supervisor if it is not running (replaces one of an older version). Exit `2` on a platform without Unix sockets |
+| `status` | Version, pid, memory, and per repo worker: pid, connected agents, calls, memory, idle time. `--json` prints the raw status (`{"running": false}` when it is not running) |
+| `stop` | Stop the supervisor; it stops its workers |
+| `restart` | `stop`, then `start` |
+
+Agents only use the daemon when `daemon.enabled` is on (`COGNIREPO_DAEMON=1` or `daemon.enabled` in `~/.cognirepo/config.json`); `cognirepo serve` then becomes a thin proxy and falls back to the normal in-process server on any problem.
+
+---
+
+## cognirepo repos
+
+Manage the registry behind `GET /api/v1/repos` (the repos the control API / console can show). See [UI_API.md](UI_API.md#repos).
+
+```bash
+cognirepo repos list                              # registered + org-linked repos, most recently used first
+cognirepo repos add PATH                          # register one initialised repo
+cognirepo repos scan --root DIR [--depth 3] [--dry-run]   # find initialised repos under DIR and register them
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `list` | Print each known repo, whether it came from the registry or an org link, and when it was last used |
+| `add PATH` | Register `PATH`; fails if it is not a directory or has no `.cognirepo/config.json` |
+| `scan --root DIR` | Opt-in search for `.cognirepo/config.json` up to `--depth` (default 3) levels down; `--dry-run` only lists. Skips hidden/junk directories and symlinks; nothing scans by default |
+
+`init`, `index-repo`, `watch`, `serve`, `ui`, `doctor` and `prime` register the current repo automatically (best-effort;
+`COGNIREPO_REPO_REGISTRY=0` disables it).
+
+---
+
+## cognirepo agents
+
+Agent CLIs (`claude`, `codex`, `gemini`) as a headless routing backend, with no API key.
+Design: [planning/07-model-discovery-design.md](planning/07-model-discovery-design.md).
+
+> **Deprecated since 2.6.0.** `cognirepo ask` answers from the local index and no longer calls a model, so nothing uses model API keys, agent-CLI backends or model lists any more. This command is scheduled for removal in a later release.
+
+```bash
+cognirepo agents list [--json]
+cognirepo agents enable NAME [--accept-terms-risk]
+cognirepo agents disable NAME
+cognirepo agents probe [NAME] [--timeout S]
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `list` | Installed / enabled / ready state of each CLI. Local only: `PATH` lookup plus `<binary> --version` (3 s cap each, in parallel). Never makes a model call, so it spends no quota and works offline |
+| `enable NAME` | Use `NAME` as a routing backend (`cli_providers.<name>.enabled` in `.cognirepo/config.json`). Nothing is enabled by default. Needs an initialised repo and the binary on `PATH` |
+| `disable NAME` | Stop using it (the terms acknowledgement is kept) |
+| `probe [NAME]` | One tiny real call to each enabled CLI (or just `NAME`) to check it is logged in; records `ready`. Spends a few tokens of your own quota |
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--json` | `False` | `list`: machine-readable output (`name`, `installed`, `enabled`, `ready`, `version`, `path`, `terms_gated`) |
+| `--accept-terms-risk` | `False` | `enable`: required for `claude` and `gemini`. Their vendors' terms are reported to restrict third-party use of a consumer login (accounts have reportedly been limited or suspended); this acknowledges that risk. `codex` does not need it. An API key avoids the question |
+| `--timeout S` | `60` | `probe`: seconds to wait per CLI |
+
+| `list` column | Meaning |
+|---------------|---------|
+| `INSTALLED` | On `PATH` and answers `--version` |
+| `ENABLED` | `cli_providers.<name>.enabled` in `.cognirepo/config.json` |
+| `READY` | `yes` after a successful real call, `no` after an auth failure, `unknown` if never called or the CLI version changed |
+
+**How routing uses them.** With `provider_preference` `"api"` (default) API keys are tried first and enabled CLIs are
+the fallback, and the only path when no key is set; `"cli"` tries CLIs first. A CLI that fails with an auth error is
+skipped until `probe` succeeds. A CLI is always run headless with tools, MCP, user hooks and session files off, from an
+empty directory, with `COGNIREPO_HEADLESS=1` set and every provider API-key variable removed from its environment.
+Repo-derived context from your query is sent to that vendor and counts against your own subscription.
+
+`doctor` prints one informational line listing detected CLIs. `setup` / interactive `init` ask once per detected CLI
+(default **No**). State is kept in `~/.cognirepo/provider_status.json` (see [CONFIGURATION.md](CONFIGURATION.md#storage-layout)).
+
+---
+
+## cognirepo models
+
+> **Deprecated since 2.6.0.** `cognirepo ask` answers from the local index and no longer calls a model, so nothing uses model
+> lists any more. This command is scheduled for removal in a later release.
+
+Opt-in model discovery: ask each provider that has an API key which models it offers, tier them, and let the router
+use a newer model than the hardcoded default. **`refresh` is the only command that touches the network**, and nothing
+runs it automatically. Design: [planning/07-model-discovery-design.md](planning/07-model-discovery-design.md).
+
+```bash
+cognirepo models refresh [--provider P] [--timeout S]
+cognirepo models list [--provider P] [--stale] [--json]
+cognirepo models clear [--provider P]
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `refresh` | One list request per provider with a key (anthropic, openai, gemini, grok, and `gateway` once a URL and key are set: [CONFIGURATION.md](CONFIGURATION.md#gateway)), in parallel, 5 s each and 8 s overall. Keys go in request headers, never in a URL, and are never written to disk (only a short hash is kept to notice a rotated key). A failure keeps the previous cache; an empty answer never replaces a good one. Exit 1 if a provider with a key failed or no key is set |
+| `list` | Cached models per provider with their tier (`unassigned` = unknown family, never auto-selected), plus the model each tier would use and whether it is `discovered` or `default`. Local only |
+| `clear` | Forget the cache; the hardcoded defaults apply again |
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--provider P` | all | Limit to `anthropic`, `openai`, `gemini`, `grok` or `gateway` |
+| `--timeout S` | `5` | `refresh`: seconds per request (the 8 s overall cap still applies) |
+| `--stale` | `False` | `list`: also show entries older than 24 h or written under other tier rules (they are ignored by the router) |
+| `--json` | `False` | `list`: machine-readable output |
+
+**What it changes.** The router only *reads* the cache. A model you set yourself in `config.json` is never touched.
+Otherwise a retired default is replaced by the newest model of the same tier, and a newer model of the same family and tier
+is preferred; a `model_overrides.pin` wins over everything ([CONFIGURATION.md](CONFIGURATION.md#config-json-fields)).
+A model a real call reports as not found is skipped until the next `refresh`. With no cache nothing changes.
+
+Since 2.6.0 `setup` no longer offers a refresh and `doctor` no longer reports the cache (nothing uses model lists).
 
 ---
 

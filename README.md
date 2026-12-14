@@ -31,7 +31,10 @@ It sits between your codebase and any AI tool, providing:
   decisions, docs, architecture notes. Retrieve them with natural language.
 - **Episodic log** — append-only event journal. Know what happened before that error.
 - **Knowledge graph** — NetworkX DiGraph linking functions, classes, files, imports,
-  inheritance chains, call relationships, and concepts. All queryable.
+  inheritance chains, call relationships, and concepts. All queryable. **Big repo or many
+  agents? Switch the graph to SQLite in one click** (console → Controls → Graph storage, or
+  `cognirepo graph migrate --to sqlite`): about 5x less memory per process and instant open;
+  see [Graph storage: networkx or SQLite](#graph-storage-networkx-or-sqlite).
 - **AST reverse index** — O(1) symbol lookup across your entire codebase in any supported language.
 - **User behavior profiling** — tracks how you prompt so Claude adapts its response
   style without you having to re-explain preferences every session.
@@ -122,14 +125,15 @@ Run `cognirepo benchmark` on your own codebase to reproduce. See [docs/METRICS.m
 
 ---
 
+> **Note:** `main` includes changes that are not released yet. `pip install cognirepo` installs 2.5.0. See [Unreleased](CHANGELOG.md#unreleased).
+
 ## Quick start
 
 ### Requirements
 
 - Python 3.11+
-- API key (optional — only needed for `cognirepo ask`):
-  `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `GROK_API_KEY`.
-  Indexing, memory, summarization, and all MCP tools work fully offline.
+- No API key, account or network needed: indexing, memory, summarization, `cognirepo ask` and all MCP tools run
+  locally. CogniRepo gives your AI agent (Claude Code, Cursor, Gemini CLI, ...) context; it does not call a model itself.
 
 ### Install
 
@@ -182,6 +186,8 @@ pipx install -e '.[dev,security,languages]'
 
 > **Note:** CPU-only embeddings are the default (fastembed/ONNX, no PyTorch/CUDA required).
 > For GPU: `pipx inject cognirepo 'cognirepo[gpu]'` then install torch separately.
+>
+> For the local control API / console (`cognirepo ui`): `pipx inject cognirepo 'cognirepo[ui]'` (or `pip install 'cognirepo[ui]'`). It is not part of the core install.
 
 ### Run
 
@@ -202,8 +208,8 @@ cognirepo status                        # shows symbol count, graph nodes, signa
 cognirepo doctor                        # full health check (exit 0 healthy / 1 warnings / 2 errors)
 cognirepo doctor --resources            # where memory and disk go: processes, store sizes, leftovers
 
-# Query through multi-model orchestrator:
-cognirepo ask "why is auth slow?"
+# Ask the local index (symbols, callers, files, graph stats, history, docs; no model, no API key):
+cognirepo ask "where is verify_token defined?"
 
 # Manage background watchers (one per repo, however many sessions run):
 cognirepo watch --ensure-running        # start it if it is not running
@@ -280,7 +286,7 @@ All 36 tools are available to Claude, Cursor, and any MCP-compatible client.
 | `episodic_search(query, limit=10)` | BM25 keyword search in event history | Find past decisions or incidents |
 | `dependency_graph(module, direction="both")` | Import/dependency relationships | Module coupling analysis |
 | `explain_change(target, since="7d")` | What changed in a file/function + git cross-ref | Understanding recent changes |
-| `architecture_overview(scope="root")` | Pre-computed LLM architectural summaries | Big-picture questions |
+| `architecture_overview(scope="root")` | Pre-computed architectural summaries (built from the AST index) | Big-picture questions |
 
 ### User & session intelligence
 
@@ -373,6 +379,36 @@ The knowledge graph is significantly richer than a simple call graph.
 
 `IMPORTS` and `INHERITS` edges are built automatically during `index-repo` from Python AST.
 Use `subgraph("MyClass", depth=2)` or `dependency_graph("mymodule")` to query them.
+
+### Graph storage: networkx or SQLite
+
+The graph can live in one of two stores. **networkx (the default)** keeps it in `graph.pkl`, loaded whole into every
+process that touches it. **SQLite** keeps it in `graph.sqlite` and reads only what a query needs.
+
+| Use | When |
+|---|---|
+| **networkx** (default) | small or medium repos (roughly under 20k graph nodes), one agent session at a time, you want the fastest queries and the smallest file, or `storage.encrypt` is on (SQLite is not encrypted yet, so encrypted repos always stay on networkx) |
+| **SQLite** | large graphs (roughly 100k nodes and up), several agents / sessions sharing one repo, or memory is tight |
+
+Measured on a synthetic 105k-node, 1.28M-edge graph: **459 MB → 54 MB resident per process after open** (92 MB after a
+query workload), open time 0.6 s → instant; queries are slower (about 0.01 ms → 0.01-4 ms) and the file is about 4x bigger
+([benchmark and caveats](docs/adr/002-sqlite-graph-store.md)). The thresholds are rough guidance from one benchmark.
+
+**Switch from the console:** `cognirepo ui` → **Controls → Graph storage**: a toggle that never switches onto stale data,
+a migrate control that works in both directions (with a dry-run preview), and a recommendation for *your* repo.
+**Or from the terminal:**
+
+```bash
+cognirepo graph backend                       # what is in use, file sizes, and which one to prefer
+cognirepo graph migrate --to sqlite --dry-run  # sizes, memory needed, what would be set aside; changes nothing
+cognirepo graph migrate --to sqlite            # copy, verify, then switch (add --stop-watcher if a watcher runs)
+cognirepo graph migrate --to networkx --replace   # and back
+```
+
+A migration copies the graph, **verifies it** (counts, graph attributes and a sample of node/edge attributes) and only
+then switches the setting; the old file is always kept (an existing target is set aside as `.replaced-<timestamp>`).
+Running agents and the watcher pick up the new backend on their next call. The two stores are not kept in sync after a
+switch; `cognirepo doctor` warns when the one you are not using is newer.
 
 ---
 
@@ -475,7 +511,7 @@ Returns:
 
 ## Session history
 
-Every `cognirepo ask` exchange is persisted to `.cognirepo/sessions/`.
+The MCP server records each agent session's tool calls in `.cognirepo/sessions/`.
 Sessions are indexed by UUID and retrievable via:
 
 ```bash
@@ -486,15 +522,15 @@ cognirepo sessions
 get_session_history(limit=5)
 ```
 
-Each entry returns: session ID, created timestamp, message count, model used, and
-the last user/assistant exchange for quick context scan.
+Each entry returns: session ID, created timestamp, message count, and
+the last tool-call exchange for quick context scan.
 
 ---
 
 ## Architectural summaries
 
 `cognirepo init` automatically prompts to run `cognirepo summarize` after the first index.
-This produces a 3-level LLM summary of the entire codebase:
+This produces a 3-level summary of the entire codebase, built locally from the AST index (no LLM, no API key):
 
 - **Level 1** — repo-wide summary (what the project does, key modules, entry points)
 - **Level 2** — per-directory summaries (what each package is responsible for)
@@ -532,25 +568,28 @@ cognirepo insights --since 90d   # writes .claude/insights/<repoName>-insights.h
 
 ---
 
-## Multi-model orchestration
+## `cognirepo ask`: the local index, no model
 
-`cognirepo ask` automatically picks the right model for each query:
+`cognirepo ask` answers a question from the local index. It never calls a model and needs no API key: CogniRepo's job
+is to give the AI agent you already use better context (the MCP tools), not to be a second model client.
 
-| Tier | Score | Default model | Use case |
-|------|-------|---------------|----------|
-| **QUICK** | ≤2 | local resolver | Single-token / trivial — zero API, fastest path |
-| **STANDARD** | ≤4 | Haiku | Quick lookup, factual, single symbol |
-| **COMPLEX** | ≤9 | Sonnet | Moderate reasoning |
-| **EXPERT** | >9 | Opus | Cross-file, architectural, ambiguous — full context, best model |
+| You ask | Answered from |
+|---------|---------------|
+| `where is <symbol>` | the symbol index (file and line) |
+| `who calls <function>` | the call graph |
+| `list files` | the AST index |
+| `graph stats`, `how many nodes` | the knowledge graph |
+| `recent history`, `what did I do` | episodic memory |
+| how to use CogniRepo | the embedded docs index |
 
 ```bash
-cognirepo ask "where is verify_token defined?"       # → QUICK, answered locally
-cognirepo ask "why is auth slow?"                    # → EXPERT, Claude with full context
-cognirepo ask --verbose "explain the circuit breaker"  # show tier/score/signals
+cognirepo ask "where is verify_token defined?"
+cognirepo ask "who calls hybrid_retrieve"
+cognirepo ask --verbose "list files"      # also shows the query tier and score
 ```
 
-Provider fallback chain: Grok → Gemini → Anthropic → OpenAI.
-All errors are logged to `.cognirepo/errors/<date>.log` — no raw tracebacks shown to users.
+Exit codes: `0` answered; `1` no local answer (the reason is on stderr: ask your agent, which has `context_pack`,
+`episodic_search`, `lookup_symbol` and `who_calls`); `2` no question given.
 
 ---
 
@@ -589,7 +628,7 @@ Full details and roadmap: [docs/LANGUAGES.md](docs/LANGUAGES.md)
     ast.index              ← FAISS IndexIDMap2 for code symbols
     ast_metadata.json      ← parallel metadata for ast.index rows
     manifest.json          ← git SHA, platform info and checksums for integrity checks (`verify-index`)
-    summaries.json         ← LLM architectural summaries (Level 1–3)
+    summaries.json         ← architectural summaries (Level 1–3), built from the AST index
     last_indexed.json, endpoints.json, http_calls.json, …   ← indexing bookkeeping
   vector_db/
     chroma/                ← default semantic-memory store (ChromaDB); `semantic.index` when `vector_backend: "faiss"`
@@ -610,6 +649,7 @@ intact graph — see `cognirepo graph restore`), `vector_db/chroma.corrupt-<ts>/
 [docs/RESOURCES.md](docs/RESOURCES.md).
 
 Everything under `.cognirepo/` is `.gitignore`d by default — never committed.
+The control API (`cognirepo ui`) keeps its session token, audit log and autostart choice in the *global* dir, `~/.cognirepo/ui/` (mode 0600), not in the repo.
 Fernet encryption is opt-in at `storage.encrypt: true` in `config.json`; it covers the graph, behaviour
 model, org graph, episodic log and local FAISS store, but **not** the AST index or the default Chroma
 store — see [SECURITY.md](SECURITY.md) for exactly what is and isn't covered.
@@ -627,13 +667,13 @@ cognirepo migrate-config        # migrate deprecated config keys
 
 # Indexing
 cognirepo index-repo [path]     # AST-index a codebase
-cognirepo summarize             # generate LLM architectural summaries (auto-prompted on init)
+cognirepo summarize             # generate architectural summaries from the AST index (local; auto-prompted on init)
 cognirepo seed --from-git       # seed behaviour weights from git history
 cognirepo verify-index          # verify AST index integrity
 cognirepo coverage              # per-directory symbol counts
 
 # Querying
-cognirepo ask <query>           # route through multi-model orchestrator
+cognirepo ask <query>           # answer from the local index (no model, no API key)
 cognirepo retrieve-memory <q>   # similarity search
 cognirepo search-docs <q>       # full-text search in .md files
 cognirepo log-episode <event>   # append episodic event
@@ -651,7 +691,7 @@ cognirepo status                # live retrieval signal weights + index health
 cognirepo doctor [--fix]        # full health check; --fix auto-repairs common issues
 cognirepo doctor --resources    # processes, store sizes and left-over files (read-only)
 cognirepo benchmark             # run quantitative value benchmarks
-cognirepo install-hooks         # git post-commit hook: reindex changed files after each commit
+cognirepo install-hooks         # git hooks: reindex changed files after a commit, branch switch, pull or rebase
 cognirepo graph restore         # list quarantined graphs and restore the best intact one (dry-run; --apply)
 
 # Organization
@@ -685,7 +725,7 @@ some items below have since landed; each is annotated where that's the case.
   (`_extract_imports_go`/`_resolve_go_import_to_file`). Live-verified against
   `cognirepo_test_repo/advanced/moby`: 4/4 hand-verified callers resolved (100%, vs. the 90%
   target) after both fixes.
-- **`cognirepo ask`** — *done:* multi-model orchestrator (QUICK/STANDARD/COMPLEX/EXPERT tiers) is implemented and wired as a real CLI command (`_cmd_ask_local`, `interface/cli/main.py`). Streaming REPL mode (see Longer-term) is not yet built.
+- **`cognirepo ask`** — *done:* answers from the local index (symbols, call graph, files, graph stats, history, docs); local-only by design, it never calls a model.
 - **Incremental re-index on save** — *done:* the file-watcher daemon (`cognirepo watch`) debounces writes (`config.json` → `indexing.debounce_ms`, default 500ms) and batches indexer/graph saves; `tests/test_watcher_debounce.py` covers this including flush-on-shutdown.
 - **CLAUDE.md mandatory-call relaxation** — benchmark feedback (Moby tests) flagged that forcing `context_pack` before every file read adds latency under memory pressure. A `--fast` mode that skips the tool-first gate for files under 50 lines is not yet implemented.
 
@@ -708,9 +748,24 @@ some items below have since landed; each is annotated where that's the case.
 - **Cross-session memory warm-up** — Ansible benchmark noted episodic/memory retrieval is low-value on fresh sessions. `cognirepo prime` exists but is not run automatically on `init`; will make it opt-in default.
 
 ### Longer-term
-- **`cognirepo ask` streaming REPL** — full interactive session with tier routing, session persistence, and sub-agent delegation.
 - **Similarity edges in knowledge graph** — *done (COGNIREPO-202):* post-index FAISS k-NN pass over already-embedded FUNCTION/CLASS symbol vectors adds a `SIMILAR_TO` edge (cosine ≥ 0.80, max 5/node, cross-file only) between near-duplicate symbols, both directions. Gated via `config.json` → `indexing.similarity_edges` (default on below 20k candidate symbols). Weighted (discounted) into `intelligence/retrieval/hybrid.py::_graph_score`.
 - **VS Code / JetBrains extension** — surface `lookup_symbol`, `context_pack`, and `who_calls` directly in the editor sidebar without requiring an MCP-capable host.
+
+---
+
+## Security — local-only control API
+
+`cognirepo ui` starts a **loopback-only** control API (`/api/v1`) and opens the optional console. The model:
+
+- **Binds `127.0.0.1` only.** A non-loopback `--host` (including `0.0.0.0`) is refused unless you pass `--unsafe-bind`, which prints a loud warning.
+- **Per-session random token** required on every request (constant-time compare), delivered in the URL *fragment* (never sent to a server), swapped for an `httpOnly; SameSite=Strict` cookie, then stripped from the URL.
+- **`Host` and `Origin` are validated** (exact match, no wildcard CORS) — blocks DNS rebinding and cross-site requests.
+- **Brute-force lockout** with exponential backoff on bad tokens.
+- **Start/stop only for an allowlist of services** (`watcher`, `metrics`), requiring the token **and** an explicit `confirm: true`; every attempt is written to a local audit log.
+- **No endpoint reads arbitrary files or runs arbitrary commands**, and the UI process is read-only with respect to your index.
+- **Nothing leaves your machine**: no hosted relay, no telemetry, no remote access. Autostart at login is **opt-in** (default off) and still loopback-only.
+
+Details, endpoint reference and the OpenAPI contract: [docs/UI_API.md](docs/UI_API.md).
 
 ---
 

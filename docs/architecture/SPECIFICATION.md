@@ -65,29 +65,27 @@ embeddings + behaviour)           tracker
          (Fernet encrypted if storage.encrypt: true)
 ```
 
-### Orchestrator path (CLI `ask` / REPL)
+### Local query path (CLI `ask`)
+
+`ask` is local-only by design (#269): CogniRepo supplies context to the AI agent the user already runs and does not
+call a model itself. The model router, adapters and provider commands are deprecated and scheduled for removal.
 
 ```
-cognirepo ask "why is auth slow?"
+cognirepo ask "where is verify_token defined?"
     │
     ▼
-orchestrator/classifier.py      — score query → QUICK / STANDARD / COMPLEX / EXPERT tier
-    │                              errors → .cognirepo/errors/<date>.log (no raw tracebacks)
+orchestrator/classifier.py      — score the query → tier (shown with --verbose)
     ▼
-orchestrator/context_builder.py — hydrate ContextBundle from all 5 sources
-    │  (semantic memories, graph context, AST hits, episodic events, session history)
+orchestrator/context_builder.py — hydrate a ContextBundle from the local stores
     ▼
-orchestrator/router.py          — local resolver (QUICK) or model API call
-    │                              on error: user-friendly message + log to errors/
-    ├── local_adapter.py        — zero-API local resolver (QUICK tier primary)
-    ├── grok_adapter.py         — Grok / xAI  (STANDARD tier primary)
-    ├── gemini_adapter.py       — Gemini       (STANDARD/COMPLEX primary)
-    ├── anthropic_adapter.py    — Claude       (EXPERT primary)
-    └── openai_adapter.py       — OpenAI / Azure / Ollama / LM Studio (fallback)
-    │
+orchestrator/router.py::try_local_resolve — where is / who calls / list files / graph stats /
+    │                              recent history / embedded docs index
     ▼
-orchestrator/session.py         — persist exchange to .cognirepo/sessions/
+answer on stdout (exit 0)   or   "No local answer" + the MCP tools to use on stderr (exit 1)
 ```
+
+The MCP server separately records each agent session's tool calls through `orchestrator/session.py`
+(`.cognirepo/sessions/`, read by `get_session_history`).
 
 ### Init wizard + MCP connector setup
 
@@ -225,13 +223,29 @@ pip install cognirepo[languages]   # Python, JS, TS, Java, C#, Go, Rust, Ruby, C
 The `indexer/language_registry.py` module handles lazy grammar loading and caching.
 `is_supported(path)` returns `True` if the grammar is installed or the file is `.py`.
 
-Full language support details and the roadmap for adding new languages: [LANGUAGES.md](LANGUAGES.md)
+Full language support details and the roadmap for adding new languages: [LANGUAGES.md](../LANGUAGES.md)
 
 ---
 
+## Model discovery
+
+`resolve_model(provider, tier, configured)` (classifier.py) is the single read path. Order: `model_overrides.pin` ->
+a model the user set (anything not in `hardcoded_models()`) -> a fresh cache via `model_discovery.pick_for_tier` ->
+`configured`. Fresh means < 24 h, same tier rules (`rules_hash`) and same API key (fingerprint). Every rung is total:
+any error returns `configured`. `DEFAULT_MODELS_BY_PROVIDER` and `ADAPTER_STANDALONE_DEFAULTS` are never mutated.
+
+## Agent CLIs as backends
+
+Besides API-key providers, `router._ordered_backends()` includes enabled agent CLIs as providers named
+`<agent>-cli` (`claude-cli`, `codex-cli`, `gemini-cli`), served by `model_adapters/cli_adapter.py`. Enablement is
+per repo (`cli_providers` in `config.json`, set by `cognirepo agents enable`); readiness is per user
+(`~/.cognirepo/provider_status.json`). A CLI that fails with an auth error is skipped until `agents probe`
+succeeds. Tier -> model for `claude` uses aliases in `classifier.CLI_TIER_ALIASES`; `codex` and `gemini` use the
+CLI's own default model.
+
 ## Adding a Model Adapter
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the full guide. In brief:
 
 1. Create `orchestrator/model_adapters/<name>_adapter.py`
 2. Implement `call(prompt, system, tools, max_tokens) → ModelResponse` and
@@ -243,11 +257,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
 
 ## Adding a CLI Tool
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In brief:
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the full guide. In brief:
 
 1. Create `tools/<name>.py` — wraps existing `memory/` or `graph/` methods, no direct FAISS calls
 2. Add `@mcp.tool()` decorated function in `server/mcp_server.py`
-3. Run `cognirepo export-spec` to regenerate `server/manifest.json`
+3. Run `python scripts/gen_tool_specs.py` to regenerate `interface/server/manifest.json` (plus `glama.json` and `interface/adapters/`)
 
 ---
 

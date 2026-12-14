@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import time
@@ -24,6 +25,7 @@ import traceback
 logger = logging.getLogger(__name__)
 log = logger  # legacy alias — some handlers reference `log`
 
+from core.config.safe_read import StoreUnreadableError
 from core.config.atomic import atomic_json_dump, atomic_path
 from core.config.logging import setup_logging
 setup_logging()
@@ -35,6 +37,15 @@ from core.config.paths import get_path
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+
+def _stdout_supports_ansi() -> bool:
+    """Return whether stdout should use ANSI terminal sequences."""
+    return (
+        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+        and os.environ.get("TERM", "xterm") != "dumb"
+        and os.environ.get("NO_COLOR") is None
+    )
 
 
 def _flush_and_stop_observer(obs) -> None:
@@ -108,6 +119,12 @@ def _log_error_to_file(exc: Exception, context: str = "") -> str:
 
 # ── command implementations (direct) ─────────────────────────────────────────
 
+def _exit_store_unreadable(exc: StoreUnreadableError) -> None:
+    """One-line error and exit 1 for a store that cannot be read; nothing was written."""
+    print(f"cognirepo: nothing was written. {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
 def _direct_store(text, source, global_scope=False):
     """Call store_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
@@ -146,6 +163,16 @@ def _direct_search(query):
     """Call search_docs tool directly."""
     from intelligence.retrieval.docs_search import search_docs  # pylint: disable=import-outside-toplevel
     return search_docs(query)
+
+
+def _behaviour_tracking_on() -> bool:
+    """The repo's opt-in that gates every user-profile tool (mirrors mcp_server._behaviour_enabled)."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    try:
+        with open(os.path.join(get_cognirepo_dir(), "config.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("behaviour_tracking", False))
+    except Exception:  # pylint: disable=broad-except
+        return False
 
 
 def _cmd_verify_index(verbose: bool = False) -> int:
@@ -297,6 +324,126 @@ def _cmd_graph_restore(apply: bool = False, force: bool = False) -> int:
     if journal_file_exists():
         print("  Note: graph.journal exists and will be replayed on top of the restored graph.")
     return 0
+
+
+def _graph_ctx() -> tuple[str, str]:
+    from core.config.paths import get_cognirepo_dir, get_path  # pylint: disable=import-outside-toplevel
+    return os.path.dirname(os.path.abspath(get_path(""))), str(get_cognirepo_dir())
+
+
+def _cmd_graph_backend(as_json: bool = False) -> int:
+    """Show the graph backend in force, what each file holds and which backend to prefer (read-only)."""
+    from interface.ui import graph_backend as ui_gb  # pylint: disable=import-outside-toplevel
+    repo_root, store = _graph_ctx()
+    st = ui_gb.state(repo_root, store)
+    if as_json:
+        print(json.dumps(st))
+        return 0
+    rec = st["recommendation"]
+    print(f"Graph backend in use: {st['active']}" + (f"  (configured: {st['configured']})" if st["configured"] != st["active"] else ""))
+    if st["note"]:
+        print(f"  note: {st['note']}")
+    if st["env_override"]:
+        print(f"  COGNIREPO_GRAPH_BACKEND={st['env_override']} is set in this environment and overrides the config file")
+    for name in ("networkx", "sqlite"):
+        f = st["files"][name]
+        size = f"{f['bytes'] / 1e6:.1f} MB" if f["exists"] else "-"
+        print(f"  {name:9} {'present' if f['exists'] else 'absent':8} {size}")
+    if st["nodes"] is not None:
+        print(f"  graph: {st['nodes']:,} nodes, {st['edges']:,} edges · {st['sessions']} cognirepo process(es) attached")
+    print(f"Recommendation: {rec['use']} ({rec['confidence']})")
+    for reason in rec["reasons"]:
+        print(f"  - {reason}")
+    if st["stale_note"]:
+        print(f"WARNING: {st['stale_note']}")
+    other = st["switch_to"]
+    if st["can_toggle"]:
+        print(f"Switch: cognirepo graph migrate --to {other}" + ("" if st["switch_needs_migration"] else "   (the other store is up to date)"))
+    else:
+        print(f"Switching is blocked: {st['toggle_blocker']}")
+    return 0
+
+
+def _cmd_graph_migrate(to: str, dry_run: bool = False, replace: bool = False, stop_watcher: bool = False,
+                       as_json: bool = False) -> int:
+    """Copy the graph to the other backend, verify it, switch the setting. Exit: 0 ok, 75 busy, 2 refused, 1 failed."""
+    from data.graph import migrate as mg  # pylint: disable=import-outside-toplevel
+    repo_root, _store = _graph_ctx()
+
+    def out(obj: dict) -> None:
+        if as_json:
+            print(json.dumps(obj), flush=True)
+        else:
+            phase = obj.get("phase")
+            if phase:
+                print(f"  {phase}" + (f" {obj['done']:,}/{obj['total']:,}" if obj.get("total") else ""), flush=True)
+
+    def fail(code: str, message: str, rc: int = 2) -> int:
+        out({"result": "error", "code": code, "message": message})
+        if not as_json:
+            print(f"graph migrate: {message} [{code}]", file=sys.stderr)
+        return rc
+
+    try:
+        info = mg.plan(to)
+    except mg.MigrationError as exc:
+        return fail(exc.code, exc.message)
+    if dry_run:
+        if as_json:
+            out({"result": "plan", **info})
+        else:
+            print(f"Would move the graph {info['from']} -> {info['to']}"
+                  + (f": {info['nodes']:,} nodes, {info['edges']:,} edges" if info["nodes"] is not None else ""))
+            if info["ram_mb"]:
+                print(f"  memory needed during the copy: about {info['ram_mb']:,} MB")
+            if info["moves_aside"]:
+                print(f"  would set aside (needs --replace): {', '.join(info['moves_aside'])}")
+            if info["blockers"]:
+                print(f"  blocked: {', '.join(info['blockers'])}")
+            print("  nothing was changed")
+        return 2 if info["blockers"] else 0
+
+    from interface.cli import daemon as cli_daemon  # pylint: disable=import-outside-toplevel
+    watcher = cli_daemon.is_watcher_running_for_path(repo_root)
+    if watcher and watcher.get("kind") == "embedded":
+        watcher = None          # lives inside an agent's server; it follows the switch itself on its next batch
+    if watcher and watcher.get("pid") == os.getpid():
+        watcher = None          # never mistake this process for the watcher
+    if watcher:
+        if not stop_watcher:
+            return fail("watcher_running", "a background watcher is running for this repo; re-run with "
+                        "--stop-watcher (it is restarted afterwards) or stop it first")
+        if cli_daemon.stop_watcher_and_wait(str(watcher["pid"])) not in ("stopped", "killed", "not_found"):
+            return fail("watcher_not_stopped", "the background watcher would not stop; nothing was changed", 1)
+    try:
+        summary = mg.migrate(to, replace=replace, progress=out)
+    except mg.MigrationError as exc:
+        _restart_watcher(repo_root, watcher)
+        return fail(exc.code, exc.message, 75 if exc.code == "busy" else 2 if exc.code in (
+            "target_exists", "encryption_on", "no_source", "bad_target") else 1)
+    except Exception as exc:  # pylint: disable=broad-except
+        _restart_watcher(repo_root, watcher)
+        return fail("migrate_failed", f"{type(exc).__name__}: {str(exc)[:300]}", 1)
+    _restart_watcher(repo_root, watcher)
+    out({"result": "ok", "summary": summary})
+    if not as_json:
+        print(f"Moved {summary['nodes']:,} nodes / {summary['edges']:,} edges to {to} in {summary['seconds']}s; "
+              f"setting switched. Previous files are kept: {', '.join(summary['kept']) or 'the source was not modified'}.")
+        if summary.get("env_override"):
+            print(f"  note: COGNIREPO_GRAPH_BACKEND={summary['env_override']} is set here and still overrides the config")
+    return 0
+
+
+def _restart_watcher(repo_root: str, was_running: dict | None) -> None:
+    """Start the background watcher again if migrate had stopped one (best effort)."""
+    if not was_running:
+        return
+    import subprocess  # pylint: disable=import-outside-toplevel
+    try:
+        subprocess.run([sys.executable, "-m", "interface.cli.main", "watch", "--path", repo_root, "--ensure-running"],  # nosec B603
+                       cwd=repo_root, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _cmd_graph_prune_quarantine(days: float, apply: bool = False) -> int:
@@ -603,11 +750,28 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         _kg = KnowledgeGraph()
-        _nodes = _kg.G.number_of_nodes()
-        _edges = _kg.G.number_of_edges()
-        _ok(f"Knowledge graph — {_nodes:,} nodes · {_edges:,} edges")
+        _nodes = _kg.node_count()
+        _edges = _kg.edge_count()
+        from data.graph import backend as _gb  # pylint: disable=import-outside-toplevel
+        _res = _gb.resolve()
+        _how = ""
+        if _res.backend == _gb.SQLITE:
+            _sq = get_path("graph/graph.sqlite")
+            _how = f" [sqlite, {(os.path.getsize(_sq) if os.path.exists(_sq) else 0) / 1e6:.1f} MB]"
+        _ok(f"Knowledge graph — {_nodes:,} nodes · {_edges:,} edges{_how}")
+        if _res.note:
+            _warn(f"Graph backend — {_res.requested!r} requested but {_res.backend!r} in use: {_res.note}",
+                  "Set storage.encrypt to false to use the SQLite graph, or leave it as is")
+        _stale = _gb.switch_note()
+        if _stale:
+            _warn(f"Graph backend — {_stale}")
+        if _res.backend == _gb.NETWORKX and not _res.note and isinstance(_nodes, int):
+            _rec = _gb.recommend(_nodes, 0, False)
+            if _rec.use == _gb.SQLITE:
+                _ok(f"Graph backend — {_nodes:,} nodes: the SQLite backend would use far less memory per process. "
+                    "See `cognirepo graph backend` (or the console's Controls page)")
         if verbose:
-            _gpath = get_path("graph/graph.pkl")
+            _gpath = get_path("graph/graph.sqlite" if _res.backend == _gb.SQLITE else "graph/graph.pkl")
             print(f"       {os.path.abspath(_gpath)}")
 
         # ── Check 3a: Knowledge graph integrity (COGNIREPO-201) ────────────────
@@ -641,13 +805,11 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
                     " Queries will return empty results.",
-                    "Run: cognirepo index-repo . (check language support with --verbose)",
+                    "Run: cognirepo index-repo .; then run cognirepo doctor --verbose for details",
                 )
-                issues += 1
             elif _sym_count == 0:
                 _warn("FAISS (AST indexing) — file exists but contains no symbols.",
                       "Run: cognirepo index-repo .")
-                issues += 1
             else:
                 _ok(f"FAISS (AST indexing) — {_sym_count:,} symbols across {len(_ast_files)} files")
             if verbose:
@@ -709,6 +871,24 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     except Exception as exc:  # pylint: disable=broad-except
         if verbose:
             print(f"  ○  Index manifest — skipped ({exc})")
+
+    # ── Check 4b: optional per-user daemon (#116) ─────────────────────────────
+    try:
+        from interface.daemon import client as _dc, paths as _dp
+        if _dp.setting("enabled") and not _dp.SUPPORTED:
+            _warn("Daemon — daemon.enabled is set but this platform has no Unix sockets; serving in-process")
+        elif _dp.enabled() or _dc.status() is not None:
+            _dst = _dc.status()
+            if _dst is None:
+                _ok("Daemon — enabled · not running yet (the first `cognirepo serve` starts it)")
+            else:
+                _ok(f"Daemon — cognirepod {_dst['version']} · pid {_dst['pid']} · {len(_dst['workers'])} repo worker(s)")
+                if _dst["version"] != _ver:
+                    _warn(f"Daemon — running {_dst['version']} but this CLI is {_ver}",
+                          "Run: cognirepo daemon restart")
+    except Exception as exc:  # pylint: disable=broad-except
+        if verbose:
+            print(f"  ○  Daemon — skipped ({exc})")
 
     # ── Check 4c: Working-tree staleness (uncommitted edits) ─────────────────
     # Shares _check_working_tree_dirty with `verify-index` (COGNIREPO-D11) so
@@ -793,31 +973,28 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _missing_langs.append((_lang_name, _pkg_hints.get(_ext, "")))
 
         _ok(f"Language support — indexable: {', '.join(_supported_langs)}")
-        for _mlang, _mpkg in _missing_langs:
-            _fail(
-                f"Language support — {_mlang}: grammar not installed",
-                f"Run: pip install {_mpkg}" if _mpkg else "",
+        # A missing grammar is only a problem when this repo has files in that language: a
+        # Python-only project needs none of them, so it must not be warned about all eleven.
+        _ext_by_lang = dict(_lang_checks)
+        _repo_exts = _doctor_repo_extensions(os.getcwd()) if _missing_langs else set()
+        _needed = [(n, p) for n, p in _missing_langs if _ext_by_lang[n] in _repo_exts]
+        _unneeded = [n for n, _p in _missing_langs if _ext_by_lang[n] not in _repo_exts]
+        if _needed:
+            _warn(
+                "Language support — grammar not installed for "
+                + ", ".join(n for n, _p in _needed)
+                + " (files of these languages in this repo are not indexed)",
+                "Run: pip install 'cognirepo[languages]'  (or only: pip install "
+                + " ".join(p for _n, p in _needed if p) + ")",
             )
-            # optional grammars are warnings, not hard failures
+        if _unneeded and verbose:
+            print(f"  \u25cb  Language support — no grammar for {', '.join(_unneeded)} "
+                  "(no such files in this repo)")
     except Exception as exc:  # pylint: disable=broad-except
         _ok(f"Language support — Python (built-in) [{exc}]")
 
-    # ── Check 7: API keys ─────────────────────────────────────────────────────
-    _providers = {
-        "ANTHROPIC_API_KEY": "Anthropic",
-        "GEMINI_API_KEY": "Gemini",
-        "GOOGLE_API_KEY": "Gemini (alt)",
-        "OPENAI_API_KEY": "OpenAI",
-        "GROK_API_KEY": "Grok",
-    }
-    _found = [name for var, name in _providers.items() if os.environ.get(var)]
-    if _found:
-        _ok(f"Model API keys — {', '.join(_found)}")
-    else:
-        _warn(
-            "Model API keys — none configured (cognirepo ask will not work)",
-            "Optional: set ANTHROPIC_API_KEY · GEMINI_API_KEY · OPENAI_API_KEY · GROK_API_KEY",
-        )
+    # Model API keys, agent CLIs and cached model lists are not checked: nothing calls a model (#269), so a missing
+    # key is not a problem and must not turn a healthy install into a warning.
 
     # ── Check 8: Daemon heartbeat ─────────────────────────────────────────────
     try:
@@ -903,7 +1080,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             if _polluted:
                 _warn(
                     f"Index pollution — {len(_polluted)} venv/node_modules path(s) in AST index",
-                    "Run: cognirepo index-repo . --force-reindex to rebuild clean",
+                    "Run: rm -rf .cognirepo/index/ && cognirepo index-repo .",
                 )
             else:
                 _ok("Index pollution — none (no venv/node_modules paths)")
@@ -950,6 +1127,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             "get_user_profile", "record_error", "get_error_patterns",
             "record_user_preference", "supersede_learning", "get_agent_bootstrap",
             "find_symbol_path", "get_service_endpoints",
+            "generate_insights", "check_precedent",
         ]
         _registered = getattr(_mcp_mod, "_REGISTERED_TOOLS", None)
         if _registered is not None:
@@ -960,7 +1138,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                     f"{', '.join(_missing_tools)}",
                 )
             else:
-                _ok(f"MCP tools — all {len(_required_tools)} tools registered")
+                _ok(f"MCP tools — all {len(_registered)} tools registered")
         else:
             _ok("MCP tools — server module importable (tool list not exposed)")
     except Exception as exc:  # pylint: disable=broad-except
@@ -976,7 +1154,6 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             "summaries.json missing — architecture_overview / prime_session will return empty. "
             "Run: cognirepo index-repo ."
         )
-        issues += 1
 
     # ── Check 16: behaviour hook script exists at expected path ─────────────
     _bh_path_ok = False
@@ -1124,7 +1301,9 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     # can be restored, which are merely locked, and which are really corrupt.
     try:
         from data.graph import quarantine as _gq  # pylint: disable=import-outside-toplevel
-        _items = _gq.list_quarantined()
+        from data.graph import backend as _gb2  # pylint: disable=import-outside-toplevel
+        # graph.pkl quarantines concern the pickle backend only; the SQLite graph has its own .corrupt-* handling
+        _items = _gq.list_quarantined() if _gb2.resolve().backend == _gb2.NETWORKX else []
         if _items:
             _rec = [q for q in _items if q.status == "recoverable"]
             _locked = [q for q in _items if q.status == "locked"]
@@ -1168,6 +1347,21 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     except Exception as _exc:  # pylint: disable=broad-except
         logger.debug("doctor: graph quarantine check failed: %s", _exc)
 
+    # ── Deleted files hidden but never purged (COGNIREPO-169) ─────────────────
+    try:
+        from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
+        _stuck = _tomb.expired(grace=max(_tomb.grace_secs() * 5, 300))
+        if _stuck:
+            _warn(
+                f"Index — {len(_stuck)} deleted file(s) are hidden but were never purged "
+                f"({', '.join(_stuck[:3])}); the purge runs on the next hook, watcher flush or index-repo",
+                "Run: cognirepo index-repo --changed-only",
+            )
+        elif verbose:
+            _ok("Index — no deleted files awaiting purge")
+    except Exception as _exc:  # pylint: disable=broad-except
+        logger.debug("doctor: tombstone check failed: %s", _exc)
+
     # ── Check 22: encryption enabled but keyring/cryptography missing ────────
     # Hooks and MCP servers may run under a different interpreter (e.g. a pipx
     # venv) than the one that wrote the encrypted store. Without these two
@@ -1191,6 +1385,14 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 issues += 1
             elif verbose:
                 _ok("Encryption — keyring + cryptography available")
+            from core.security.coverage import unencrypted_stores  # pylint: disable=import-outside-toplevel
+            _gaps = sorted(unencrypted_stores())
+            _warn(
+                f"Encryption does not cover {len(_gaps)} stores: " + ", ".join(_gaps[:4])
+                + (", …" if len(_gaps) > 4 else ""),
+                "The default Chroma memory store is among them — use disk encryption for it. "
+                "Full table: SECURITY.md#encryption-at-rest",
+            )
     except Exception as _exc:  # pylint: disable=broad-except
         logger.debug("doctor: encryption deps check failed: %s", _exc)
 
@@ -1261,13 +1463,22 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 )
         _git_dir = _find_git_dir()
         if _git_dir is not None:
-            _hook_path = _git_dir / "hooks" / "post-commit"
-            if _hook_path.exists() and _hs.hook_is_outdated(
-                    _hook_path.read_text(encoding="utf-8", errors="replace"),
-                    _hook_block(), _HOOK_SENTINEL_START):
+            for _ev in _HOOK_EVENTS:
+                _hook_path = _git_dir / "hooks" / _ev
+                if _hook_path.exists() and _hs.hook_is_outdated(
+                        _hook_path.read_text(encoding="utf-8", errors="replace"),
+                        _hook_block(_ev), _HOOK_SENTINEL_START):
+                    _warn(
+                        f"{_ev} hook — the installed block is outdated (older ones discarded "
+                        "errors or missed newer languages)",
+                        "Run: cognirepo install-hooks",
+                    )
+            _missing = [e for e in _HOOK_EVENTS
+                        if not (_git_dir / "hooks" / e).exists()]
+            if (_git_dir / "hooks" / "post-commit").exists() and _missing:
                 _warn(
-                    "Post-commit hook — the installed block is outdated (older ones discarded "
-                    "errors or missed newer languages)",
+                    f"Git hooks — not installed: {', '.join(_missing)} (the index goes stale after "
+                    "a branch switch, pull or rebase)",
                     "Run: cognirepo install-hooks",
                 )
     except Exception as _exc:  # pylint: disable=broad-except
@@ -1347,8 +1558,16 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             print(f"  ○  {_tool_name} — not configured (run: cognirepo init)")
 
     if not _any_tool_configured:
-        _fail("AI tools — no MCP configs found", "Run: cognirepo init (select your AI tools)")
-        issues += 1
+        # Informational only: CogniRepo is fully usable from the CLI without an agent, and a
+        # missing config is not a fault in the install (#305 follow-up).
+        _results.append({
+            "status": "info",
+            "message": "AI tools — no agent MCP config in this repo",
+            "hint": "Optional: run cognirepo init and select your AI tools to wire one up",
+        })
+        if not as_json:
+            print("  \u25cb  AI tools \u2014 no agent MCP config in this repo "
+                  "(optional; run: cognirepo init to add one)")
 
     # ── Optional verbose extras ───────────────────────────────────────────────
     if verbose:
@@ -1369,12 +1588,16 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         try:
             from interface.cli.release_check import run_release_checks  # pylint: disable=import-outside-toplevel
             _rc_violations = run_release_checks()
-            if not _rc_violations:
+
+            if _rc_violations is None:
+                print("  ○  Docs — not applicable (run from a CogniRepo source checkout)")
+            elif not _rc_violations:
                 _ok("Docs — no legacy version refs or old tier names found")
             else:
                 for _v in _rc_violations:
                     _fail(f"Release: {_v}")
                 issues += len(_rc_violations)
+
         except Exception as _exc:  # pylint: disable=broad-except
             _fail(f"Release check failed to run: {_exc}")
             issues += 1
@@ -1399,6 +1622,26 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     return 0
 
 
+def _doctor_repo_extensions(root: str, limit: int = 50000) -> "set[str]":
+    """File extensions present in the repo at *root* (lower-case, with the dot).
+
+    Tracked files from git when available (same source the indexer uses), else a bounded walk that
+    prunes the usual dependency/VCS directories. Used by ``doctor`` to warn only about grammars the
+    repo actually needs.
+    """
+    from intelligence.indexer.ast_indexer import _git_tracked_files  # pylint: disable=import-outside-toplevel
+    paths = _git_tracked_files(root)
+    if paths is None:
+        paths = set()
+        _prune = {".git", ".cognirepo", "node_modules", "venv", ".venv", "__pycache__", "dist", "build"}
+        for _dp, _dn, _fn in os.walk(root):
+            _dn[:] = [d for d in _dn if d not in _prune]
+            paths.update(_fn)
+            if len(paths) >= limit:
+                break
+    return {os.path.splitext(p)[1].lower() for p in paths if os.path.splitext(p)[1]}
+
+
 def _cmd_status() -> None:
     """
     Show live retrieval signal weights, warm-up progress, and index age.
@@ -1415,8 +1658,8 @@ def _cmd_status() -> None:
         kg = KnowledgeGraph()
         bt = BehaviourTracker(kg, store_fn=store_memory)
 
-        g_nodes = kg.G.number_of_nodes()
-        g_edges = kg.G.number_of_edges()
+        g_nodes = kg.node_count()
+        g_edges = kg.edge_count()
         b_count = len(bt.data.get("symbol_weights", {}))
 
         # Index age
@@ -1536,7 +1779,7 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
 
     Polls .cognirepo/bg_tasks/*.json (active background tasks) and
     index/pending_tier2.json (tier-2 queue) every `interval` seconds,
-    rendering an ANSI-refreshed display.  Ctrl-C exits cleanly.
+    refreshing the display in an ANSI-capable terminal. Ctrl-C exits cleanly.
     """
     import time  # pylint: disable=import-outside-toplevel
     from pathlib import Path  # pylint: disable=import-outside-toplevel
@@ -1550,13 +1793,18 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         print(f"  index-progress: could not resolve .cognirepo paths — {exc}")
         return
 
-    _CLEAR = "\033[2J\033[H"  # clear screen + cursor home
-    _BOLD  = "\033[1m"
-    _RST   = "\033[0m"
-    _GRN   = "\033[32m"
-    _YLW   = "\033[33m"
-    _CYN   = "\033[36m"
-    _DIM   = "\033[2m"
+    use_ansi = _stdout_supports_ansi()
+
+    def ansi(sequence: str) -> str:
+        return sequence if use_ansi else ""
+
+    _CLEAR = ansi("\033[2J\033[H")  # clear screen + cursor home
+    _BOLD  = ansi("\033[1m")
+    _RST   = ansi("\033[0m")
+    _GRN   = ansi("\033[32m")
+    _YLW   = ansi("\033[33m")
+    _CYN   = ansi("\033[36m")
+    _DIM   = ansi("\033[2m")
 
     def _bar(pct: float, width: int = 30) -> str:
         filled = int(pct / 100 * width)
@@ -1670,18 +1918,12 @@ def _cmd_index_progress(interval: float = 1.0, once: bool = False) -> None:
         lines.append("")
         return "\n".join(lines), any_active
 
-    first = True
     try:
         while True:
             rendered, any_active = _render()
-            if first:
-                print(_CLEAR, end="")
-                first = False
-            else:
-                print(_CLEAR, end="")
-            print(rendered)
+            print(_CLEAR + rendered)
 
-            if once or (not any_active and not first):
+            if once or not any_active:
                 if not any_active:
                     print("  All indexing complete.\n")
                 break
@@ -1703,8 +1945,17 @@ def _cmd_setup(no_index: bool = False, targets: list | None = None) -> None:
 
     # ── 1. Run wizard (loops until confirmed) ────────────────────────────────
     wizard_cfg: dict | None = None
-    while wizard_cfg is None:
-        wizard_cfg = run_wizard()
+    try:
+        while wizard_cfg is None:
+            wizard_cfg = run_wizard()
+    except KeyboardInterrupt:
+        # Ctrl-C is a cancel, not an answer (#276). The wizard only asks: init_project() below is what writes,
+        # so nothing in this repo has been touched yet.
+        print("\n  Setup cancelled. Nothing was changed in this repo.")
+        sys.exit(130)
+
+    if targets is not None:
+        wizard_cfg["mcp_targets"] = targets
 
     child_repos       = wizard_cfg.pop("child_repos", [])
     rejected_repos    = wizard_cfg.pop("rejected_repos", [])
@@ -1719,16 +1970,16 @@ def _cmd_setup(no_index: bool = False, targets: list | None = None) -> None:
             project_name=wizard_cfg.get("project_name", os.path.basename(parent_path)),
             org=wizard_cfg.get("org"),
             project=wizard_cfg.get("project"),
-            encrypt=wizard_cfg.get("encrypt", False),
-            vector_backend="chroma",
+            encrypt=wizard_cfg.get("encrypt"),  # None = not asked, so a re-run keeps the saved value (#280)
+            # vector_backend is not asked either: a new repo gets chroma, an existing one keeps its own
             mcp_targets=wizard_cfg.get("mcp_targets", []),
-            autosave_context=wizard_cfg.get("autosave_context", True),
-            behaviour_tracking=wizard_cfg.get("behaviour_tracking", False),
+            autosave_context=wizard_cfg.get("autosave_context"),
+            behaviour_tracking=wizard_cfg.get("behaviour_tracking"),
             tier=wizard_cfg.get("tier"),
         )
     except KeyboardInterrupt:
         print("\n  Setup cancelled.")
-        return
+        sys.exit(130)
     except Exception as exc:  # pylint: disable=broad-except
         print(f"  ✗ init failed: {exc}")
         sys.exit(1)
@@ -1889,7 +2140,7 @@ def _cmd_setup(no_index: bool = False, targets: list | None = None) -> None:
                 print("     Run manually: cognirepo prime")
 
         print()
-        print("  Tip: run `cognirepo summarize` (requires an API key) to generate")
+        print("  Tip: run `cognirepo summarize` (local, no API key) to generate")
         print("       detailed architecture summaries for architecture_overview.")
         print("─" * 60 + "\n")
 
@@ -2032,19 +2283,21 @@ fall back to grep / file read directly.
 
 def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
     """
-    Answer a natural-language query entirely from the local index — no API key required.
+    Answer a natural-language query entirely from the local index. ``ask`` is local-only by design (#269):
+    CogniRepo supplies context to the AI agent you already use, it does not call a model itself, so there is no
+    API key, provider or agent CLI to configure.
 
-    Uses the QUICK-tier local resolver: symbol lookup, call graph, file listing,
-    graph stats, recent history, and docs FAISS search. If the query needs richer
-    analysis (STANDARD/COMPLEX tier), prints a helpful suggestion to use the MCP
-    tools from Claude Code instead of silently failing.
+    Uses the QUICK-tier local resolver: symbol lookup, call graph, file listing, graph stats, recent history, and
+    docs FAISS search. A question it cannot answer prints a pointer to the MCP tools on stderr and exits 1, so a
+    script or an agent can tell "answered" from "no local answer" (it used to exit 0 either way, #275). A missing
+    question is a usage error (exit 2).
     """
     if not query:
-        print("Usage: cognirepo ask <question>")
-        print("Example: cognirepo ask 'where is context_pack?'")
-        print("         cognirepo ask 'who calls hybrid_retrieve'")
-        print("         cognirepo ask 'list files'")
-        return
+        print("Usage: cognirepo ask <question>\n"
+              "Example: cognirepo ask 'where is context_pack?'\n"
+              "         cognirepo ask 'who calls hybrid_retrieve'\n"
+              "         cognirepo ask 'list files'", file=sys.stderr)
+        sys.exit(2)
 
     try:
         from intelligence.orchestrator.classifier import classify  # pylint: disable=import-outside-toplevel
@@ -2055,15 +2308,15 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         from interface.tools.context_pack import context_pack  # pylint: disable=import-outside-toplevel
         result = context_pack(query, max_tokens=1000, include_episodic=False)
         if result.get("status") in ("no_confident_match", "index_empty"):
-            print(f"No local match found. Run `cognirepo index-repo .` first.")
-        else:
-            for s in result.get("sections", []):
-                print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
+            print("No local match found. Run `cognirepo index-repo .` first.", file=sys.stderr)
+            sys.exit(1)
+        for s in result.get("sections", []):
+            print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
         return
 
     clf = classify(query)
     if verbose:
-        print(f"  tier={clf.tier}  score={clf.score:.1f}  model={clf.model}")
+        print(f"  tier={clf.tier}  score={clf.score:.1f}")
 
     # Build a minimal context bundle (no episode retrieval — local only)
     try:
@@ -2081,17 +2334,17 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         print(answer)
         return
 
-    # Local resolver has no confident answer — guide user to MCP tools
+    # The local resolver has no confident answer: say so on stderr, exit 1, and point at the MCP tools
     print(
-        f"This query needs deeper analysis (tier: {clf.tier}) that goes beyond the local index.\n"
-        "\nFor rich answers, use CogniRepo MCP tools from your AI agent:\n"
-        "  • Claude Code / Cursor: the MCP tools answer this automatically\n"
-        "  • context_pack(\"" + query[:60] + "\")  — retrieves relevant code\n"
+        f"No local answer (tier: {clf.tier}). `cognirepo ask` answers from the local index only and never calls "
+        "a model.\n"
+        "\nYour AI agent can answer this with the CogniRepo MCP tools:\n"
+        "  • context_pack(\"" + query[:60] + "\")  — retrieves the relevant code\n"
         "  • episodic_search(\"" + query[:40] + "\")  — searches past decisions\n"
-        "\nOr install model providers and set an API key:\n"
-        "  pip install 'cognirepo[providers]'\n"
-        "  export ANTHROPIC_API_KEY=sk-..."
+        "  • lookup_symbol(\"name\") / who_calls(\"name\")  — exact lookups",
+        file=sys.stderr,
     )
+    sys.exit(1)
 
 
 def _cmd_insights(since: str = "90d") -> None:
@@ -2108,6 +2361,25 @@ def _cmd_insights(since: str = "90d") -> None:
     print(f"Insights report written: {result['path']}")
     print(f"  sections: {', '.join(result['sections'])}")
     print(f"  updated: {result['updated_at']}")
+
+
+def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
+    """Verified in-place (de)encryption of learnings + project memory. Exit 1 on any failure."""
+    from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
+    from core.security.migrate import migrate  # pylint: disable=import-outside-toplevel
+    enabled = get_storage_config()[0]
+    if not decrypt and not enabled:
+        print("storage.encrypt is off in .cognirepo/config.json — turn it on first, otherwise the "
+              "next save would write these stores back as plaintext.")
+        return 1
+    if decrypt and enabled:
+        print("note: storage.encrypt is still on, so the next save will re-encrypt these stores.")
+    results = migrate(decrypt=decrypt, dry_run=dry_run)
+    for r in results:
+        print(f"  {r.action:<10} {r.path}" + (f"  ({r.detail})" if r.detail else ""))
+    if not results:
+        print("  nothing to migrate")
+    return 1 if any(r.action in ("failed", "skipped") for r in results) else 0
 
 
 def _cmd_prime(as_json: bool = False) -> None:
@@ -2263,7 +2535,7 @@ def _print_ready_summary(summary: dict | None = None) -> None:
     print("    cognirepo doctor          — check system health")
     print("    cognirepo index-repo .    — (re)index this repo for best query quality")
     print("    cognirepo prime           — session bootstrap: architecture + hot symbols")
-    print("    cognirepo summarize       — generate architecture summaries (needs API key)")
+    print("    cognirepo summarize       — generate architecture summaries (local, no API key)")
     print("    cognirepo retrieve-memory — search your stored context")
     print("    cognirepo store-memory    — save a new insight")
     print("─" * 60 + "\n")
@@ -2273,7 +2545,7 @@ def _maybe_tip_index_repo() -> None:
     """Print an index-repo tip when the graph is empty (cold-start hint)."""
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
-        if KnowledgeGraph().G.number_of_nodes() == 0:
+        if KnowledgeGraph().node_count() == 0:
             print("Tip: run 'cognirepo index-repo .' to enable graph-based retrieval.")
     except Exception:  # pylint: disable=broad-except
         pass
@@ -2316,6 +2588,45 @@ def _require_complete_base_graph(kg, indexer, mode: str) -> None:
     sys.exit(2)
 
 
+def _enter_index_target(args) -> "str | None":
+    """Run ``index-repo <path>`` as if it had been started inside ``<path>``.
+
+    The store and every relative path are resolved from the current directory, so indexing another
+    path from here would replace this repo's index with that one's. Returns the directory entered,
+    or None when ``<path>`` is the current directory.
+    """
+    target = os.path.abspath(args.path)
+    if not os.path.isdir(target):
+        print(f"Error: index-repo: not a directory: {args.path}", file=sys.stderr)
+        _remove_lock_file(args.remove_lock)
+        sys.exit(1)
+    if os.path.samefile(target, os.getcwd()):
+        return None
+    # Paths given relative to the caller's directory must keep pointing at the same place.
+    if args.remove_lock:
+        args.remove_lock = os.path.abspath(args.remove_lock)
+    if os.environ.get("COGNIREPO_DIR"):
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
+    os.chdir(target)
+    args.path = "."
+    return target
+
+
+def _enter_watch_target(args) -> "str | None":
+    """Run ``watch`` as if it had been started inside the requested repo."""
+    target = os.path.abspath(args.path)
+    if not os.path.isdir(target):
+        print(f"Error: watch: not a directory: {args.path}", file=sys.stderr)
+        sys.exit(1)
+    if os.path.samefile(target, os.getcwd()):
+        return None
+    if os.environ.get("COGNIREPO_DIR"):
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
+    os.chdir(target)
+    args.path = "."
+    return target
+
+
 def _remove_lock_file(path: "str | None") -> None:
     """Best-effort removal of the ``--remove-lock`` sentinel file."""
     if path and os.path.exists(path):
@@ -2323,6 +2634,25 @@ def _remove_lock_file(path: "str | None") -> None:
             os.remove(path)
         except OSError:
             pass
+
+
+class _ProgressFile:
+    """Best-effort ``{"done", "total"}`` for ``cognirepo ui``'s index service. Inert unless
+    ``COGNIREPO_PROGRESS_FILE`` names a file; a write failure never affects the run."""
+
+    def __init__(self, path: "str | None", total: int) -> None:
+        self.path, self.total, self._last = path, total, 0.0
+        self.tick(0, force=True)
+
+    def tick(self, done: int, force: bool = False) -> None:
+        if not self.path or (not force and time.monotonic() - self._last < 0.25):
+            return
+        self._last = time.monotonic()
+        try:
+            from core.config.atomic import atomic_json_dump  # pylint: disable=import-outside-toplevel
+            atomic_json_dump(self.path, {"done": done, "total": self.total}, fsync=False)
+        except Exception:  # pylint: disable=broad-except
+            self.path = None
 
 
 def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
@@ -2338,7 +2668,9 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
          ``indexer.save()`` below writes the full index, not just these files);
       2. ``indexer.save()`` — AST index + FAISS + manifest under ``store_lock``;
       3. ``kg.save()``.
-    Returns the number of files indexed.
+    Returns ``(indexed, failed)``: the number of files indexed, and ``(path, reason)`` for each file whose
+    indexing raised. A failure never aborts the batch (the rest is still saved), but it is no longer
+    silent: the callers report it and exit non-zero.
     """
     from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
@@ -2348,17 +2680,35 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     # Without this index_file() embeds inline and loads the model on every run.
     indexer._embed_enabled = embed  # pylint: disable=protected-access
     indexed = 0
+    failed: list[tuple[str, str]] = []
     touched: set[str] = set()
-    for rel in files:
+    # A listed path that is gone from disk is a deletion (COGNIREPO-169): hide it at once,
+    # purge it once the grace window passes (a delete+create "atomic save" never gets purged).
+    deleted = [r for r in files if not os.path.exists(os.path.abspath(r))]
+    files = [r for r in files if r not in deleted]
+    from intelligence.indexer import tombstones  # pylint: disable=import-outside-toplevel
+    tombstones.mark(r for r in deleted if r in indexer.index_data.get("files", {}))
+    progress = _ProgressFile(os.environ.get("COGNIREPO_PROGRESS_FILE"), len(files))   # set by the UI only (#211)
+    for done, rel in enumerate(files):
+        progress.tick(done)
         old = indexer.index_data.get("files", {}).get(rel, {}).get("symbols", [])
         touched |= {s["name"] for s in old}
         try:
             record = indexer.index_file(rel, os.path.abspath(rel))
         except Exception as exc:  # pylint: disable=broad-except
-            log.debug("index-repo %s: skip %s: %s", mode, rel, exc)
+            log.warning("index-repo %s: could not index %s: %s", mode, rel, exc)
+            failed.append((rel, f"{type(exc).__name__}: {str(exc)[:120]}"))
             continue
         touched |= {s["name"] for s in (record or {}).get("symbols", [])}
         indexed += 1
+    progress.tick(len(files), force=True)
+    purged = indexer.purge_tombstones(root=os.getcwd())   # tombstones past the grace window
+    touched |= purged
+    if purged:
+        try:
+            indexer.compact_if_dead()    # purge leaves dead ast_metadata rows; reclaim them (#169)
+        except Exception as exc:  # pylint: disable=broad-except
+            log.debug("index-repo %s: compact_faiss skipped: %s", mode, exc)
     # Same post-batch bookkeeping as the watcher's flush (file_watcher.py).
     indexer._build_reverse_index()  # pylint: disable=protected-access
     if touched:
@@ -2368,12 +2718,50 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     )
     indexer.save()
     kg.save()
-    return indexed
+    indexer.finish_tombstones()
+    return indexed, failed
+
+
+def _report_incremental_failures(failed: "list[tuple[str, str]]") -> int:
+    """Print why files were not indexed; returns the process exit code (1 if any failed, else 0)."""
+    if not failed:
+        return 0
+    print(f"  ✗ {len(failed)} file(s) could not be indexed:", file=sys.stderr)
+    for rel, reason in failed[:10]:
+        print(f"    {rel}: {reason}", file=sys.stderr)
+    if len(failed) > 10:
+        print(f"    … and {len(failed) - 10} more", file=sys.stderr)
+    return 1
+
+
+def _org_path_error(path: str) -> str | None:
+    """Why `path` can't be an org repo path, or None if it is fine."""
+    abs_path = os.path.abspath(path)
+    if not os.path.exists(abs_path):
+        return f"Path does not exist: {abs_path}"
+    if not os.path.isdir(abs_path):
+        return f"Path is not a directory: {abs_path}"
+    return None
+
+def _peak_rss_kb() -> int:
+    """This process's peak resident set in KB, or 0 if it cannot be read. ``resource`` is POSIX-only (importing
+    it aborted every full ``index-repo`` on Windows); ``ru_maxrss`` is KB on Linux and bytes on macOS."""
+    try:
+        import resource  # pylint: disable=import-outside-toplevel
+        peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return peak // 1024 if sys.platform == "darwin" else peak
+    except ImportError:
+        pass
+    try:
+        import psutil  # pylint: disable=import-outside-toplevel
+        mem = psutil.Process().memory_info()
+        return int(getattr(mem, "peak_wset", mem.rss)) // 1024        # Windows exposes the true peak
+    except Exception:  # pylint: disable=broad-except
+        return 0
 
 
 def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None):
     """Index a repository directly. Exits with code 1 if *path* does not exist."""
-    import resource  # pylint: disable=import-outside-toplevel
     # Raise CB limit before indexing so graph.pkl save doesn't OOM on large repos.
     # User env overrides still work (setdefault only writes when unset).
     os.environ.setdefault("COGNIREPO_CB_RSS_LIMIT_MB", "4000")
@@ -2390,7 +2778,7 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
     kg = KnowledgeGraph()
     indexer = ASTIndexer(graph=kg, progress_factory=TaskProgress)
 
-    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_before = _peak_rss_kb()
     t0 = time.time()
     from data.graph.journal import JournalBusy  # pylint: disable=import-outside-toplevel
     try:
@@ -2400,8 +2788,11 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         # interleave two indexers over the same stores — refuse instead.
         print(f"  ✗ {busy}", file=sys.stderr)
         sys.exit(1)
+    # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
+    from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
+    _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])
     elapsed = time.time() - t0
-    rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_after = _peak_rss_kb()
 
     # Free large in-memory objects (FAISS index, AST dicts, pending embeds) before
     # serializing the graph — reduces RSS by ~400–700 MB on large repos.
@@ -2434,21 +2825,29 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         return False
 
     if not _save_graph():
-        from data.graph.knowledge_graph import journal_file_exists  # pylint: disable=import-outside-toplevel
-        _journal_note = (
-            "Graph data up to the last journal flush is preserved in "
-            ".cognirepo/graph/graph.journal and is replayed automatically on the next "
-            "load (anything after the last flush, or after a journal error, is not); "
-            if journal_file_exists()
-            else "No graph journal exists, so graph data from this run was not preserved; "
-        )
-        print(
-            "  ⚠  Knowledge graph not saved to graph.pkl (memory limit hit, retried once). "
-            + _journal_note
-            + "AST index and embeddings are intact. "
-            "Re-run with --no-graph to disable graph, or set "
-            "COGNIREPO_CB_RSS_LIMIT_MB=6000 to raise the memory limit."
-        )
+        from data.graph import backend as _gb3  # pylint: disable=import-outside-toplevel
+        if _gb3.resolve().backend == _gb3.SQLITE:
+            print(
+                "  ⚠  Knowledge graph could not be committed to graph.sqlite. Batches committed "
+                "during this run are kept; anything after the last commit is not. AST index and "
+                "embeddings are intact. Re-run `cognirepo index-repo .` once the database is free."
+            )
+        else:
+            from data.graph.knowledge_graph import journal_file_exists  # pylint: disable=import-outside-toplevel
+            _journal_note = (
+                "Graph data up to the last journal flush is preserved in "
+                ".cognirepo/graph/graph.journal and is replayed automatically on the next "
+                "load (anything after the last flush, or after a journal error, is not); "
+                if journal_file_exists()
+                else "No graph journal exists, so graph data from this run was not preserved; "
+            )
+            print(
+                "  ⚠  Knowledge graph not saved to graph.pkl (memory limit hit, retried once). "
+                + _journal_note
+                + "AST index and embeddings are intact. "
+                "Re-run with --no-graph to disable graph, or set "
+                "COGNIREPO_CB_RSS_LIMIT_MB=6000 to raise the memory limit."
+            )
 
     # ── Stage 2: file-summary vectors (summarizer → FAISS) ───────────────────
     if embed:
@@ -2564,10 +2963,7 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         except Exception:  # pylint: disable=broad-except
             pass
 
-    # ru_maxrss is in KB on Linux, bytes on macOS
-    import platform  # pylint: disable=import-outside-toplevel
-    _rss_scale = 1024 if platform.system() == "Darwin" else 1
-    peak_rss_mb = (rss_after - rss_before) / _rss_scale / 1024
+    peak_rss_mb = (rss_after - rss_before) / 1024     # _peak_rss_kb() is in KB on every platform
     peak_rss_mb = max(0, round(peak_rss_mb, 1))
 
     try:
@@ -2666,6 +3062,45 @@ def _write_last_indexed_sha(repo_path: str) -> None:
         )
     except Exception:  # pylint: disable=broad-except
         pass  # non-git repos silently skip
+
+
+def _watcher_service_argv(repo: str) -> "list[str]":
+    """Command a service manager runs: ``watch --serve`` in the foreground, no fork."""
+    import shutil  # pylint: disable=import-outside-toplevel
+    exe = shutil.which("cognirepo")
+    base = [exe] if exe else [sys.executable, "-m", "interface.cli.main"]
+    return [*base, "watch", "--path", repo, "--serve"]
+
+
+def _cmd_watch_autostart(repo: str, state: str) -> int:
+    """``watch --autostart on|off`` (#146). One service per repo; both directions idempotent."""
+    from interface.ui.autostart import AutostartError, backend, unit_name_for_repo  # pylint: disable=import-outside-toplevel
+    name = unit_name_for_repo(repo)
+    try:
+        mod = backend()
+        if state == "off":
+            if mod.uninstall(name):
+                print(f"[cognirepo] Autostart removed ({name}); the service and its watcher are stopped.")
+            else:
+                print("[cognirepo] Autostart was not enabled for this repo; nothing to remove.")
+            return 0
+        # A watcher started by hand / by init holds the repo lease, so the service's `watch --serve`
+        # would find it taken, exit 0 and (Restart=on-failure) never be retried. Hand over to the
+        # service: stop that one (flushes its edits) and let the service take the lease. An embedded
+        # watcher belongs to a live `serve` session and is left alone.
+        from interface.cli.daemon import is_watcher_running_for_path, stop_watcher_and_wait  # pylint: disable=import-outside-toplevel
+        held = is_watcher_running_for_path(repo)
+        if held and held.get("kind") != "embedded":
+            print(f"[cognirepo] Handing the repo over to the service: stopping watcher PID {held['pid']} first...")
+            stop_watcher_and_wait(str(held["pid"]))
+        where = mod.install(name, _watcher_service_argv(repo), repo, f"CogniRepo file watcher for {repo}")
+    except AutostartError as exc:
+        print(f"[cognirepo] Could not change autostart: {exc}", file=sys.stderr)
+        return 1
+    print(f"[cognirepo] Autostart enabled ({where}). The watcher now starts at login, is restarted "
+          "if it crashes, and re-indexes whatever changed while it was down.\n"
+          "  Remove with: cognirepo watch --autostart off")
+    return 0
 
 
 def _start_watcher(path: str, kg=None, indexer=None, daemon: bool = False) -> None:
@@ -2784,7 +3219,7 @@ def _start_watcher(path: str, kg=None, indexer=None, daemon: bool = False) -> No
         print(f"Watching {abs_path} for changes. Ctrl+C to stop.")
 
     def _make_observer():
-        return create_watcher(abs_path, indexer, kg, behaviour, session_id)
+        return create_watcher(abs_path, indexer, kg, behaviour, session_id, catch_up_on_start=True)
 
     def _stop_observer(obs):
         _flush_and_stop_observer(obs)
@@ -2837,7 +3272,7 @@ def _start_watcher_bg(path: str) -> None:
             _session_id = f"watch_auto_{int(_time.time())}"
 
             def _make():
-                return create_watcher(abs_path, _indexer, _kg, _bt, _session_id)
+                return create_watcher(abs_path, _indexer, _kg, _bt, _session_id, catch_up_on_start=True)
 
             def _stop(obs):
                 _flush_and_stop_observer(obs)
@@ -2882,6 +3317,12 @@ def _test_connection(provider: str) -> dict:
         elif provider == "openai":
             from intelligence.orchestrator.model_adapters import openai_adapter as oa  # pylint: disable=import-outside-toplevel
             resp = oa.call(query, system, manifest, max_tokens=10)
+        elif provider == "gateway":
+            from intelligence.orchestrator.classifier import resolve_model  # pylint: disable=import-outside-toplevel
+            from intelligence.orchestrator.model_adapters import gateway_adapter  # pylint: disable=import-outside-toplevel
+            # a gateway has no default model: a pin or a discovered one under `prefer` (else the adapter says what to set)
+            resp = gateway_adapter.call(query, system, manifest, max_tokens=10,
+                                        model_id=resolve_model("gateway", "STANDARD", ""))
         else:
             return {
                 "status": "error", "provider": provider,
@@ -2904,123 +3345,12 @@ def _test_connection(provider: str) -> dict:
         return {"status": "error", "provider": provider, "error": str(exc)}
 
 
-def _resolve_session(continue_session: bool, session_id: str | None) -> dict | None:
-    """Return the session to continue, or None if starting fresh."""
-    from intelligence.orchestrator.session import load_current_session, find_session  # pylint: disable=import-outside-toplevel
-    if session_id:
-        sess = find_session(session_id)
-        if sess is None:
-            print(f"Session {session_id!r} not found.", file=sys.stderr)
-            sys.exit(1)
-        return sess
-    if continue_session:
-        sess = load_current_session()
-        if sess is None:
-            print("No current session found. Starting a new one.", file=sys.stderr)
-        return sess
-    return None
-
-
-def _save_exchange(session, query: str, response_text: str, model: str = "") -> None:
-    """Create or append to the session file, enforcing the history cap."""
-    from intelligence.orchestrator.session import (  # pylint: disable=import-outside-toplevel
-        create_session, append_exchange, load_max_exchanges,
-    )
-    if session is None:
-        session = create_session(model=model)
-    append_exchange(session, query, response_text, max_exchanges=load_max_exchanges())
-
-
-def _direct_ask(
-    query,
-    force_model,
-    top_k,
-    verbose,
-    no_stream=False,
-    continue_session=False,
-    session_id=None,
-    no_history=False,
-):
-    # ── resolve session ───────────────────────────────────────────────────────
-    session = None if no_history else _resolve_session(continue_session, session_id)
-    messages_history = session["messages"] if session else None
-
-    resolved_model = force_model or ""
-
-    if no_stream:
-        # Blocking mode: collect full response, then print
-        from intelligence.orchestrator.router import route  # pylint: disable=import-outside-toplevel
-        result = route(
-            query, force_model=force_model, top_k=top_k,
-            messages_history=messages_history,
-        )
-        if verbose:
-            clf = result.classifier
-            b = result.bundle
-            W = 60
-            print(f"\n\u250c\u2500 Classifier {'─' * (W - 13)}")
-            print(f"\u2502  tier     : {clf.tier}")
-            print(f"\u2502  score    : {clf.score:.1f}")
-            print(f"\u2502  model    : {clf.model}  ({clf.provider})")
-            if clf.signals:
-                print("\u2502  signals  :")
-                for sig, val in sorted(clf.signals.items(),
-                                       key=lambda x: abs(x[1]), reverse=True):
-                    bar = f"+{val:.1f}" if val >= 0 else f"{val:.1f}"
-                    print(f"\u2502    {sig:<28} {bar}")
-            if getattr(clf, "overrides", None):
-                print(f"\u2502  overrides: {', '.join(clf.overrides)}")
-            print(f"\u251c\u2500 Context bundle {'─' * (W - 17)}")
-            trimmed_flag = "  [TRIMMED]" if b.was_trimmed else ""
-            print(f"\u2502  tokens   : {b.token_count:,}/{b.max_tokens:,}{trimmed_flag}")
-            mem_count = len(b.memories) + len(b.ast_hits)
-            ep_count  = len(b.recent_episodes)
-            print(f"\u2502  memories : {mem_count} retrieved  ·  episodes: {ep_count}")
-            top_hits = (b.memories + b.ast_hits)[:5]
-            for hit in top_hits:
-                score = hit.get("final_score", hit.get("importance", 0.0))
-                src   = hit.get("text", "")[:50].replace("\n", " ")
-                print(f"\u2502    [{score:.2f}] {src}")
-            print(f"\u2514{'─' * W}")
-            print()
-        if result.error:
-            print(f"ERROR: {result.error}", file=sys.stderr)
-        if result.response.tool_calls:
-            print("\n[tool calls]")
-            for tc in result.response.tool_calls:
-                print(" ", json.dumps(tc))
-        response_text = result.response.text
-        resolved_model = result.classifier.model
-    else:
-        # Streaming mode (default): print each chunk as it arrives
-        from intelligence.orchestrator.router import stream_route  # pylint: disable=import-outside-toplevel
-        full_text: list[str] = []
-        try:
-            for chunk in stream_route(
-                query, force_model=force_model, top_k=top_k,
-                messages_history=messages_history,
-            ):
-                print(chunk, end="", flush=True)
-                full_text.append(chunk)
-        except KeyboardInterrupt:
-            print()
-            sys.exit(0)
-        print()  # trailing newline
-        response_text = "".join(full_text)
-
-    # ── persist exchange ──────────────────────────────────────────────────────
-    if not no_history and response_text:
-        _save_exchange(session, query, response_text, model=resolved_model)
-
-    return response_text
-
-
 def _cmd_sessions(limit: int = 20) -> None:
     """Print a table of recent sessions."""
     from intelligence.orchestrator.session import list_sessions, current_session_id  # pylint: disable=import-outside-toplevel
     sessions = list_sessions(limit=limit)
     if not sessions:
-        print("No sessions found. Run 'cognirepo ask' to start one.")
+        print("No sessions found. A session is recorded when an AI agent uses the CogniRepo MCP server.")
         return
     cur = current_session_id()
     print(f"{'ID':8}  {'CREATED':19}  {'EX':>2}  FIRST QUERY")
@@ -3059,11 +3389,7 @@ def _print_help() -> None:
     _B  = "\033[1m"     # bold
     _R  = "\033[0m"     # reset
 
-    use_color = (
-        hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-        and os.environ.get("TERM", "xterm") != "dumb"
-        and os.environ.get("NO_COLOR") is None
-    )
+    use_color = _stdout_supports_ansi()
 
     def c(*codes_then_text):
         text = codes_then_text[-1]
@@ -3135,16 +3461,19 @@ def _print_help() -> None:
 
     # ── AI Query ──────────────────────────────────────────────────────────────
     _hdr("AI QUERY")
-    _row("ask <query>",       "Route query through multi-model orchestrator")
-    _row("summarize",         "Generate hierarchical architecture summaries (L1–L3) via LLM")
+    _row("ask <query>",       "Answer a question from the local index (no model, no API key)")
+    _row("summarize",         "Generate hierarchical architecture summaries (L1–L3) from the AST index (local)")
     _row("sessions",          "List recent conversation sessions")
-    _row("test-connection",   "Verify API key & connectivity per provider")
+    _row("test-connection",   "(deprecated) Verify API key & connectivity per provider")
 
     # ── Servers ───────────────────────────────────────────────────────────────
     _hdr("SERVERS")
     _row("serve",             "Start MCP stdio server (used by Claude Code)")
     _row("watch",             "Manage background file-watcher daemon")
     _row("metrics",           "Serve Prometheus /metrics endpoint (port 9090)")
+    _row("ui",                "Open the local-only control API + Engram console (127.0.0.1)")
+    _row("repos",             "List / add / scan the repos the console can show")
+    _row("daemon",            "Manage the optional per-user daemon (cognirepod)")
     _row("export-spec",       "Export OpenAI/Cursor tool specs to adapters/")
 
     # ── System ────────────────────────────────────────────────────────────────
@@ -3154,13 +3483,13 @@ def _print_help() -> None:
     _row("doctor",            "Full installation health check")
     _row("benchmark",         "Run quantitative value benchmarks")
     _row("migrate-config",    "Rename deprecated tier names in .cognirepo/config.json")
-    _row("setup-env",         "Interactive wizard to set and verify API keys")
+    _row("setup-env",         "(deprecated) Interactive wizard to set and verify API keys")
     _row("org",               "Manage local repository organizations (cross-repo context)")
     _row("org link-repos",   "Declare dependency edge between two repos in org graph")
     _row("org graph",        "Print org-level bidirectional dependency graph")
     _row("list",              "List / inspect / stop running watcher daemons")
-    _row("install-hooks",      "Install git post-commit hook for incremental reindex")
-    _row("uninstall-hooks",    "Remove cognirepo git hook block from post-commit")
+    _row("install-hooks",      "Install git hooks (commit/checkout/merge/rebase) for incremental reindex")
+    _row("uninstall-hooks",    "Remove the cognirepo git hook blocks")
     _row("update-directives",  "Regenerate agent directive files from latest templates")
 
     # ── Global flags ──────────────────────────────────────────────────────────
@@ -3187,6 +3516,8 @@ def _find_git_dir() -> "Path | None":
 
 _HOOK_SENTINEL_START = "# >>> cognirepo-hook-start <<<"
 _HOOK_SENTINEL_END   = "# >>> cognirepo-hook-end <<<"
+_HOOK_EVENTS = ("post-commit", "post-checkout", "post-merge", "post-rewrite")
+_HOOK_FULL_REINDEX_FILES = 1000   # a bigger change runs a full index-repo, not a giant argv
 
 
 def _hook_ext_regex() -> str:
@@ -3201,8 +3532,8 @@ def _hook_ext_regex() -> str:
     return "\\.(" + "|".join(exts) + ")$"
 
 
-def _hook_block() -> str:
-    """The post-commit hook body between the cognirepo sentinels.
+def _hook_block(event: str = "post-commit") -> str:
+    """The hook body for ``event`` between the cognirepo sentinels.
 
     ``--no-embed``: the hook runs on every commit, and embedding would load the ~2 GB
     model each time. The AST index + graph are what lookup_symbol/who_calls need; vectors
@@ -3216,20 +3547,56 @@ def _hook_block() -> str:
     could not be trusted to record it. ``--root`` makes a repo's very first commit visible to
     ``diff-tree`` (it lists nothing for a root commit without it). The store is ``.cognirepo`` in the repo root, else
     ``$COGNIREPO_DIR``, else ``~/.cognirepo``. Still backgrounded: the commit is never delayed.
+
+    ``post-checkout`` / ``post-merge`` / ``post-rewrite`` (branch switch, pull/merge, rebase) keep
+    the index in step with the files on disk: ``index-repo --files`` over what changed between the
+    two commits, deletions included (they are tombstoned, COGNIREPO-169). A change touching more
+    than ``_HOOK_FULL_REINDEX_FILES`` files runs a full ``index-repo`` instead of a huge argument
+    list. A file checkout (``git checkout -- f``) is not a branch switch and is ignored.
     """
+    if event == "post-commit":
+        compute = (
+            "changed=$(git diff-tree --root --no-commit-id -r --name-only HEAD \\\n"
+            f"  | grep -E '{_hook_ext_regex()}')\n"
+        )
+    else:
+        if event == "post-checkout":
+            # $1 old HEAD, $2 new HEAD, $3 1 = branch checkout, 0 = file checkout
+            cond = "[ \"$3\" = 1 ] && [ \"$1\" != \"$2\" ]"
+            span = "\"$1\" \"$2\""
+        elif event == "post-merge":
+            cond = "true"
+            span = "ORIG_HEAD HEAD"
+        else:   # post-rewrite: $1 is "rebase" or "amend"; amend already ran post-commit
+            cond = "[ \"$1\" = rebase ]"
+            span = "ORIG_HEAD HEAD"
+        # No `exit` here: the block may sit in a hook that has the user's own commands after it.
+        compute = (
+            "changed=\n"
+            f"if {cond}; then\n"
+            f"  changed=$(git diff --name-only --no-renames {span} 2>/dev/null \\\n"
+            f"    | grep -E '{_hook_ext_regex()}')\n"
+            "fi\n"
+        )
+    run = (
+        "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
+        "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
+        "      else\n"
+        "        cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
+        "      fi\n"
+    )
     return (
         _HOOK_SENTINEL_START + "\n"
-        "changed=$(git diff-tree --root --no-commit-id -r --name-only HEAD \\\n"
-        f"  | grep -E '{_hook_ext_regex()}')\n"
-        "if [ -n \"$changed\" ]; then\n"
+        + compute
+        + "if [ -n \"$changed\" ]; then\n"
         "  (\n"
         "    d=.cognirepo; [ -d \"$d\" ] || d=\"${COGNIREPO_DIR:-$HOME/.cognirepo}\"\n"
         "    mkdir -p \"$d\" 2>/dev/null\n"
         "    log=\"$d/hook.log\"\n"
         "    if [ -f \"$log\" ] && [ \"$(wc -c < \"$log\" | tr -d ' ')\" -gt 262144 ]; then mv -f \"$log\" \"$log.1\"; fi\n"
         "    {\n"
-        "      echo \"--- $(date -u +%Y-%m-%dT%H:%M:%SZ) post-commit $(git rev-parse --short HEAD 2>/dev/null)\"\n"
-        "      cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
+        f"      echo \"--- $(date -u +%Y-%m-%dT%H:%M:%SZ) {event} $(git rev-parse --short HEAD 2>/dev/null)\"\n"
+        f"      {run}"
         "      rc=$?\n"
         "      echo \"exit=$rc\"\n"
         "    } >> \"$log\" 2>&1\n"
@@ -3241,8 +3608,156 @@ def _hook_block() -> str:
     )
 
 
+def _cmd_repos(args) -> int:
+    """``cognirepo repos list|add|scan`` — manage the registry behind ``GET /api/v1/repos`` (#210)."""
+    from core.config import repo_registry  # pylint: disable=import-outside-toplevel
+    cmd = getattr(args, "repos_command", None) or "list"
+    if cmd == "list":
+        rows = repo_registry.known_repos()
+        if not rows:
+            print("No repos registered yet. Run `cognirepo init` in a repo, or `cognirepo repos scan --root DIR`.")
+        for row in rows:
+            print(f"{row['path']}\t{'org' if row.get('source') == 'org' else 'registered'}\t{row.get('last_seen', '-')}")
+        return 0
+    if cmd == "add":
+        path = os.path.abspath(args.path)
+        if not os.path.isdir(path):
+            print(f"repos add: not a directory: {path}", file=sys.stderr)
+            return 1
+        path = repo_registry.root_of(path)
+        if not repo_registry.is_initialised(path):
+            print(f"repos add: {path} has no CogniRepo store (run `cognirepo init` there first).", file=sys.stderr)
+            return 1
+        repo_registry.register_repo(path)
+        print(f"registered {path}")
+        return 0
+    if cmd == "scan":
+        root = os.path.abspath(args.root)
+        if not os.path.isdir(root):
+            print(f"repos scan: not a directory: {root}", file=sys.stderr)
+            return 1
+        found = repo_registry.scan(root, depth=max(0, min(int(args.depth), 8)))
+        for path in found:
+            if not args.dry_run:
+                repo_registry.register_repo(path)
+            print(("would register " if args.dry_run else "registered ") + path)
+        print(f"{len(found)} repo(s) found under {root}")
+        return 0
+    return 2
+
+
+def _cmd_agents(args) -> int:
+    """``cognirepo agents list|enable|disable|probe`` — agent CLIs usable as routing backends."""
+    from intelligence.orchestrator import provider_status as ps  # pylint: disable=import-outside-toplevel
+    cmd = getattr(args, "agents_command", None) or "list"
+    if cmd == "enable":
+        ok, msg = ps.enable_agent(args.name, accept_terms_risk=args.accept_terms_risk)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if cmd == "disable":
+        ok, msg = ps.disable_agent(args.name)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if cmd == "probe":
+        names = [args.name] if args.name else [n for n, c in ps.cli_settings().items() if c.get("enabled")]
+        if not names:
+            print("No agent CLI is enabled. Run `cognirepo agents enable <name>` first.", file=sys.stderr)
+            return 1
+        code = 0
+        for name in names:
+            ready, detail = ps.probe_agent(name, timeout=args.timeout)
+            print(f"{name}: {'ready' if ready else 'NOT ready' if ready is False else 'inconclusive'} — {detail}")
+            code = code or (0 if ready else 1)
+        return code
+    if cmd != "list":
+        return 2
+    rows = ps.detect_cli_agents()
+    if getattr(args, "json", False):
+        print(json.dumps([r.to_dict() for r in rows], indent=2))
+        return 0
+    ready_txt = {True: "yes", False: "no", None: "unknown"}
+    print(f"{'AGENT':<8} {'INSTALLED':<10} {'ENABLED':<8} {'READY':<8} VERSION")
+    for r in rows:
+        print(f"{r.name:<8} {'yes' if r.installed else 'no':<10} {'yes' if r.enabled else 'no':<8} "
+              f"{ready_txt[r.ready] if r.installed else '-':<8} {r.version or '-'}")
+    if any(r.installed for r in rows):
+        print("\nOnly enabled CLIs are used for routing (`cognirepo agents enable <name>`). "
+              "Listing made no model call and spent no quota.")
+    else:
+        print("\nNo agent CLI found on PATH.")
+    return 0
+
+
+def _cmd_models(args) -> int:
+    """``cognirepo models refresh|list|clear`` — opt-in model discovery. Only ``refresh`` uses the network."""
+    from intelligence.orchestrator import model_discovery as md  # pylint: disable=import-outside-toplevel
+    from intelligence.orchestrator.classifier import default_model_for, resolve_model  # pylint: disable=import-outside-toplevel
+    cmd = getattr(args, "models_command", None) or "list"
+    provider = getattr(args, "provider", None)
+    if cmd == "clear":
+        ok = md.clear_cache(provider)
+        print(f"Cleared cached models for {provider or 'all providers'}." if ok else "Could not update the cache.")
+        return 0 if ok else 1
+    if cmd == "refresh":
+        try:
+            with open(get_path("config.json"), encoding="utf-8") as fh:
+                tiers = (json.load(fh).get("model_overrides") or {}).get("tiers") or {}
+        except Exception:  # pylint: disable=broad-except
+            tiers = {}
+        report = md.refresh([provider] if provider else None, timeout=args.timeout, tier_overrides=tiers)
+        for name, r in report.items():
+            line = f"{name:<10} {r['status']:<9}"
+            print(line + (f" {r['count']} models ({r['detail']})" if r["status"] == "ok" else f" {r['detail']}"))
+        if not any(r["status"] != "no_key" for r in report.values()):
+            print("No API key set for any provider; nothing to refresh.", file=sys.stderr)
+            return 1
+        return 0 if all(r["status"] in ("ok", "no_key") for r in report.values()) else 1
+    if cmd != "list":
+        return 2
+    out: dict = {}
+    for name in ([provider] if provider else md.PROVIDERS):
+        entry = md.load_entry(name)
+        if entry is None:
+            continue
+        fresh = md.entry_is_fresh(name, entry)
+        if not fresh and not getattr(args, "stale", False):
+            continue
+        effective = {}
+        for tier in ("STANDARD", "COMPLEX", "EXPERT"):
+            base = default_model_for(name, tier)
+            chosen = resolve_model(name, tier, base) if fresh else base
+            effective[tier] = {"model": chosen,
+                               "source": "discovered" if chosen != base else ("default" if chosen else "none")}
+        out[name] = {"fetched_at": entry.get("fetched_at"), "fresh": fresh, "models": entry["models"],
+                     "denied": entry.get("denied", []), "effective": effective}
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2))
+        return 0
+    if not out:
+        print("No cached models. Run `cognirepo models refresh` (needs an API key; it is the only network call).")
+        return 0
+    for name, info in out.items():
+        print(f"{name}  fetched {info['fetched_at']}  {'fresh' if info['fresh'] else 'STALE (ignored)'}")
+        for row in info["models"]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue  # hand-edited cache: skip a malformed row rather than traceback
+            mark = "  denied" if row["id"] in info["denied"] else ""
+            print(f"  {row['id']:<44} {row.get('tier') or 'unassigned':<10}{mark}")
+        print("  would use: " + ", ".join(f"{t} -> {v['model'] or 'no model'} ({v['source']})"
+                                          for t, v in info["effective"].items()))
+        if name == "gateway" and any(not v["model"] for v in info["effective"].values()):
+            print("  a gateway lists every vendor, so no model is picked on its own: set COGNIREPO_GATEWAY_PREFER to an id "
+                  "prefix (e.g. anthropic/) or pin one under model_overrides.pin.gateway.<TIER> in .cognirepo/config.json")
+    return 0
+
+
 def _cmd_install_hooks() -> int:
-    """Write a post-commit git hook that incrementally reindexes changed files."""
+    """Write the git hooks that keep the index in step with the files on disk.
+
+    ``post-commit`` reindexes what a commit changed; ``post-checkout`` / ``post-merge`` /
+    ``post-rewrite`` do the same after a branch switch, pull/merge or rebase, so the index does
+    not stay on the previous branch's files.
+    """
     import re  # pylint: disable=import-outside-toplevel
     git_dir = _find_git_dir()
     if git_dir is None:
@@ -3250,63 +3765,65 @@ def _cmd_install_hooks() -> int:
         return 1
     hooks_dir = git_dir / "hooks"
     hooks_dir.mkdir(exist_ok=True)
-    hook_file = hooks_dir / "post-commit"
-    block = _hook_block()
-    if hook_file.exists():
-        content = hook_file.read_text(encoding="utf-8")
-        if _HOOK_SENTINEL_START in content:
-            if block in content:
-                print("install-hooks: cognirepo block already present.")
-                return 0
-            # An older block (e.g. a stale extension list) — replace it in place so
-            # re-running install-hooks picks up new languages (COGNIREPO-154).
-            content = re.sub(
-                re.escape(_HOOK_SENTINEL_START) + r".*?" + re.escape(_HOOK_SENTINEL_END) + r"\n?",
-                lambda _m: block,
-                content,
-                flags=re.DOTALL,
-            )
-            hook_file.write_text(content, encoding="utf-8")
-            print(f"install-hooks: updated cognirepo block in {hook_file}")
-            return 0
-        hook_file.write_text(content.rstrip("\n") + "\n\n" + block, encoding="utf-8")
-    else:
-        hook_file.write_text("#!/bin/sh\n" + block, encoding="utf-8")
-    hook_file.chmod(0o755)
-    print(f"install-hooks: wrote post-commit hook → {hook_file}")
+    for event in _HOOK_EVENTS:
+        hook_file = hooks_dir / event
+        block = _hook_block(event)
+        if hook_file.exists():
+            content = hook_file.read_text(encoding="utf-8")
+            if _HOOK_SENTINEL_START in content:
+                if block in content:
+                    print(f"install-hooks: cognirepo block already present in {event}.")
+                    continue
+                # An older block (e.g. a stale extension list) — replace it in place so
+                # re-running install-hooks picks up new languages (COGNIREPO-154).
+                content = re.sub(
+                    re.escape(_HOOK_SENTINEL_START) + r".*?" + re.escape(_HOOK_SENTINEL_END) + r"\n?",
+                    lambda _m, _b=block: _b,
+                    content,
+                    flags=re.DOTALL,
+                )
+                hook_file.write_text(content, encoding="utf-8")
+                print(f"install-hooks: updated cognirepo block in {hook_file}")
+                continue
+            hook_file.write_text(content.rstrip("\n") + "\n\n" + block, encoding="utf-8")
+        else:
+            hook_file.write_text("#!/bin/sh\n" + block, encoding="utf-8")
+        hook_file.chmod(0o755)
+        print(f"install-hooks: wrote {event} hook → {hook_file}")
     return 0
 
 
 def _cmd_uninstall_hooks() -> int:
-    """Remove the cognirepo block from .git/hooks/post-commit."""
-    from pathlib import Path  # pylint: disable=import-outside-toplevel
+    """Remove the cognirepo block from every hook ``install-hooks`` writes."""
     import re as _re  # pylint: disable=import-outside-toplevel
     git_dir = _find_git_dir()
     if git_dir is None:
         print("uninstall-hooks: not a git repository.")
         return 1
-    hook_file = git_dir / "hooks" / "post-commit"
-    if not hook_file.exists():
-        print("uninstall-hooks: cognirepo block not found (no post-commit hook).")
-        return 0
-    content = hook_file.read_text(encoding="utf-8")
-    if _HOOK_SENTINEL_START not in content:
+    found = False
+    for event in _HOOK_EVENTS:
+        hook_file = git_dir / "hooks" / event
+        if not hook_file.exists():
+            continue
+        content = hook_file.read_text(encoding="utf-8")
+        if _HOOK_SENTINEL_START not in content:
+            continue
+        found = True
+        # Remove block between sentinels (inclusive)
+        cleaned = _re.sub(
+            r"\n*" + _re.escape(_HOOK_SENTINEL_START) + r".*?" + _re.escape(_HOOK_SENTINEL_END) + r"\n?",
+            "",
+            content,
+            flags=_re.DOTALL,
+        ).rstrip("\n") + "\n"
+        if cleaned.strip() in ("", "#!/bin/sh"):
+            hook_file.unlink()
+            print(f"uninstall-hooks: removed {event} hook entirely ({hook_file})")
+        else:
+            hook_file.write_text(cleaned, encoding="utf-8")
+            print(f"uninstall-hooks: removed cognirepo block from {hook_file}")
+    if not found:
         print("uninstall-hooks: cognirepo block not found.")
-        return 0
-    # Remove block between sentinels (inclusive)
-    cleaned = _re.sub(
-        r"\n*" + _re.escape(_HOOK_SENTINEL_START) + r".*?" + _re.escape(_HOOK_SENTINEL_END) + r"\n?",
-        "",
-        content,
-        flags=_re.DOTALL,
-    ).rstrip("\n") + "\n"
-    stripped = cleaned.strip()
-    if stripped in ("", "#!/bin/sh"):
-        hook_file.unlink()
-        print(f"uninstall-hooks: removed post-commit hook entirely ({hook_file})")
-    else:
-        hook_file.write_text(cleaned, encoding="utf-8")
-        print(f"uninstall-hooks: removed cognirepo block from {hook_file}")
     return 0
 
 
@@ -3361,15 +3878,10 @@ def _cmd_update_directives() -> int:
 
 def _cmd_list_mcp() -> None:
     """Print MCP server registrations from all known config locations."""
-    sources = [
-        ("Project .mcp.json",             ".mcp.json",                        "mcpServers"),
-        ("Project .claude/settings.json", ".claude/settings.json",            "mcpServers"),
-        ("Global ~/.claude.json",         os.path.expanduser("~/.claude.json"), "mcpServers"),
-        ("Cursor .cursor/mcp.json",       ".cursor/mcp.json",                 "mcpServers"),
-        ("VS Code .vscode/mcp.json",      ".vscode/mcp.json",                 "servers"),
-    ]
+    from interface.tools.agent_clients import MCP_SOURCES  # pylint: disable=import-outside-toplevel
     found_any = False
-    for label, path, key in sources:
+    for label, path, key in [(lbl, os.path.expanduser(p), k) for lbl, p, k, _client in MCP_SOURCES
+                             if lbl != "Gemini CLI ~/.gemini/settings.json"]:
         if not os.path.exists(path):
             continue
         try:
@@ -3450,7 +3962,12 @@ def _cmd_delete(args) -> None:
     """Handle the `cognirepo delete` command in all its modes."""
     import shutil  # pylint: disable=import-outside-toplevel
     import pathlib  # pylint: disable=import-outside-toplevel
-    from core.config.orgs import _load_orgs, _save_orgs, list_orgs  # pylint: disable=import-outside-toplevel
+    from core.config.orgs import (  # pylint: disable=import-outside-toplevel
+        delete_org,
+        delete_project,
+        list_orgs,
+        unlink_repo_from_all_orgs,
+    )
     from core.config.paths import get_global_dir  # pylint: disable=import-outside-toplevel
 
     def _confirm(msg: str) -> bool:
@@ -3529,42 +4046,49 @@ def _cmd_delete(args) -> None:
         if not _confirm(f"Delete org '{org_name}' and all its shared memory paths?"):
             print("Aborted.")
             return
-        org_data = orgs[org_name]
-        for proj in org_data.get("projects", {}).values():
-            smp = proj.get("shared_memory_path")
-            if smp:
-                p = pathlib.Path(smp).expanduser()
-                if p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                    print(f"  Deleted {p}")
-        del orgs[org_name]
-        _save_orgs(orgs)
+        # Remove the registry entry under the lock first, then delete folders
+        # after it is released (a failed rmtree must not keep the entry alive).
+        shared_paths = delete_org(org_name)
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
         print(f"Deleted org '{org_name}' from orgs.json.")
         return
 
     # ── named project ─────────────────────────────────────────────────────────
     if args.project_name:
-        orgs = list_orgs()
-        for org_name, org_data in orgs.items():
+        project_org = None
+        for org_name, org_data in list_orgs().items():
             if args.project_name in org_data.get("projects", {}):
-                proj = org_data["projects"][args.project_name]
-                if not _confirm(
-                    f"Delete shared memory for project '{org_name}/{args.project_name}' "
-                    "and unlink all repos?"
-                ):
-                    print("Aborted.")
-                    return
-                smp = proj.get("shared_memory_path")
-                if smp:
-                    p = pathlib.Path(smp).expanduser()
-                    if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-                        print(f"  Deleted {p}")
-                del org_data["projects"][args.project_name]
-                _save_orgs(orgs)
-                print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
-                return
-        print(f"Project '{args.project_name}' not found in any org.")
+                project_org = org_name
+                break
+        if project_org is None:
+            print(f"Project '{args.project_name}' not found in any org.")
+            return
+        if not _confirm(
+            f"Delete shared memory for project '{project_org}/{args.project_name}' "
+            "and unlink all repos?"
+        ):
+            print("Aborted.")
+            return
+        # Remove the registry entry under the lock first, then delete the folder
+        # after it is released (a failed rmtree must not keep the entry alive).
+        # Scope the delete to the org we prompted for, so a project that moved
+        # (or a same-named project in another org) is never removed by mistake.
+        org_name, shared_paths = delete_project(args.project_name, project_org)
+        if org_name is None:
+            print(
+                f"Project '{args.project_name}' not found in org '{project_org}'."
+            )
+            return
+        for smp in shared_paths:
+            p = pathlib.Path(smp).expanduser()
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"  Deleted {p}")
+        print(f"Deleted project '{org_name}/{args.project_name}' from orgs.json.")
         return
 
     # ── no args: delete local .cognirepo/ + unlink from all orgs ─────────────
@@ -3580,24 +4104,68 @@ def _cmd_delete(args) -> None:
         print(f"No local .cognirepo/ found in {cwd}.")
 
     abs_cwd = os.path.abspath(cwd)
-    orgs = _load_orgs()
-    dirty = False
-    for org_data in orgs.values():
-        repos = org_data.get("repos", [])
-        if abs_cwd in repos:
-            repos.remove(abs_cwd)
-            dirty = True
-        for proj in org_data.get("projects", {}).values():
-            prepos = proj.get("repos", [])
-            if abs_cwd in prepos:
-                prepos.remove(abs_cwd)
-                dirty = True
-    if dirty:
-        _save_orgs(orgs)
+    if unlink_repo_from_all_orgs(abs_cwd):
         print(f"  Unlinked {abs_cwd} from orgs.json.")
 
 
 from core.config.lock import LockTimeout, busy_message  # noqa: E402  (module-level so main() can name them)
+
+#: These treat the current directory as the repo root: they must not resolve to a parent repo's store from a
+#: subdirectory (COG-92).
+_CWD_ONLY_COMMANDS = frozenset({"init", "setup", "index-repo", "watch", "insights", "ui", "daemon"})
+
+#: These do not move to the repo root. ``serve`` moves itself (it has ``--project-dir``), ``export-spec`` writes
+#: into the current directory (#304), ``delete`` removes ``./.cognirepo``, and ``org`` / ``repos`` take repo paths.
+_KEEP_CWD_COMMANDS = _CWD_ONLY_COMMANDS | {"serve", "export-spec", "delete", "org", "repos"}
+
+
+def _enter_repo_root(args) -> None:
+    """Run a command that found an enclosing repo's store from that repo's root, like git does (COG-92).
+
+    Finding the store is not enough: index keys and ``git status`` paths are relative to the directory that
+    holds it, so anything that walks, writes or names "the repo" through the cwd has to start there. A no-op
+    for a ``COGNIREPO_DIR`` / global store. Paths the user typed stay relative to where they typed them.
+    """
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    start = os.getcwd()
+    root = repo_root_for(start, get_cognirepo_dir())
+    if root == start:
+        return
+    if getattr(args, "scope", None):  # summarize --scope
+        args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
+    if args.command == "seed" and args.path != ".":
+        args.path = os.path.abspath(args.path)
+    os.chdir(root)
+
+#: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and
+#: no longer routes to a model (#269), so nothing uses their output; they are scheduled for removal.
+_MODEL_STACK_COMMANDS = frozenset({"models", "agents", "test-connection", "setup-env"})
+_MODEL_STACK_DEPRECATION = (
+    "note: `cognirepo {cmd}` is deprecated since 2.6.0 and will be removed in a later release. CogniRepo does not call a "
+    "model itself: `cognirepo ask` answers from the local index, so model API keys, agent-CLI backends and "
+    "model lists are no longer used by anything."
+)
+
+
+def _positive_int(value: str) -> int:
+    """Parse a positive integer for an argparse option."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _valid_since(value: str) -> str:
+    """Validate a positive time window or ISO date for --since."""
+    from interface.tools.git_utils import validate_since  # pylint: disable=import-outside-toplevel
+
+    try:
+        return validate_since(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main():
@@ -3605,11 +4173,22 @@ def main():
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
     # pylint: disable=too-many-return-statements
     # pylint: disable=import-outside-toplevel
+    # A legacy console code page (Windows cp1252, a piped stdout) cannot encode the arrows and check marks the
+    # CLI prints, and the resulting UnicodeEncodeError aborted `init` and `index-repo`. Substitute instead of
+    # crashing; UTF-8 terminals are unaffected. (Reconfiguring only the error handler leaves JSON-RPC alone.)
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     try:
         _main()
     except KeyboardInterrupt:
         print("\nInterrupted, closing gracefully.")
-        sys.exit(0)
+        # 130 = 128 + SIGINT, what a shell reports for an interrupted command. Exit 0 told `cmd && next` and CI
+        # that an interrupted command had succeeded (#276). Commands that stop on Ctrl-C by design (`watch`, the
+        # daemon, the metrics server) handle it themselves and never get here.
+        sys.exit(130)
     except LockTimeout as exc:
         # another cognirepo process holds a store lock: a retryable condition, not a crash
         print(f"cognirepo: {busy_message(exc)}", file=sys.stderr)
@@ -3740,7 +4319,8 @@ def _main():
     # retrieve-memory
     p_ret = sub.add_parser("retrieve-memory", help="Semantic similarity search")
     p_ret.add_argument("query")
-    p_ret.add_argument("--top-k", type=int, default=5)
+    p_ret.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
 
@@ -3807,6 +4387,24 @@ def _main():
         "--force", action="store_true",
         help="Replace a graph.pkl that is itself readable (it is kept as graph.pkl.replaced-<ts>)",
     )
+    p_graph_backend = graph_sub.add_parser(
+        "backend",
+        help="Show which graph store is in use (networkx pickle or SQLite), why, and which one to prefer",
+    )
+    p_graph_backend.add_argument("--json", action="store_true", help="Machine-readable output")
+    p_graph_migrate = graph_sub.add_parser(
+        "migrate",
+        help="Move the knowledge graph between the networkx and SQLite backends (either way) and switch to it",
+    )
+    p_graph_migrate.add_argument("--to", required=True, choices=["networkx", "sqlite"],
+                                 help="Backend to move the graph to")
+    p_graph_migrate.add_argument("--dry-run", action="store_true",
+                                 help="Show what would happen (sizes, memory, what is set aside); change nothing")
+    p_graph_migrate.add_argument("--replace", action="store_true",
+                                 help="Set an existing graph of the target backend aside (.replaced-<ts>) and replace it")
+    p_graph_migrate.add_argument("--stop-watcher", action="store_true",
+                                 help="Stop this repo's background watcher during the copy and restart it afterwards")
+    p_graph_migrate.add_argument("--json", action="store_true", help="JSON progress lines and a JSON result")
     p_graph_prune = graph_sub.add_parser(
         "prune-quarantine",
         help="Remove quarantined graph files that are genuinely unreadable and old (dry-run by default)",
@@ -3826,7 +4424,7 @@ def _main():
     p_idx = sub.add_parser("index-repo", help="AST-index a codebase for hybrid retrieval")
     p_idx.add_argument(
         "path", nargs="?", default=".",
-        help="Repo root to index (default: current dir)"
+        help="Repo root to index (default: current dir). Uses that directory's .cognirepo/"
     )
     p_idx.add_argument(
         "--no-embed",
@@ -3862,7 +4460,7 @@ def _main():
         metavar="FILE",
         default=None,
         help=(
-            "Re-index specific files only (relative or absolute paths). "
+            "Re-index specific files only (absolute paths, or relative to PATH). "
             "Skips full repo walk — useful for git hooks and CI incremental runs."
         ),
     )
@@ -3918,6 +4516,8 @@ def _main():
     p_prune.add_argument("--archive", action="store_true")
     p_prune.add_argument("--threshold", type=float, default=None)
     p_prune.add_argument("--verbose", action="store_true")
+    p_prune.add_argument("--json", action="store_true",
+                         help="Print the summary as one JSON line (the last line of output); used by the console")
 
     # seed
     p_seed = sub.add_parser("seed", help="Seed behaviour tracker and learning store from git log")
@@ -3951,19 +4551,19 @@ def _main():
     p_tc.add_argument(
         "--provider",
         default=None,
-        choices=["anthropic", "gemini", "grok", "openai"],
+        choices=["anthropic", "gemini", "grok", "openai", "gateway"],
         metavar="PROVIDER",
-        help="Provider to test: anthropic | gemini | grok | openai. "
+        help="Provider to test: anthropic | gemini | grok | openai | gateway. "
              "Omit to test all configured providers.",
     )
 
-    # ask — placeholder (not yet implemented)
+    # ask — local index only, by design (#269): no model, no API key. Exit 1 when the index has no answer.
     p_ask = sub.add_parser(
         "ask",
-        help="Ask your codebase a natural-language question (answered from local index, no API key needed)",
+        help="Ask your codebase a natural-language question (answered from the local index only: no model, no API key)",
     )
     p_ask.add_argument("query", nargs="?", help="Natural language query")
-    p_ask.add_argument("--verbose", "-v", action="store_true", help="Show classifier tier and matched source")
+    p_ask.add_argument("--verbose", "-v", action="store_true", help="Show the classifier tier and score")
     p_ask.add_argument("--top-k", type=int, default=5, help="Symbols to retrieve for context (default: 5)")
 
     # sessions — list recent conversations
@@ -3985,13 +4585,20 @@ def _main():
         help="Start the watcher if it is not running or its heartbeat is stale (> 60s).",
     )
     p_watch_cmd.add_argument(
-        "--foreground", "--daemon-foreground",
+        "--foreground", "--serve", "--daemon-foreground",
         dest="foreground",
         action="store_true",
         default=False,
         help="Run the watcher in the foreground under the crash guard (for systemd/launchd). "
              "Registers itself, logs to stderr, stops cleanly on SIGTERM. "
              "(--daemon-foreground is the name older generated units use.)",
+    )
+    p_watch_cmd.add_argument(
+        "--autostart",
+        choices=("on", "off"),
+        default=None,
+        help="on: install a per-repo user service (systemd / launchd / Task Scheduler) that runs "
+             "'watch --serve' at login and restarts it after a crash; off: remove it. Idempotent.",
     )
     p_watch_cmd.add_argument(
         "--path",
@@ -4021,7 +4628,7 @@ def _main():
     # summarize — generate hierarchical architectural summaries (Level 1-3)
     p_summarize = sub.add_parser(
         "summarize",
-        help="Generate hierarchical architectural summaries (Level 1-3) via LLM",
+        help="Generate hierarchical architectural summaries (Level 1-3) from the AST index (local, no LLM)",
     )
     p_summarize.add_argument(
         "--scope",
@@ -4081,9 +4688,19 @@ def _main():
         help="Output raw JSON instead of human-readable brief.",
     )
 
+    # encrypt-stores — explicit, verified (de)encryption of the JSON stores (#186)
+    p_encstores = sub.add_parser(
+        "encrypt-stores",
+        help="Encrypt (or --decrypt) learnings and project memory now, verifying every file first",
+    )
+    p_encstores.add_argument("--decrypt", action="store_true", default=False,
+                             help="Write the stores back as plaintext (needs the key).")
+    p_encstores.add_argument("--dry-run", action="store_true", default=False,
+                             help="Show what would change without writing.")
+
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
-    p_insights.add_argument("--since", default="90d", help="History window, e.g. 90d (default: 90d)")
+    p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
 
     # status — show live signal weights and cold-start progress (P1-A)
     sub.add_parser("status", help="Show live retrieval signal weights and index health")
@@ -4198,6 +4815,86 @@ def _main():
     p_metrics.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_metrics.add_argument("--port", type=int, default=9090, help="Port to listen on (default: 9090)")
 
+    # daemon — the optional per-user daemon (#116)
+    p_daemon = sub.add_parser("daemon", help="Manage the optional per-user daemon (cognirepod)")
+    daemon_sub = p_daemon.add_subparsers(dest="daemon_command")
+    daemon_sub.add_parser("start", help="Start the daemon now (otherwise the first `serve` starts it)")
+    daemon_sub.add_parser("stop", help="Stop the daemon and its repo workers")
+    daemon_sub.add_parser("restart", help="Stop, then start the daemon")
+    p_daemon_status = daemon_sub.add_parser("status", help="Show the daemon and its repo workers")
+    p_daemon_status.add_argument("--json", action="store_true", default=False, help="Machine-readable output")
+
+    # repos — the global registry behind GET /api/v1/repos (#210)
+    p_repos = sub.add_parser("repos", help="List, add or scan the repos the control API / console can show")
+    repos_sub = p_repos.add_subparsers(dest="repos_command")
+    repos_sub.add_parser("list", help="Registered repos (and org-linked ones), most recently used first")
+    p_repos_add = repos_sub.add_parser("add", help="Register one initialised repo")
+    p_repos_add.add_argument("path", help="Repo root (must contain .cognirepo/config.json)")
+    p_repos_scan = repos_sub.add_parser(
+        "scan", help="Find initialised repos under a directory and register them (opt-in; nothing scans by default)")
+    p_repos_scan.add_argument("--root", required=True, help="Directory to search under")
+    p_repos_scan.add_argument("--depth", type=int, default=3, help="How many levels down to look (default 3)")
+    p_repos_scan.add_argument("--dry-run", action="store_true", default=False, help="Only list what would be registered")
+
+    # agents — installed agent CLIs usable as routing backends (#87/#88)
+    p_agents = sub.add_parser("agents", help="Show which agent CLIs (claude, codex, gemini) are installed and usable as backends")
+    agents_sub = p_agents.add_subparsers(dest="agents_command")
+    p_agents_list = agents_sub.add_parser("list", help="Installed / enabled / ready state of each agent CLI (local only)")
+    p_agents_list.add_argument("--json", action="store_true", default=False, help="Machine-readable output")
+    p_agents_enable = agents_sub.add_parser(
+        "enable", help="Use an installed agent CLI as a routing backend (spends your subscription quota)")
+    p_agents_enable.add_argument("name", choices=("claude", "codex", "gemini"), help="Agent CLI to enable")
+    p_agents_enable.add_argument(
+        "--accept-terms-risk", action="store_true", default=False,
+        help="Required for CLIs whose vendor terms are reported to restrict third-party use of a consumer login")
+    p_agents_disable = agents_sub.add_parser("disable", help="Stop using an agent CLI as a routing backend")
+    p_agents_disable.add_argument("name", choices=("claude", "codex", "gemini"), help="Agent CLI to disable")
+    p_agents_probe = agents_sub.add_parser(
+        "probe", help="Make one tiny real call to enabled agent CLIs to check they are logged in (spends a few tokens)")
+    p_agents_probe.add_argument("name", nargs="?", choices=("claude", "codex", "gemini"),
+                                help="Agent CLI to probe (default: every enabled one)")
+    p_agents_probe.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per CLI (default 60)")
+
+    # models — which models each configured API key can use (#87/#88), opt-in and on demand
+    p_models = sub.add_parser("models", help="Check which models your API keys can use (opt-in; the only network call)")
+    models_sub = p_models.add_subparsers(dest="models_command")
+    _prov = ("anthropic", "openai", "gemini", "grok", "gateway")
+    p_models_refresh = models_sub.add_parser("refresh", help="Ask each provider with a key which models it offers; cache the result")
+    p_models_refresh.add_argument("--provider", choices=_prov, default=None, help="Only this provider")
+    p_models_refresh.add_argument("--timeout", type=float, default=5.0, help="Seconds per request (default 5; 8 s overall cap)")
+    p_models_list = models_sub.add_parser("list", help="Cached models, their tiers and the model each tier would use")
+    p_models_list.add_argument("--provider", choices=_prov, default=None, help="Only this provider")
+    p_models_list.add_argument("--stale", action="store_true", default=False, help="Also show cache entries that are out of date")
+    p_models_list.add_argument("--json", action="store_true", default=False, help="Machine-readable output")
+    p_models_clear = models_sub.add_parser("clear", help="Forget the cached model lists (defaults apply again)")
+    p_models_clear.add_argument("--provider", choices=_prov, default=None, help="Only this provider")
+
+    # ui — local-only control API + console (COGNIREPO-129)
+    p_ui = sub.add_parser("ui", help="Start the local-only control API and open the Engram console")
+    p_ui.add_argument("--host", default="127.0.0.1",
+                      help="Bind address (default 127.0.0.1; non-loopback is refused without --unsafe-bind)")
+    p_ui.add_argument("--port", type=int, default=None, help="Port (default 8731, or a free port if busy)")
+    p_ui.add_argument("--no-open", action="store_true", default=False, help="Do not open a browser")
+    p_ui.add_argument("--serve", action="store_true", default=False,
+                      help="Run the server in the foreground (used internally and by autostart)")
+    p_ui.add_argument("--stop", action="store_true", default=False, help="Stop the running UI server")
+    p_ui.add_argument("--autostart", choices=("on", "off"), default=None,
+                      help="Enable/disable starting the console at login (systemd --user / launchd / Task Scheduler). "
+                           "Always loopback-only. Opt-in; off by default.")
+    p_ui.add_argument("--no-console-fetch", action="store_true", default=False,
+                      help="Do not clone the console from git if it is missing (air-gapped use)")
+    p_ui.add_argument("--update", action="store_true", default=False,
+                      help="Fetch the latest console build from git, verify it and swap it in (keeps the previous "
+                           "build for --rollback). Never runs automatically.")
+    p_ui.add_argument("--check", action="store_true", default=False,
+                      help="With --update: only report the available console version")
+    p_ui.add_argument("--rollback", action="store_true", default=False,
+                      help="With --update: restore the previous console build")
+    p_ui.add_argument("--unsafe-bind", action="store_true", default=False,
+                      help="DANGEROUS: allow a non-loopback bind address")
+    p_ui.add_argument("--allow-origin", action="append", default=None, metavar="ORIGIN",
+                      help="Extra exact Origin allowed (e.g. http://127.0.0.1:5173). Never a wildcard.")
+
     # list — process / daemon management
     p_list = sub.add_parser("list", help="List MCP servers, orgs, and running daemons")
     p_list.add_argument(
@@ -4269,8 +4966,8 @@ def _main():
     )
 
     # install-hooks / uninstall-hooks / update-directives
-    sub.add_parser("install-hooks", help="Install git post-commit hook for incremental reindex")
-    sub.add_parser("uninstall-hooks", help="Remove cognirepo git hook block from post-commit")
+    sub.add_parser("install-hooks", help="Install git hooks (commit/checkout/merge/rebase) for incremental reindex")
+    sub.add_parser("uninstall-hooks", help="Remove the cognirepo git hook blocks")
     sub.add_parser(
         "update-directives",
         help="Regenerate CLAUDE.md / GEMINI.md / .cursor/rules from latest templates",
@@ -4283,19 +4980,30 @@ def _main():
         sys.exit(0)
 
     if args.command is None:
-        if sys.stdin.isatty():
-            _print_help()
-            sys.exit(0)
-        else:
-            # piped input: read from stdin and route as a single query
-            query = sys.stdin.read().strip()
-            if query:
-                _direct_ask(query, None, 5, False)
-            sys.exit(0)
+        _print_help()  # piped stdin used to be routed to a model (dead code since the CLI refactor); ask is local-only
+        sys.exit(0)
+
+    if args.command in _MODEL_STACK_COMMANDS:
+        print(_MODEL_STACK_DEPRECATION.format(cmd=args.command), file=sys.stderr)
+
+    # These treat the current directory as the repo root: they must not resolve to a parent repo's
+    # store from a subdirectory (COG-92). Every other command finds the repo's store like git does.
+    if args.command in _CWD_ONLY_COMMANDS:
+        from core.config.paths import set_upward_search  # pylint: disable=import-outside-toplevel
+        set_upward_search(False)
+
+    # Before the init guard, so that it checks the store of the repo being indexed.
+    _entered = (
+        _enter_index_target(args) if args.command == "index-repo"
+        else _enter_watch_target(args) if args.command == "watch"
+        else None
+    )
+    _where = _entered or "this directory"
+    _init_cmd = f"cd {shlex.quote(_entered)} && cognirepo init" if _entered else "cognirepo init"
 
     # ── init guard: require .cognirepo/config.json for all storage commands ──
     _INIT_EXEMPT = {"init", "setup", "doctor", "migrate-config", "setup-env", "metrics",
-                    "list", "delete", None}
+                    "list", "delete", "ui", "repos", "daemon", "agents", "models", None}
     if args.command not in _INIT_EXEMPT:
         import pathlib  # pylint: disable=import-outside-toplevel
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -4303,23 +5011,26 @@ def _main():
         if not _cfg.exists():
             # Interactive TTY: ask user if they want to use global cognirepo.
             if sys.stdin.isatty() and args.command != "serve":
-                print("No .cognirepo/ found in this directory.", file=sys.stderr)
+                print(f"No .cognirepo/ found in {_where}.", file=sys.stderr)
                 try:
                     _ans = input("Use global cognirepo? (y/n) [y]: ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     _ans = "n"
                 if _ans in ("n", "no"):
-                    print("Run:  cognirepo init", file=sys.stderr)
+                    print(f"Run:  {_init_cmd}", file=sys.stderr)
                     sys.exit(1)
                 # else: fall through — get_cognirepo_dir() auto-resolves global storage
             elif args.command != "serve":
                 print(
-                    "No .cognirepo/ found in this directory.\n"
-                    "Run:  cognirepo init\n\n"
+                    f"No .cognirepo/ found in {_where}.\n"
+                    f"Run:  {_init_cmd}\n\n"
                     "To use a global store instead: set COGNIREPO_DIR env var.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
+
+    if args.command not in _KEEP_CWD_COMMANDS:
+        _enter_repo_root(args)
 
     # ── non-routable commands ──────────────────────────────────────────────
     if args.command == "setup":
@@ -4338,52 +5049,75 @@ def _main():
         sys.exit(0)
 
     if args.command == "metrics":
+        from core.metrics import metrics_available  # pylint: disable=import-outside-toplevel
+        if not metrics_available():
+            # Fail here rather than binding the port and answering 501 on every scrape:
+            # a running server that never has metrics reads as healthy to a supervisor.
+            print(
+                "cognirepo metrics needs the optional Prometheus client.\n"
+                "Install it with:  pip install 'cognirepo[metrics]'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from interface.cli.metrics_server import run_metrics_server  # pylint: disable=import-outside-toplevel
         run_metrics_server(host=args.host, port=args.port)
         sys.exit(0)
 
+    if args.command == "ui":
+        from core.config.repo_registry import register_if_initialised  # pylint: disable=import-outside-toplevel
+        register_if_initialised(os.getcwd())  # #210: best-effort; an uninitialised directory is not recorded
+        from interface.ui.cli import run_ui  # pylint: disable=import-outside-toplevel
+        sys.exit(run_ui(args))
+
+    if args.command == "index-repo":
+        from core.config.repo_registry import register_repo  # pylint: disable=import-outside-toplevel
+        register_repo(getattr(args, "path", None) or os.getcwd())  # #210: global repo registry, best-effort
+
     if args.command == "init":
+        _parent_arg = getattr(args, "parent_repo", None)
+        if _parent_arg:
+            _perr = _org_path_error(_parent_arg)
+            if _perr is None and os.path.realpath(_parent_arg) == os.path.realpath(os.getcwd()):
+                _perr = "a repo cannot be its own parent."
+            if _perr:
+                print(f"Error: {_perr}", file=sys.stderr)
+                sys.exit(1)
         # interactive=True runs the wizard; --no-index or --non-interactive skips it
         non_interactive = getattr(args, "non_interactive", False)
         interactive = not args.no_index and not non_interactive and sys.stdin.isatty()
-        summary, kg, indexer = init_project(
-            no_index=args.no_index,
-            interactive=interactive,
-            non_interactive=non_interactive,
-            no_graph=getattr(args, "no_graph", False),
-        )
+        try:
+            summary, kg, indexer = init_project(
+                no_index=args.no_index,
+                interactive=interactive,
+                non_interactive=non_interactive,
+                no_graph=getattr(args, "no_graph", False),
+            )
+        except PermissionError as exc:  # e.g. a read-only HOME (#332)
+            print(
+                f"Error: permission denied: {exc.filename}. "
+                "Make that location writable (or set HOME to a writable directory), "
+                "then run `cognirepo init` again.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        from core.config.repo_registry import register_repo  # pylint: disable=import-outside-toplevel
+        register_repo(os.getcwd())  # #210: after init, so the store resolves to the new .cognirepo/
         if kg is not None:
             _start_watcher(".", kg, indexer, daemon=True)
 
-        # prompt for systemd auto-restart (only on Linux, skip in non-interactive)
-        if sys.platform == "linux":
-            _systemd = False
-            if non_interactive:
-                _systemd = False  # don't auto-enable systemd in scripted mode
-            elif sys.stdin.isatty():
-                print(
-                    "\nEnable systemd auto-restart? CogniRepo will restart automatically\n"
-                    "if the watcher crashes or the machine reboots. (y/N): ",
-                    end="", flush=True,
-                )
-                try:
-                    _sa = input().strip().lower()
-                    _systemd = _sa in ("y", "yes")
-                except EOFError:
-                    _systemd = False
-
-            if _systemd:
-                try:
-                    from interface.cli.daemon import write_systemd_unit  # pylint: disable=import-outside-toplevel
-                    _unit_path = write_systemd_unit(".")
-                    print(
-                        f"\n[cognirepo] systemd unit written to {_unit_path}\n"
-                        f"  To enable:\n"
-                        f"    systemctl --user enable {_unit_path}\n"
-                        f"    systemctl --user start cognirepo-watcher"
-                    )
-                except Exception:  # pylint: disable=broad-except
-                    pass
+        # Opt-in always-on watcher (#146): asked only on a terminal, default No, never in scripted mode.
+        if not non_interactive and sys.stdin.isatty():
+            print(
+                "\nStart the watcher automatically at login and restart it if it crashes?\n"
+                "(a per-repo user service; remove any time with `cognirepo watch --autostart off`) (y/N): ",
+                end="", flush=True,
+            )
+            try:
+                _auto = input().strip().lower() in ("y", "yes")
+            except EOFError:
+                _auto = False
+            if _auto:
+                _cmd_watch_autostart(os.path.abspath("."), "on")
 
         # ── org graph: register this repo ────────────────────────────────────────
         _no_link = getattr(args, "no_link", False)
@@ -4463,6 +5197,18 @@ def _main():
         sys.exit(0)
 
     if args.command == "serve":
+        from core.config.headless import is_headless  # pylint: disable=import-outside-toplevel
+        if is_headless():  # also covers the daemon proxy path below (#88)
+            print("cognirepo serve: COGNIREPO_HEADLESS is set; not serving.", file=sys.stderr)
+            sys.exit(0)
+        # Opt-in daemon (#116): when `daemon.enabled`, serve through the repo worker with a thin proxy (no tool
+        # modules imported here). Any failure BEFORE stdio is taken over falls through to the in-process server.
+        try:
+            from interface.daemon.proxy import run_proxy  # pylint: disable=import-outside-toplevel
+            if run_proxy(getattr(args, "project_dir", None)):
+                return
+        except Exception as exc:  # pylint: disable=broad-except
+            print(f"cognirepo serve: daemon unavailable ({exc}); serving in-process", file=sys.stderr)
         try:
             from interface.server.mcp_server import run_server  # pylint: disable=import-outside-toplevel
         except ImportError as exc:
@@ -4487,74 +5233,90 @@ def _main():
             _supported_exts = set(supported_extensions())  # COGNIREPO-154: one source of truth
             _remove_lock = getattr(args, "remove_lock", None)
             try:
-                # staged + unstaged changes relative to HEAD
-                _diff = _sp.check_output(
-                    ["git", "diff", "--name-only", "HEAD"],
-                    stderr=_sp.DEVNULL,
-                    text=True,
-                ).splitlines()
-                # untracked files (new files not yet committed)
-                _untracked = _sp.check_output(
-                    ["git", "ls-files", "--others", "--exclude-standard"],
-                    stderr=_sp.DEVNULL,
-                    text=True,
-                ).splitlines()
-            except (_sp.CalledProcessError, FileNotFoundError):
-                # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
-                print(
-                    "Error: index-repo --changed-only: cannot list changed files via git "
-                    "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
-                    "  Run `cognirepo index-repo .` for a full reindex.",
-                    file=sys.stderr,
-                )
+                try:
+                    # staged + unstaged changes relative to HEAD. --no-renames: with rename detection
+                    # (git's default) a `git mv` lists only the NEW path, so the old path's symbols
+                    # were never tombstoned (COG-34). Now it is one deletion plus one addition.
+                    _diff = _sp.check_output(
+                        ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                    # untracked files (new files not yet committed)
+                    _untracked = _sp.check_output(
+                        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                except (_sp.CalledProcessError, FileNotFoundError):
+                    # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
+                    print(
+                        "Error: index-repo --changed-only: cannot list changed files via git "
+                        "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
+                        "  Run `cognirepo index-repo .` for a full reindex.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                _changed = [
+                    f for f in _diff + _untracked
+                    if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
+                ]
+                # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
+                _deleted = [
+                    f for f in _diff
+                    if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
+                ]
+                if _changed or _deleted:
+                    _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)
+                    print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
+                          + (" …" if len(_changed) > 5 else ""))
+                else:
+                    _failed = []
+                    print("No changed files detected.")
+                _rc = _report_incremental_failures(_failed)
+                if _rc == 0:    # a run that dropped files must not record this commit as fully indexed
+                    _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
+            finally:
                 _remove_lock_file(_remove_lock)
-                sys.exit(1)
-            _changed = [
-                f for f in _diff + _untracked
-                if os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
-            ]
-            if _changed:
-                _indexed = _incremental_index(_changed, "--changed-only", embed=not args.no_embed)
-                print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
-                      + (" …" if len(_changed) > 5 else ""))
-            else:
-                print("No changed files detected.")
-            _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
-            _remove_lock_file(_remove_lock)
+            if _rc:
+                sys.exit(_rc)
             return
 
         # ── selective reindex (--files) ──────────────────────────────────────
         if getattr(args, "files", None):
-            _files = [f for f in args.files if os.path.isfile(os.path.abspath(f))]
-            _indexed = _incremental_index(_files, "--files", embed=not args.no_embed)
-            print(f"Re-indexed {_indexed} file(s).")
+            try:
+                # Paths that no longer exist are deletions: _incremental_index tombstones them (#169).
+                _files = [f for f in args.files if not os.path.isdir(os.path.abspath(f))]
+                _indexed, _failed = _incremental_index(_files, "--files", embed=not args.no_embed)
+                print(f"Re-indexed {_indexed} file(s).")
+                _rc = _report_incremental_failures(_failed)
+                if _rc:
+                    sys.exit(_rc)
+            finally:
+                _remove_lock_file(getattr(args, "remove_lock", None))
             return
         # ── full repo walk ────────────────────────────────────────────────────
+        # COG-134: the sentinel goes however the run ends, and before the watcher starts.
         try:
-            _skip_graph_arg = True if args.no_graph else None
-            _tier_arg = getattr(args, "tier", None)
-            if _tier_arg is not None:
-                _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
-            summary, kg, indexer = _direct_index(
-                args.path, embed=not args.no_embed,
-                skip_graph=_skip_graph_arg, tier=_tier_arg,
-            )
-        except Exception as exc:  # pylint: disable=broad-except
-            log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
-            print(
-                f"Error: indexing failed — {exc}\n"
-                f"Details logged to {log_path}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        _print_results(summary)
-        _cmd_coverage()
-        _remove_lock = getattr(args, "remove_lock", None)
-        if _remove_lock and os.path.exists(_remove_lock):
             try:
-                os.remove(_remove_lock)
-            except OSError:
-                pass
+                _skip_graph_arg = True if args.no_graph else None
+                _tier_arg = getattr(args, "tier", None)
+                if _tier_arg is not None:
+                    _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
+                summary, kg, indexer = _direct_index(
+                    args.path, embed=not args.no_embed,
+                    skip_graph=_skip_graph_arg, tier=_tier_arg,
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
+                print(
+                    f"Error: indexing failed — {exc}\n"
+                    f"Details logged to {log_path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            _print_results(summary)
+            _cmd_coverage()
+        finally:
+            _remove_lock_file(getattr(args, "remove_lock", None))
         if not args.no_watch:
             _start_watcher(args.path, kg, indexer, daemon=args.daemon)
         return
@@ -4589,19 +5351,25 @@ def _main():
 
     if args.command == "prune":
         from ops.cron.prune_memory import prune  # pylint: disable=import-outside-toplevel
-        from ops.cron.prune_memory import DEFAULT_THRESHOLD  # pylint: disable=import-outside-toplevel
-        threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLD
+        from ops.cron.prune_memory import AGGRESSIVE_THRESHOLD, DEFAULT_THRESHOLD  # pylint: disable=import-outside-toplevel
+        # Pick the threshold first. `--aggressive` used to run a full default-threshold prune and then a second
+        # aggressive one, so the milder pass had already deleted memories before the user's choice applied.
+        if args.threshold is not None:
+            threshold = args.threshold
+        else:
+            threshold = AGGRESSIVE_THRESHOLD if args.aggressive else DEFAULT_THRESHOLD
         result = prune(
             threshold=threshold,
             dry_run=args.dry_run,
             archive=args.archive,
             verbose=args.verbose or args.dry_run,
         )
-        if args.aggressive and args.threshold is None:
-            from ops.cron.prune_memory import AGGRESSIVE_THRESHOLD  # pylint: disable=import-outside-toplevel
-            result = prune(threshold=AGGRESSIVE_THRESHOLD, dry_run=args.dry_run,
-                           archive=args.archive, verbose=args.verbose or args.dry_run)
-        _print_results(result)
+        if args.json:
+            print(json.dumps(result, separators=(",", ":")))
+        else:
+            _print_results(result)
+        if result.get("status") == "error":
+            sys.exit(1)
         return
 
     if args.command == "seed":
@@ -4624,6 +5392,7 @@ def _main():
             "gemini": "GEMINI_API_KEY",
             "grok": "GROK_API_KEY",
             "openai": "OPENAI_API_KEY",
+            "gateway": "COGNIREPO_GATEWAY_API_KEY",
         }
         providers_to_test = (
             [args.provider] if args.provider
@@ -4631,7 +5400,8 @@ def _main():
         )
         if not providers_to_test:
             print("No API keys found. Set ANTHROPIC_API_KEY, GEMINI_API_KEY, "
-                  "GROK_API_KEY, or OPENAI_API_KEY and try again.")
+                  "GROK_API_KEY, OPENAI_API_KEY, or COGNIREPO_GATEWAY_API_KEY "
+                  "(plus COGNIREPO_GATEWAY_BASE_URL) and try again.")
             sys.exit(1)
         exit_code = 0
         for prov in providers_to_test:
@@ -4653,45 +5423,97 @@ def _main():
         sys.exit(_cmd_verify_index(verbose=args.verbose))
 
     if args.command == "summarize":
-        from intelligence.indexer.summarizer import SummarizationEngine  # pylint: disable=import-outside-toplevel
-        from interface.tools.bg_progress import TaskProgress, launch_progress_ui  # pylint: disable=import-outside-toplevel
-        engine = SummarizationEngine(
-            progress_factory=TaskProgress, launch_progress_ui_fn=launch_progress_ui,
+        from intelligence.indexer.summarizer import (  # pylint: disable=import-outside-toplevel
+            SummarizationEngine,
+            _normalize_scope_prefix,
         )
+        from interface.tools.bg_progress import TaskProgress, launch_progress_ui  # pylint: disable=import-outside-toplevel
+
         scope = getattr(args, "scope", None)
-        embed_only = getattr(args, "embed_only", False)
-        if embed_only:
-            # Background pass: load existing summaries.json and embed into FAISS only.
-            import json as _json  # pylint: disable=import-outside-toplevel
-            from core.config.paths import get_path as _gp  # pylint: disable=import-outside-toplevel
-            _sum_path = _gp("index/summaries.json")
-            if os.path.exists(_sum_path):
-                with open(_sum_path, encoding="utf-8") as _sf:
-                    _existing = _json.load(_sf)
-                _file_sums = _existing.get("_structured", {}).get("files", {})
-                if _file_sums:
-                    from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
-                    from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
-                    _kg = KnowledgeGraph()
-                    _idx = ASTIndexer(graph=_kg)
-                    _idx.load()
-                    engine._embed_summaries(_idx, _file_sums)
-                    _idx.save()
-                    print(f"Summary embeddings done: {len(_file_sums)} files.")
-            else:
-                print("No summaries.json found — run 'cognirepo summarize' first.")
+        scope_prefix: str | None = None
+        if scope is not None:
+            try:
+                scope_prefix = _normalize_scope_prefix(scope, os.getcwd())
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
+
+        engine = SummarizationEngine(
+            progress_factory=TaskProgress,
+            launch_progress_ui_fn=launch_progress_ui,
+        )
+
+        if getattr(args, "embed_only", False):
+            # Tier-2 background pass: skip text summarization; only embed
+            # existing summaries.json into FAISS.
+            from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+            from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
+            from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+
+            _sums_path = get_path("index/summaries.json")
+            if not os.path.exists(_sums_path):
+                print(
+                    "Error: index/summaries.json not found — run `cognirepo summarize` first.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            with open(_sums_path, encoding="utf-8") as _sf:
+                _existing = json.load(_sf)
+            _file_sums = _existing.get("_structured", {}).get("files", {})
+            if scope_prefix:
+                _file_sums = {
+                    k: v
+                    for k, v in _file_sums.items()
+                    if k.replace("\\", "/").startswith(scope_prefix)
+                }
+            if not _file_sums:
+                if scope is not None:
+                    print(
+                        f"Error: no summaries found under scope '{scope}'.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print("No file summaries found in summaries.json — nothing to embed.")
+                return
+            kg = KnowledgeGraph()
+            indexer = ASTIndexer(graph=kg)
+            indexer.load()
+            engine._embed_summaries(indexer, _file_sums)
+            print(f"Embedded {len(_file_sums)} file summaries into FAISS.")
             return
+
         result = engine.run_full_summarization(scope=scope)
-        print("\n--- Repository Summary ---")
-        print(result["repo"])
-        dir_count = len(result.get("directories", {}))
-        file_count = len(result.get("files", {}))
-        print(f"\nSummarized {file_count} files across {dir_count} directories.")
+        if scope is not None and not result.get("files"):
+            print(
+                f"Error: no indexed files matched scope '{scope}'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"\n{result['repo']}")
+        print(f"\nDirectories summarized : {len(result['directories'])}")
+        print(f"Files summarized       : {len(result['files'])}")
         print("Summaries saved to .cognirepo/index/summaries.json")
         return
 
     if args.command == "coverage":
         sys.exit(_cmd_coverage())
+
+    if args.command in ("doctor", "prime"):
+        from core.config.repo_registry import register_if_initialised  # pylint: disable=import-outside-toplevel
+        register_if_initialised(os.getcwd())  # #210: best-effort registry entry for repos that are merely used
+
+    if args.command == "repos":
+        sys.exit(_cmd_repos(args))
+
+    if args.command == "agents":
+        sys.exit(_cmd_agents(args))
+
+    if args.command == "models":
+        sys.exit(_cmd_models(args))
+
+    if args.command == "daemon":
+        from interface.daemon.cli import run as _daemon_run  # pylint: disable=import-outside-toplevel
+        sys.exit(_daemon_run(args))
 
     if args.command == "doctor":
         if getattr(args, "resources", False):
@@ -4704,6 +5526,9 @@ def _main():
     if args.command == "prime":
         _cmd_prime(as_json=getattr(args, "json", False))
         return
+
+    if args.command == "encrypt-stores":
+        sys.exit(_cmd_encrypt_stores(decrypt=args.decrypt, dry_run=args.dry_run))
 
     if args.command == "insights":
         _cmd_insights(since=getattr(args, "since", "90d"))
@@ -4757,8 +5582,25 @@ def _main():
                 print(f"Failed to unlink. Org '{args.org_name}' or repo path not found.")
         elif args.org_command == "link-repos":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            for _p in (args.repo_a, args.repo_b):
+                _err = _org_path_error(_p)
+                if _err:
+                    print(f"Error: {_err}", file=sys.stderr)
+                    sys.exit(1)
+            if os.path.realpath(args.repo_a) == os.path.realpath(args.repo_b):
+                print("Error: cannot link a repo to itself.", file=sys.stderr)
+                sys.exit(1)
             invalidate_org_graph()
             og = get_org_graph()
+            registered = {os.path.realpath(r) for r in og.list_repos()}
+            for _p in (args.repo_a, args.repo_b):
+                if os.path.realpath(_p) not in registered:
+                    print(
+                        f"Error: repo is not registered in the org graph: {os.path.abspath(_p)} "
+                        "(run 'cognirepo init' there first).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             og.link(args.repo_a, args.repo_b, kind=args.edge_type)
             og.save()
             print(
@@ -4849,14 +5691,6 @@ def _main():
         return
 
     if args.command == "watch":
-        if sys.platform not in ("linux", "linux2"):
-            print(
-                "ERROR: The CogniRepo background daemon currently supports Linux only.\n"
-                "On macOS/Windows, run 'cognirepo serve' for foreground MCP server mode,\n"
-                "or use 'cognirepo index-repo --no-watch' to index without a watcher.",
-                file=sys.stderr,
-            )
-            sys.exit(2)
         from interface.cli.daemon import (  # pylint: disable=import-outside-toplevel
             heartbeat_age_seconds_for_path,
             read_heartbeat,
@@ -4864,6 +5698,9 @@ def _main():
             is_watcher_running_for_path,
         )
         abs_watch_path = os.path.abspath(args.path)
+
+        if args.autostart:
+            sys.exit(_cmd_watch_autostart(abs_watch_path, args.autostart))
 
         if args.status:
             # Path-scoped: an unrelated process rooted elsewhere can own the
@@ -4921,7 +5758,7 @@ def _main():
             _start_watcher(abs_watch_path, kg, indexer, daemon=False)
             return
 
-        print("Use --status, --ensure-running or --foreground. See: cognirepo watch --help")
+        print("Use --status, --ensure-running, --serve or --autostart on|off. See: cognirepo watch --help")
         return
 
     if args.command == "install-hooks":
@@ -4996,7 +5833,10 @@ def _main():
     # ── routable commands ─────────────────────────────────────────────────
     if True:
         if args.command == "store-memory":
-            _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
+            try:
+                _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
+            except StoreUnreadableError as exc:
+                _exit_store_unreadable(exc)
 
         elif args.command == "retrieve-memory":
             results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
@@ -5012,6 +5852,10 @@ def _main():
                 key, value = args.set
                 set_preference(key, value)
                 print(f"Set {key} = {value!r}  (stored in ~/.cognirepo/user/behaviour.json)")
+                if not _behaviour_tracking_on():
+                    print("note: behaviour_tracking is off for this repo, so agents will not see this "
+                          "preference (get_user_profile / get_agent_bootstrap) until you set "
+                          "\"behaviour_tracking\": true in .cognirepo/config.json", file=sys.stderr)
             elif args.behaviour:
                 summary = get_behaviour_summary()
                 if not summary:
@@ -5044,7 +5888,10 @@ def _main():
             except json.JSONDecodeError as exc:
                 print(f"--meta must be valid JSON: {exc}", file=sys.stderr)
                 sys.exit(1)
-            _print_results(_direct_log(args.event, meta))
+            try:
+                _print_results(_direct_log(args.event, meta))
+            except StoreUnreadableError as exc:
+                _exit_store_unreadable(exc)
 
         elif args.command == "history":
             _print_results(_direct_history(args.limit))
@@ -5060,11 +5907,10 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
-                if not _locs:
-                    print(f"No definition found for: {args.name!r}")
-                    _maybe_tip_index_repo()
-                else:
-                    for _loc in _locs:
+                for _loc in _locs:
+                    if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
+                        print(_loc["hint"])
+                    else:
                         print(f"  {_loc.get('file')}:{_loc.get('line')}  "
                               f"[{_loc.get('type', 'UNKNOWN')}]")
             elif args.command == "who-calls":
@@ -5081,7 +5927,12 @@ def _main():
                 sys.exit(_cmd_graph_restore(apply=args.apply, force=args.force))
             if getattr(args, "graph_command", None) == "prune-quarantine":
                 sys.exit(_cmd_graph_prune_quarantine(days=args.days, apply=args.apply))
-            print("Usage: cognirepo graph repair|restore|prune-quarantine [--apply]")
+            if getattr(args, "graph_command", None) == "backend":
+                sys.exit(_cmd_graph_backend(as_json=args.json))
+            if getattr(args, "graph_command", None) == "migrate":
+                sys.exit(_cmd_graph_migrate(args.to, dry_run=args.dry_run, replace=args.replace,
+                                            stop_watcher=args.stop_watcher, as_json=args.json))
+            print("Usage: cognirepo graph repair|restore|prune-quarantine|backend|migrate")
             sys.exit(2)
 
         elif args.command == "mcp-setup":
@@ -5100,4 +5951,4 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("\nInterrupted, closing gracefully.")
-        sys.exit(0)
+        sys.exit(130)

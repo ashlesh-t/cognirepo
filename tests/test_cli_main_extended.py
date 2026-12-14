@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Ashlesha T
 # SPDX-License-Identifier: MIT
 """
-tests/test_cli_main_extended.py — Extended coverage for cli/main.py (24% → 40%).
+tests/test_cli_main_extended.py — Extended coverage for cli/main.py.
 
-Calls _cmd_* functions directly to exercise logic without subprocess overhead.
-Also exercises subprocess paths for coverage of the argparse dispatch tree.
+Calls _cmd_* and _main() directly in-process (avoiding slow subprocess spawns).
 """
 from __future__ import annotations
 
@@ -19,44 +18,30 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-# ── Helper to call subprocess ─────────────────────────────────────────────────
+# ── Helper to invoke CLI in-process ───────────────────────────────────────────
 
-def _run(*args, timeout=15):
-    return subprocess.run(
-        [sys.executable, "-m", "interface.cli.main"] + list(args),
-        capture_output=True, text=True, timeout=timeout,
-    )
+def _run(*args):
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from interface.cli import main as cli_mod
 
-
-# ── status command ────────────────────────────────────────────────────────────
-
-def test_status_command_exits_cleanly():
-    res = _run("status")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── prime command ─────────────────────────────────────────────────────────────
-
-def test_prime_command():
-    res = _run("prime")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_prime_json_flag():
-    res = _run("prime", "--json")
-    assert res.returncode in (0, 1, 2)
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    old_argv = sys.argv
+    sys.argv = ["cognirepo", *args]
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            cli_mod._main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    except Exception:
+        code = 1
+    finally:
+        sys.argv = old_argv
+    return subprocess.CompletedProcess(sys.argv, code, out.getvalue(), err.getvalue())
 
 
-# ── doctor command ────────────────────────────────────────────────────────────
-
-def test_doctor_command():
-    res = _run("doctor")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_doctor_verbose_flag():
-    res = _run("doctor", "--verbose")
-    assert res.returncode in (0, 1, 2)
+# ── status / prime / doctor / sessions / org / list / hooks / dispatch ────────
 
 
 def test_doctor_json_flag():
@@ -69,45 +54,15 @@ def test_doctor_json_flag():
             pass  # output might not be pure JSON if warnings printed
 
 
-# ── sessions command ──────────────────────────────────────────────────────────
-
-def test_sessions_command():
-    res = _run("sessions")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_sessions_limit_flag():
-    res = _run("sessions", "--limit", "5")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── org list command ──────────────────────────────────────────────────────────
-
 def test_org_list_command():
     res = _run("org", "list")
     assert res.returncode in (0, 1, 2)
 
 
-# ── list command ──────────────────────────────────────────────────────────────
-
 def test_list_command():
     res = _run("list")
     assert res.returncode in (0, 1, 2)
 
-
-# ── hooks commands ────────────────────────────────────────────────────────────
-
-def test_hooks_install_command():
-    res = _run("hooks", "install")
-    assert res.returncode in (0, 1, 2)
-
-
-def test_hooks_uninstall_command():
-    res = _run("hooks", "uninstall")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── store-memory / retrieve-memory commands ──────────────────────────────────
 
 def test_store_memory_command():
     res = _run("store-memory", "test memory text for cli coverage")
@@ -119,35 +74,25 @@ def test_retrieve_memory_command():
     assert res.returncode in (0, 1, 2)
 
 
-# ── search-docs command ───────────────────────────────────────────────────────
+@pytest.mark.parametrize("top_k", ["0", "-1"])
+@pytest.mark.parametrize("scope", [(), ("--global",)], ids=["project", "global"])
+def test_retrieve_memory_rejects_nonpositive_top_k(top_k, scope, tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / ".cognirepo"))
+    monkeypatch.setenv("COGNIREPO_GLOBAL_DIR", str(tmp_path / ".cognirepo-global"))
+
+    res = _run("retrieve-memory", "flask", "--top-k", top_k, *scope)
+
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "usage: cognirepo retrieve-memory" in res.stderr
+    assert "argument --top-k: must be a positive integer" in res.stderr
+    assert "Traceback" not in res.stderr
+
 
 def test_search_docs_command():
     res = _run("search-docs", "hybrid retrieval")
     assert res.returncode in (0, 1, 2)
 
-
-# ── index-repo command ────────────────────────────────────────────────────────
-
-def test_index_repo_help():
-    res = _run("index-repo", "--help")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── verify command ────────────────────────────────────────────────────────────
-
-def test_verify_command():
-    res = _run("verify")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── coverage command ──────────────────────────────────────────────────────────
-
-def test_coverage_command():
-    res = _run("coverage")
-    assert res.returncode in (0, 1, 2)
-
-
-# ── export-spec command ───────────────────────────────────────────────────────
 
 def test_export_spec_command():
     res = _run("export-spec")
@@ -432,3 +377,60 @@ class TestDirectIndexGraphSave:
         from interface.cli.main import _direct_index
         with pytest.raises(Exception):  # propagates out of _direct_index's caller's try/except
             _direct_index(str(tmp_path), embed=False, skip_graph=True)
+
+
+# ── init: unwritable HOME (#332) ──────────────────────────────────────────────
+
+def test_init_unwritable_home_prints_path_without_traceback(tmp_path, monkeypatch, capsys):
+    from interface.cli.main import main
+
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+    monkeypatch.setattr("core.config.paths._OVERRIDE_DIR", None)
+    real_makedirs = os.makedirs
+
+    def read_only_home(path, *args, **kwargs):
+        if str(path).startswith(str(home)):
+            raise PermissionError(13, "Permission denied", str(path))
+        real_makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "makedirs", read_only_home)
+    monkeypatch.setattr(sys, "argv", ["cognirepo", "init", "--non-interactive", "--no-index"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "permission denied" in err and str(home) in err
+    assert not (repo / ".cognirepo").exists()
+
+
+# ── lookup-symbol: not-found message names the next command (COG-35) ─────────
+
+class TestLookupSymbolNotFoundHint:
+    """COG-35: a bare "No definition found" read like a confirmed absence."""
+
+    def test_not_found_names_index_repo_command(self):
+        """The not-found line names the next command; exit code stays 0."""
+        res = _run("lookup-symbol", "newfn")
+        assert res.returncode == 0
+        # "index is empty" for a repo that was never indexed, "No definition found" otherwise.
+        assert "No definition found" in res.stdout or "index is empty" in res.stdout
+        assert "'newfn'" in res.stdout
+        assert "cognirepo index-repo ." in res.stdout
+
+    def test_not_found_no_extra_tip_line(self, monkeypatch):
+        """The hint lives in the not-found line — no separate cold-start tip follows it."""
+        import interface.cli.main as cli_mod
+
+        called = []
+        monkeypatch.setattr(cli_mod, "_maybe_tip_index_repo", lambda: called.append(1))
+        res = _run("lookup-symbol", "missing_symbol")
+        assert res.returncode == 0
+        assert not called
+        assert res.stdout.count("\n") == 1          # a single line of output

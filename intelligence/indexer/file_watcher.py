@@ -18,12 +18,19 @@ reindex/remove; a flush persists all of a batch's mutations with a single
 indexer.save() + graph.save() instead of one pair per event. debounce_ms: 0
 processes every event synchronously and individually (pre-debounce behavior).
 
+Events go through a bounded, coalescing FIFO (``watch_queue.WatchQueue``, #117) drained by ONE consumer thread
+in batches of at most ``indexing.batch_max`` files: ``indexing.queue_max`` caps the queue (a full queue never blocks
+the event thread — it marks an overflow and a catch-up scan reconciles the tree once the queue drains), and
+``indexing.max_latency_ms`` makes a constant stream of edits still flush. Queue state is written to
+``<store>/index/watch_queue.json`` for the control API and the metrics endpoint.
+
 NOTE: Do NOT start from `cognirepo index-repo`. The watcher is a daemon
 thread and belongs to the `cognirepo serve` or `cognirepo watch` lifecycle.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -44,6 +51,9 @@ from watchdog.observers import Observer
 from core.config.atomic import atomic_json_dump
 from core.config.paths import get_cognirepo_dir_for_repo
 from intelligence.indexer.language_registry import is_supported
+from intelligence.indexer.watch_queue import (
+    DEFAULT_BATCH_MAX, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAXSIZE, STATUS_FILE as _STATUS_FILE, WatchQueue,
+)
 
 if TYPE_CHECKING:
     from data.graph.behaviour_tracker import BehaviourTracker
@@ -51,6 +61,8 @@ if TYPE_CHECKING:
     from intelligence.indexer.ast_indexer import ASTIndexer
 
 _DEFAULT_DEBOUNCE_MS = 500
+_STATUS_MIN_INTERVAL_SECS = 1.0
+_MAX_CATCHUP_PASSES = 10
 
 # Dead + dangling ast_metadata.json/faiss_meta records to accumulate before a
 # debounced flush pays for compact_faiss()'s full index rebuild. compact_faiss()
@@ -58,6 +70,8 @@ _DEFAULT_DEBOUNCE_MS = 500
 # every live vector — too costly to run after every single keystroke-triggered
 # save. See COGNIREPO-D-B follow-up.
 _FAISS_COMPACT_DEAD_THRESHOLD = 25
+
+log = logging.getLogger(__name__)
 
 
 class RepoFileHandler(FileSystemEventHandler):
@@ -78,28 +92,57 @@ class RepoFileHandler(FileSystemEventHandler):
         self.graph = graph
         self.behaviour = behaviour
         self.session_id = session_id
-        self.debounce_ms = debounce_ms if debounce_ms is not None else self._load_debounce_ms()
+        cfg = self._load_indexing_cfg()
+        self.debounce_ms = debounce_ms if debounce_ms is not None else self._cfg_int(cfg, "debounce_ms", _DEFAULT_DEBOUNCE_MS)
+        self.batch_max = max(1, self._cfg_int(cfg, "batch_max", DEFAULT_BATCH_MAX))
+        self.max_latency_ms = max(1, self._cfg_int(cfg, "max_latency_ms", DEFAULT_MAX_LATENCY_MS))
 
         self._lock = threading.Lock()
-        self._pending: dict[str, str] = {}  # abs_path -> "reindex" | "remove"
-        self._timer: threading.Timer | None = None
-        # Serializes the *body* of flush(). self._lock only guards _pending /
-        # _timer and is released before the expensive index+save section, so
+        self._cv = threading.Condition(self._lock)
+        # abs_path -> "reindex" | "remove": bounded, coalescing, FIFO; drained by one consumer thread (#117)
+        self._wq = WatchQueue(self._cfg_int(cfg, "queue_max", DEFAULT_MAXSIZE))
+        self._consumer: threading.Thread | None = None
+        self._overflow_logged = False
+        self._last_event = 0.0
+        self._status_at = 0.0
+        # Serializes the *body* of flush(). self._lock only guards the consumer thread / condition and is
+        # never held across the expensive index+save section, so
         # two Timer threads could previously run that section concurrently and
         # mutate shared indexer.index_data / graph.G unsynchronized.
         # See COGNIREPO-D15 and the note in flush().
         self._flush_lock = threading.RLock()
 
-    def _load_debounce_ms(self) -> int:
-        """Read indexing.debounce_ms from this repo's config.json (default 500)."""
+    def _load_indexing_cfg(self) -> dict:
+        """The ``indexing`` section of this repo's config.json ({} if absent or unreadable)."""
         try:
             cfg_path = os.path.join(get_cognirepo_dir_for_repo(self.repo_root), "config.json")
             if os.path.exists(cfg_path):
                 with open(cfg_path, encoding="utf-8") as f:
-                    return int(json.load(f).get("indexing", {}).get("debounce_ms", _DEFAULT_DEBOUNCE_MS))
+                    section = json.load(f).get("indexing", {})
+                return section if isinstance(section, dict) else {}
         except (OSError, ValueError, json.JSONDecodeError):
             pass
-        return _DEFAULT_DEBOUNCE_MS
+        return {}
+
+    @staticmethod
+    def _cfg_int(cfg: dict, key: str, default: int) -> int:
+        try:
+            return int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _load_debounce_ms(self) -> int:
+        """Read indexing.debounce_ms from this repo's config.json (default 500)."""
+        return self._cfg_int(self._load_indexing_cfg(), "debounce_ms", _DEFAULT_DEBOUNCE_MS)
+
+    @property
+    def _pending(self) -> dict[str, str]:
+        """Snapshot of the queued paths (path -> action). Assigning replaces the queue's contents."""
+        return self._wq.snapshot()
+
+    @_pending.setter
+    def _pending(self, items: dict[str, str]) -> None:
+        self._wq.replace(items)
 
     # ── watchdog callbacks ────────────────────────────────────────────────────
 
@@ -141,13 +184,37 @@ class RepoFileHandler(FileSystemEventHandler):
                 else:
                     self._remove(abs_path)
             return
-        with self._lock:
-            self._pending[abs_path] = action  # last action for a path wins; dedupes bursts
-            if self._timer is not None:
-                self._timer.cancel()
-            self._timer = threading.Timer(self.debounce_ms / 1000.0, self.flush)
-            self._timer.daemon = True
-            self._timer.start()
+        outcome = self._wq.put(action, abs_path)      # coalesces by path; never blocks the event thread
+        if outcome == "overflow" and not self._overflow_logged:      # once per episode, not once per event
+            self._overflow_logged = True
+            log.warning("watcher queue full (%d paths): further new paths are not queued; a catch-up scan will "
+                        "reconcile them once it drains", self._wq.maxsize)
+        with self._cv:
+            self._last_event = time.monotonic()
+            if self._consumer is None or not self._consumer.is_alive():
+                self._consumer = threading.Thread(target=self._consume, name="cognirepo-watch-consumer", daemon=True)
+                self._consumer.start()
+            self._cv.notify_all()
+
+    def _consume(self) -> None:
+        """The single consumer: wait for a quiet ``debounce_ms`` (or ``max_latency_ms`` of continuous churn), then
+        drain. Exits as soon as the queue is empty — nothing idles between bursts, no thread per event."""
+        debounce, latency = self.debounce_ms / 1000.0, self.max_latency_ms / 1000.0
+        while True:
+            with self._cv:
+                while True:
+                    if len(self._wq) == 0 and not self._wq.overflowed:
+                        self._consumer = None
+                        return
+                    quiet = time.monotonic() - self._last_event
+                    age = self._wq.oldest_age()
+                    if quiet >= debounce or age >= latency:
+                        break
+                    self._cv.wait(timeout=max(0.01, min(debounce - quiet, latency - age) if age else debounce - quiet))
+            try:
+                self.flush()
+            except Exception as exc:  # pylint: disable=broad-except
+                print(f"[watcher] flush failed: {exc}", file=sys.stderr)
 
     def flush(self) -> None:
         """
@@ -168,16 +235,67 @@ class RepoFileHandler(FileSystemEventHandler):
             self._flush_locked()
 
     def _flush_locked(self) -> None:
-        """flush() body — callers must hold self._flush_lock."""
-        with self._lock:
-            pending = self._pending
-            self._pending = {}
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
-        if not pending:
-            return
+        """flush() body — callers must hold self._flush_lock. Drains the queue in batches of at most
+        ``batch_max`` paths; if the queue overflowed meanwhile, reconciles with a catch-up scan and drains again."""
+        passes = 0
+        while True:
+            while True:
+                batch = self._wq.take_batch(self.batch_max)
+                if not batch:
+                    break
+                started = time.monotonic()
+                self._process_batch(dict(batch))
+                self._wq.record_batch(len(batch), (time.monotonic() - started) * 1000)
+                self._publish_status()
+            if not self._wq.take_overflow():
+                break
+            self._overflow_logged = False
+            passes += 1
+            if passes > _MAX_CATCHUP_PASSES:
+                log.warning("watcher queue kept overflowing; stopping reconciliation after %d passes", passes - 1)
+                break
+            if catch_up(self) == 0:
+                log.warning("watcher queue overflowed and the catch-up scan found nothing to do (not a git "
+                            "repo?); some changes may be missed until the next index-repo")
+                break
+        self._publish_status(force=True)
 
+    def _publish_status(self, force: bool = False) -> None:
+        """Write the queue's state to ``<store>/index/watch_queue.json`` (best effort, throttled)."""
+        now = time.monotonic()
+        if not force and now - self._status_at < _STATUS_MIN_INTERVAL_SECS:
+            return
+        self._status_at = now
+        try:
+            from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
+            doc = {**self._wq.describe(), "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "pid": os.getpid(), "batch_max": self.batch_max, "debounce_ms": self.debounce_ms}
+            atomic_json_dump(os.path.join(get_cognirepo_dir_for_repo(self.repo_root), "index", _STATUS_FILE),
+                             doc, indent=None, fsync=False)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    def _follow_backend(self) -> None:
+        """If ``storage.graph_backend`` changed since this watcher started (console toggle / ``graph migrate``),
+        switch to a graph on the new backend before touching anything, so it never saves into the store that was
+        just migrated away from. The indexer and behaviour tracker hold the same graph, so they follow."""
+        try:
+            from data.graph.backend import is_current  # pylint: disable=import-outside-toplevel
+            if is_current(self.graph):
+                return
+            from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+            fresh = KnowledgeGraph()
+        except Exception:  # pylint: disable=broad-except
+            return
+        self.graph = fresh
+        for holder in (self.indexer, self.behaviour):
+            if getattr(holder, "graph", None) is not None:
+                holder.graph = fresh
+        log.info("graph backend changed; the watcher now uses %s", type(fresh).__name__)
+
+    def _process_batch(self, pending: dict[str, str]) -> None:
+        """Index, remove and persist one batch (the old flush body). Callers hold self._flush_lock."""
+        self._follow_backend()
         any_reindexed = False
         reindexed_rel_paths: list[str] = []
         removed_rel_paths: list[str] = []
@@ -197,6 +315,14 @@ class RepoFileHandler(FileSystemEventHandler):
                     touched_symbol_names |= names
             except Exception as exc:  # pylint: disable=broad-except
                 print(f"[watcher] error processing {action} for {abs_path}: {exc}", file=sys.stderr)
+
+        try:
+            from intelligence.indexer import tombstones  # pylint: disable=import-outside-toplevel
+            tombstones.clear(removed_rel_paths)     # removed here: nothing left to purge later
+            # Collect deletions a hook tombstoned earlier whose grace window has passed (#169).
+            touched_symbol_names |= self.indexer.purge_tombstones(root=self.repo_root)
+        except Exception as exc:  # pylint: disable=broad-except
+            print(f"[watcher] tombstone purge failed: {exc}", file=sys.stderr)
 
         self.indexer._build_reverse_index()  # pylint: disable=protected-access
         # Scoped stub resolution: reconcile only the symbols this batch touched
@@ -231,6 +357,8 @@ class RepoFileHandler(FileSystemEventHandler):
             save_error = f"{save_error + '; ' if save_error else ''}graph.save failed: {exc}"
             print(f"[watcher] graph.save failed: {exc}", file=sys.stderr)
 
+        if save_error is None:
+            self.indexer.finish_tombstones()      # purge persisted: the tombstones can go (#169)
         self._write_last_watcher_reindex(reindexed_rel_paths, removed_rel_paths, error=save_error)
 
         if any_reindexed:
@@ -283,6 +411,7 @@ class RepoFileHandler(FileSystemEventHandler):
         ok, reason = self.graph.incremental_base_status(
             len(getattr(self.indexer, "index_data", {}).get("files", {}))
         )
+        self._graph_skipped = None if ok else reason     # surfaced in last_watcher_reindex.json (#211)
         if not ok:
             if not getattr(self, "_warned_incomplete_base", False):
                 self._warned_incomplete_base = True
@@ -346,6 +475,10 @@ class RepoFileHandler(FileSystemEventHandler):
                 # so a partially-applied batch is visible to `doctor` and to
                 # anyone reading the trail, instead of looking like a success.
                 "error": error,
+                # Why the graph was NOT saved this batch (watcher refuses a base that is not a
+                # complete graph, COGNIREPO-122); None when it was saved. Lets the console say
+                # "run a full index-repo once" instead of the graph silently never updating (#211).
+                "graph_skipped": getattr(self, "_graph_skipped", None),
             }
             path = os.path.join(get_cognirepo_dir_for_repo(self.repo_root), "index", "last_watcher_reindex.json")
             # status trail: atomic replace so readers never see a torn file, but no fsync —
@@ -353,6 +486,10 @@ class RepoFileHandler(FileSystemEventHandler):
             atomic_json_dump(path, record, indent=2, fsync=False)
         except Exception as exc:  # pylint: disable=broad-except
             print(f"[watcher] failed to write last_watcher_reindex.json: {exc}", file=sys.stderr)
+        if reindexed or removed or error:    # live event for the console (#207); best-effort, never raises
+            from core import events  # pylint: disable=import-outside-toplevel
+            events.emit("watcher.reindex", store_dir=str(get_cognirepo_dir_for_repo(self.repo_root)),
+                        session_id=self.session_id, reindexed=reindexed, removed=removed, error=error)
 
     # ── mutate-only helpers (no save/side-effects — used by flush()'s batch) ──
 
@@ -390,24 +527,7 @@ class RepoFileHandler(FileSystemEventHandler):
         defined in the file — for scoped call-stub resolution in flush()).
         """
         rel_path = os.path.relpath(abs_path, self.repo_root)
-        existing = self.indexer.index_data.get("files", {}).get(rel_path, {})
-        old_names = {s["name"] for s in existing.get("symbols", [])}
-        old_ids = [
-            s["faiss_id"]
-            for s in existing.get("symbols", [])
-            if s.get("faiss_id", -1) >= 0
-        ]
-        if old_ids and self.indexer.faiss_index is not None:
-            try:
-                import numpy as np  # pylint: disable=import-outside-toplevel
-                self.indexer.faiss_index.remove_ids(np.array(old_ids, dtype=np.int64))
-            except Exception as _exc:  # pylint: disable=broad-except
-                import logging as _logging  # pylint: disable=import-outside-toplevel
-                _logging.getLogger(__name__).warning("FAISS remove_ids failed for %s: %s", abs_path, _exc)
-
-        self.graph.remove_file_nodes(rel_path)
-        self.indexer.index_data["files"].pop(rel_path, None)
-        self.indexer.note_file_removed(rel_path)  # rebase-on-save must delete it from a newer disk copy too
+        old_names = self.indexer.remove_file(rel_path)   # shared with index-repo --files (#169)
         return rel_path, old_names
 
     # ── synchronous single-event helpers (debounce_ms=0, or direct calls) ────
@@ -490,21 +610,102 @@ class RepoFileHandler(FileSystemEventHandler):
             print(f"[watcher] error re-indexing {abs_path}: {exc}", file=sys.stderr)
 
 
+def _parse_ts(value: str) -> float | None:
+    """ISO-8601 ``indexed_at`` -> epoch seconds, or None if it is missing or unparseable."""
+    from datetime import datetime  # pylint: disable=import-outside-toplevel
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def find_stale_paths(repo_root: str, indexed_files: dict) -> tuple[list[str], list[str]]:
+    """Compare the working tree with the AST index; returns ``(changed, removed)`` as absolute paths.
+
+    Used on watcher start to cover downtime: nothing was observing while the watcher was down, so
+    edits made then are in neither the index nor any event queue. *changed* are supported files
+    that are new to the index or modified after their record's ``indexed_at``; *removed* are
+    indexed files that are no longer on disk. Candidates come from ``git ls-files`` (tracked plus
+    untracked-not-ignored), so ignore rules match ``index-repo`` / ``--changed-only``. Not a git
+    repo (or git missing) -> ``([], [])`` rather than guessing; the live events still work.
+    Cheap on purpose: stat() only. A touched-but-identical file is queued, and ``index_file``'s
+    sha256 check then skips it.
+    """
+    import subprocess  # pylint: disable=import-outside-toplevel
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            cwd=repo_root, stderr=subprocess.DEVNULL,
+        ).decode("utf-8", "surrogateescape")
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return [], []
+    # `--cached` still lists a tracked file that was deleted from the working tree, so existence
+    # is decided by stat(), not by git: a vanished file must fall through to `removed` below.
+    mtimes: dict[str, float] = {}
+    for rel in out.split("\0"):
+        if rel and is_supported(Path(rel)):
+            try:
+                mtimes[rel] = os.stat(os.path.join(repo_root, rel)).st_mtime
+            except OSError:
+                pass
+
+    changed: list[str] = []
+    for rel, mtime in mtimes.items():
+        abs_path = os.path.join(repo_root, rel)
+        rec = indexed_files.get(rel)
+        indexed_at = _parse_ts(rec.get("indexed_at", "")) if rec else None
+        if rec is None or indexed_at is None or mtime > indexed_at:
+            changed.append(abs_path)
+
+    removed = [
+        os.path.join(repo_root, rel) for rel in indexed_files
+        if rel not in mtimes and is_supported(Path(rel))
+        and not os.path.exists(os.path.join(repo_root, rel))
+    ]
+    return changed, removed
+
+
+def catch_up(handler: RepoFileHandler) -> int:
+    """Queue whatever changed while no watcher was running; returns how many paths were queued.
+
+    Goes through the handler's normal debounced queue, so the batch is indexed, saved and
+    tombstoned by exactly the code that handles live events.
+    """
+    try:
+        changed, removed = find_stale_paths(handler.repo_root, handler.indexer.index_data.get("files", {}))
+    except Exception as exc:  # pylint: disable=broad-except
+        log.warning("watcher catch-up scan failed (%s); live events still work", exc)
+        return 0
+    for path in changed:
+        handler._queue("reindex", path)  # pylint: disable=protected-access
+    for path in removed:
+        handler._queue("remove", path)  # pylint: disable=protected-access
+    if changed or removed:
+        log.info("watcher catch-up: %d changed, %d removed since the last index", len(changed), len(removed))
+    return len(changed) + len(removed)
+
+
 def create_watcher(
     repo_root: str,
     indexer: "ASTIndexer",
     graph: "KnowledgeGraph",
     behaviour: "BehaviourTracker",
     session_id: str,
+    catch_up_on_start: bool = False,
 ) -> Observer:
     """
     Create, schedule, and start a watchdog Observer.
     Caller must call observer.stop() / observer.join() on shutdown — do that
     via stop_watching() below, which also flushes any pending debounced events.
+
+    ``catch_up_on_start`` first queues files changed while nothing was watching (see ``catch_up``);
+    the observer is already running, so an edit made during the scan is queued too.
     """
     handler = RepoFileHandler(repo_root, indexer, graph, behaviour, session_id)
     observer = Observer()
     observer.schedule(handler, repo_root, recursive=True)
     observer._cognirepo_handler = handler  # pylint: disable=protected-access
     observer.start()
+    if catch_up_on_start:
+        catch_up(handler)
     return observer

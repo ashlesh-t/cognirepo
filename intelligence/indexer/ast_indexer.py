@@ -46,6 +46,7 @@ import numpy as np
 import warnings
 
 from core.config.atomic import atomic_json_dump, atomic_path
+from core.config.generation import GenerationStore
 from core.config.lock import StoreBusy
 from core.config.safe_read import StoreUnreadableError, quarantine_if_stably_corrupt, read_retry
 from data.graph.knowledge_graph import KnowledgeGraph, NodeType, EdgeType
@@ -55,6 +56,7 @@ from intelligence.indexer.index_utils import SymbolTable, build_symbol_table_fro
 from intelligence.indexer.language_registry import (
     _get_language,
     is_supported,
+    known_extensions,
     lang_label,
     lang_name,
 )
@@ -63,6 +65,7 @@ from data.memory.embeddings import get_model
 log = logging.getLogger(__name__)
 
 from core.config.paths import get_path
+from intelligence.indexer import tombstones as _tombstones
 
 def _ast_index_file() -> str:
     return get_path("index/ast_index.json")
@@ -75,6 +78,32 @@ def _ast_meta_file() -> str:
 
 def _manifest_file() -> str:
     return get_path("index/manifest.json")
+
+
+def _visible(locations: list[dict]) -> list[dict]:
+    """Drop locations in files tombstoned by a deletion (COGNIREPO-169)."""
+    gone = _tombstones.hidden()
+    return [loc for loc in locations if loc["file"] not in gone] if gone else locations
+
+
+def _ast_gen_store() -> GenerationStore:
+    """The generation store holding the AST group (COGNIREPO-140)."""
+    return GenerationStore(get_path("index/ast.gen"))
+
+
+def _group_paths() -> tuple[str, str, str]:
+    """(ast_index.json, ast.index, ast_metadata.json) of ONE generation — the one CURRENT names.
+
+    The three files are only mutually consistent within a single generation, so a reader must
+    take all of them from the same place (see ``GenerationStore.resolve`` for when the flat
+    ``index/`` files are used instead).
+    """
+    got = _ast_gen_store().resolve({
+        "ast_index.json": _ast_index_file(),
+        "ast.index": _ast_faiss_file(),
+        "ast_metadata.json": _ast_meta_file(),
+    })
+    return got["ast_index.json"], got["ast.index"], got["ast_metadata.json"]
 
 
 #: how long the Tier-2 queue file lock is waited for before StoreBusy (write/trim, and the initial read)
@@ -169,14 +198,31 @@ _SIMILARITY_SYMBOL_CEILING: int = 20_000
 
 
 
-def _effective_skip_dirs() -> frozenset[str]:
-    """Return _SKIP_DIRS adjusted by .cognirepo/config.json.
+# Directories skipped for git-tracked files (COG-132). `git ls-files` already says what the
+# project owns, so only third-party dependency trees and VCS/internal dirs are dropped. Names
+# like bin/, build/, logs/, env/ or gen/ hold first-party source in real repos (celery/bin,
+# moby api/types/build), so they stay indexed; committed build output such as dist/ can be
+# excluded per repo with `indexing.skip_dirs`. Repos without git use the full _SKIP_DIRS.
+_GIT_TRACKED_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".svn", ".hg", ".cognirepo",
+    "vendor", "third_party", "node_modules", "site-packages",
+    "Pods", "Carthage", "venv", ".venv",
+    "__pypackages__", "bower_components", "jspm_packages", "_vendor",
+})
+
+
+def _effective_skip_dirs(git_tracked: bool = False) -> frozenset[str]:
+    """Return the skip set adjusted by .cognirepo/config.json.
+
+    ``git_tracked=True`` starts from the narrower _GIT_TRACKED_SKIP_DIRS (see above);
+    otherwise from _SKIP_DIRS.
 
     config.json → "indexing": {
         "skip_dirs":   [...],   # extra dirs to skip (merged with defaults)
         "unskip_dirs": [...]    # default-skipped dirs to index anyway
     }
     """
+    base = _GIT_TRACKED_SKIP_DIRS if git_tracked else _SKIP_DIRS
     try:
         with open(get_path("config.json"), encoding="utf-8") as _f:
             _cfg = json.load(_f)
@@ -184,10 +230,10 @@ def _effective_skip_dirs() -> frozenset[str]:
         extra: list[str] = _indexing.get("skip_dirs", [])
         unskip: list[str] = _indexing.get("unskip_dirs", [])
         if extra or unskip:
-            return (_SKIP_DIRS | frozenset(extra)) - frozenset(unskip)
+            return (base | frozenset(extra)) - frozenset(unskip)
     except Exception:  # pylint: disable=broad-except
         pass
-    return _SKIP_DIRS
+    return base
 
 
 def _effective_max_file_bytes() -> int:
@@ -327,7 +373,8 @@ def _sha256_file(path: str) -> str:
 
 
 def _write_manifest(repo_root: str | None = None, symbol_count: int = 0, file_count: int = 0,
-                    git_commit: str | None = None) -> None:
+                    git_commit: str | None = None, *, group_dir: str | None = None,
+                    vector_count: int | None = None) -> None:
     """
     Write .cognirepo/index/manifest.json after a successful index run.
 
@@ -339,7 +386,14 @@ def _write_manifest(repo_root: str | None = None, symbol_count: int = 0, file_co
     The manifest ties the index state to a git commit SHA and records
     platform metadata so architecture mismatches can be detected on load.
     Run `cognirepo verify-index` to check integrity at any time.
+
+    ``group_dir``: write into (and checksum the files of) that generation directory instead of
+    the flat ``index/`` files — ``ASTIndexer.save`` does this so the manifest is part of the
+    atomically published group (COGNIREPO-140).
     """
+    def _p(name: str, flat: str) -> str:
+        return os.path.join(group_dir, name) if group_dir else flat
+
     manifest = {
         "git_commit": git_commit if git_commit is not None else _git_head(repo_root),
         "indexed_at": _now(),
@@ -350,15 +404,17 @@ def _write_manifest(repo_root: str | None = None, symbol_count: int = 0, file_co
             "faiss": faiss.__version__,
         },
         "index_checksums": {
-            "ast_index.json": _sha256_file(_ast_index_file()),
-            "ast.index":      _sha256_file(_ast_faiss_file()),
-            "ast_metadata.json": _sha256_file(_ast_meta_file()),
+            "ast_index.json": _sha256_file(_p("ast_index.json", _ast_index_file())),
+            "ast.index":      _sha256_file(_p("ast.index", _ast_faiss_file())),
+            "ast_metadata.json": _sha256_file(_p("ast_metadata.json", _ast_meta_file())),
         },
         "source_file_count": file_count,
         "symbol_count": symbol_count,
     }
+    if vector_count is not None:     # vectors in ast.index; exposed as cognirepo_index_vectors (#212)
+        manifest["vector_count"] = vector_count
     try:
-        atomic_json_dump(_manifest_file(), manifest, indent=2)
+        atomic_json_dump(_p("manifest.json", _manifest_file()), manifest, indent=2)
     except OSError as exc:
         log.warning("Could not write index manifest: %s", exc)
 
@@ -860,6 +916,26 @@ _PROPERTY_SYMBOL_BUILDERS = {
 }
 
 
+def _ts_cpp_function_name(node):
+    """Find the unqualified name in a C++ function definition's declarator."""
+    if node.child_by_field_name("type") is None:
+        # In particular, a constructor would otherwise share its class's graph ID.
+        return None
+
+    declarator = node.child_by_field_name("declarator")
+    while declarator is not None and not declarator.is_missing:
+        if declarator.type in ("identifier", "field_identifier", "operator_name"):
+            return declarator
+        if declarator.type in ("qualified_identifier", "template_function", "template_method"):
+            declarator = declarator.child_by_field_name("name")
+        elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
+            # These grammar nodes wrap the declarator without a named field.
+            declarator = next((child for child in declarator.named_children if not child.is_extra), None)
+        else:
+            declarator = declarator.child_by_field_name("declarator")
+    return None
+
+
 def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] | None" = None) -> None:
     """Walk a tree-sitter tree and append symbol dicts to *out*."""
     # `decorated_definition` wraps a decorator list + the actual function/class.
@@ -876,7 +952,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
     if prop_builder is not None:
         out.extend(prop_builder(node, source, lang))
     elif node.type in _TS_FUNCTION_TYPES or node.type in _TS_LANG_FUNCTION_TYPES.get(lang, ()):
-        name_node = node.child_by_field_name("name")
+        is_cpp_definition = lang == "cpp" and node.type == "function_definition"
+        name_node = _ts_cpp_function_name(node) if is_cpp_definition else node.child_by_field_name("name")
         if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
             # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
             # keyword token
@@ -908,6 +985,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 docstring=_ts_docstring(node, source, ext),
                 decorators=fn_decs,
                 dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
+                # A leading annotation macro can start the C++ definition above its name.
+                span=(name_node, node) if is_cpp_definition else None,
             ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
         name_node = node.child_by_field_name("name")
@@ -1519,15 +1598,26 @@ def _expand_from_entry_points(
 def _git_tracked_files(repo_root: str) -> "set[str] | None":
     try:
         proc = subprocess.run(
-            ["git", "-C", repo_root, "ls-files", "--recurse-submodules"],
-            capture_output=True, text=True, timeout=15,
+            ["git", "-C", repo_root, "ls-files", "--recurse-submodules", "-z"],
+            capture_output=True, timeout=15,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
-    paths = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    out = proc.stdout.decode("utf-8", "surrogateescape")
+    paths = {entry for entry in out.split("\0") if entry}
     return paths if paths else None
+
+
+def _filter_skip_dirs(paths: "set[str]", skip_dirs: "frozenset[str]") -> "set[str]":
+    """Drop git-tracked paths that sit under any directory named in *skip_dirs*.
+
+    Mirrors the non-git ``os.walk`` pruning (directory components only, never the
+    filename), so a tracked ``vendor/x.py`` is skipped exactly like an untracked one.
+    Opt back in per directory name with ``indexing.unskip_dirs`` in config.json.
+    """
+    return {p for p in paths if not any(part in skip_dirs for part in p.split("/")[:-1])}
 
 
 class ASTIndexer:
@@ -1730,43 +1820,47 @@ class ASTIndexer:
 
     # ── public API ────────────────────────────────────────────────────────────
 
-    def _batch_embed_pending(self, batch_size: int = 256) -> None:
-        """Encode all deferred embed texts in one batched model.encode() call.
+    def _batch_embed_pending(self, batch_size: int | None = None) -> None:
+        """Embed the deferred texts and add them to FAISS, a window at a time.
 
-        Collecting texts across all files and encoding them together is 20-50x
-        faster than one encode() call per symbol because the transformer GPU/CPU
-        kernel amortises overhead across the full batch.
+        Texts go to the model in small bounded batches (``embedding.batch_size``, see
+        :func:`data.memory.embeddings.embed_many`) because fastembed's own default of 256 peaked at ~5 GB on a
+        10k-symbol repo (#98/#105). Each window's vectors are added to FAISS before the next window starts, so if
+        embedding stops part-way (circuit breaker open, model error) the work already done is kept, the remaining
+        symbols keep ``faiss_id == -1`` exactly as with ``--no-embed``, and they stay in ``_pending_embeds`` for a
+        later flush to retry.
         """
         pending = getattr(self, "_pending_embeds", [])
         if not pending:
             return
-        texts = [p[0] for p in pending]
-        print(f"  Embedding {len(texts):,} texts in batches of {batch_size}…")
+        from data.memory.embeddings import embed_batch_size, embed_many  # pylint: disable=import-outside-toplevel
+        size = batch_size or embed_batch_size()
+        total = len(pending)
+        print(f"  Embedding {total:,} texts in batches of {size}…")
+        window = max(size, 512)
+        done = 0
         try:
-            import numpy as _np  # pylint: disable=import-outside-toplevel
             from tqdm import tqdm  # pylint: disable=import-outside-toplevel
-            _embed_gen = self.model.embed(texts)
-            _vecs_list = list(tqdm(
-                _embed_gen,
-                total=len(texts),
-                desc="Embedding",
-                unit="vec",
-                dynamic_ncols=True,
-            ))
-            vecs = _np.array(_vecs_list).astype("float32")
+            with tqdm(total=total, desc="Embedding", unit="vec", dynamic_ncols=True) as bar:
+                while self._pending_embeds:
+                    chunk = self._pending_embeds[:window]
+                    vecs = embed_many(self.model, [p[0] for p in chunk], batch_size=size, progress=bar.update)
+                    for vec, (_, meta, sym) in zip(vecs, chunk):
+                        faiss_id = len(self.faiss_meta)
+                        self.faiss_index.add_with_ids(
+                            np.array([vec], dtype="float32"),
+                            np.array([faiss_id], dtype=np.int64),
+                        )
+                        self.faiss_meta.append(meta)
+                        if sym is not None:
+                            sym["faiss_id"] = faiss_id
+                    del self._pending_embeds[:len(chunk)]
+                    done += len(chunk)
         except Exception as exc:  # pylint: disable=broad-except
-            log.warning("Batch encode failed (%s) — skipping FAISS embed", exc)
-            return
-        for vec, (_, meta, sym) in zip(vecs, pending):
-            faiss_id = len(self.faiss_meta)
-            self.faiss_index.add_with_ids(
-                np.array([vec], dtype="float32"),
-                np.array([faiss_id], dtype=np.int64),
-            )
-            self.faiss_meta.append(meta)
-            if sym is not None:
-                sym["faiss_id"] = faiss_id
-        self._pending_embeds.clear()
+            log.warning("Batch encode failed (%s) — %d of %d symbols embedded", exc, done, total)
+            print(f"  ⚠  Embedding stopped after {done:,} of {total:,} symbols ({type(exc).__name__}: {str(exc)[:120]}). "
+                  "The rest were indexed without vectors (symbol lookup and the graph are complete); re-run "
+                  "`cognirepo index-repo .` once memory is free to embed them.")
 
     def index_repo(
         self,
@@ -1853,6 +1947,9 @@ class ASTIndexer:
         if os.path.exists(_git_root):
             _tracked = _git_tracked_files(repo_root)
             if _tracked is not None:
+                # git ls-files returns vendored/generated files too; re-apply the
+                # dependency-dir rule (COG-28 / #308); only dependency dirs, see COG-132.
+                _tracked = _filter_skip_dirs(_tracked, _effective_skip_dirs(git_tracked=True))
                 _entries = _find_entry_points(_tracked)
                 if _entries:
                     _bfs_weights = _expand_from_entry_points(_entries, _tracked, repo_root)
@@ -2069,10 +2166,9 @@ class ASTIndexer:
             print(f"  {parts}")
         if skipped_exts:
             skipped_str = ", ".join(sorted(skipped_exts))
-            print(
-                f"  Unsupported extensions skipped: {skipped_str} "
-                f"(install cognirepo[languages])"
-            )
+            missing_grammars = sorted(skipped_exts.intersection(known_extensions()))
+            hint = f" (install cognirepo[languages] for {', '.join(missing_grammars)})" if missing_grammars else ""
+            print(f"  Unsupported extensions skipped: {skipped_str}{hint}")
 
         if _tier2_pending:
             print(
@@ -2125,6 +2221,8 @@ class ASTIndexer:
         self._ensure_faiss()
         if abs_path is None:
             abs_path = rel_path
+        if rel_path in _tombstones.hidden() and os.path.exists(abs_path):
+            _tombstones.clear([rel_path])   # reappeared inside the grace window (COGNIREPO-169)
 
         # ── per-file size guard (T7) ──────────────────────────────────────────
         try:
@@ -2157,7 +2255,8 @@ class ASTIndexer:
                 pass
 
         # embed + add to FAISS (skipped when embed=False / --no-embed / config/data ext)
-        embed_enabled = getattr(self, "_embed_enabled", True) and ext not in _NO_EMBED_EXTS
+        embed_enabled = (getattr(self, "_embed_enabled", True) and ext not in _NO_EMBED_EXTS
+                         and not getattr(self, "_embed_broken", False))
 
         # Pre-read source lines once per file for body-snippet enrichment
         _src_lines: list[str] = []
@@ -2199,14 +2298,27 @@ class ASTIndexer:
                     # Defer encoding — accumulate for batch encode in index_repo
                     self._pending_embeds.append((embed_text, meta, sym))  # type: ignore[attr-defined]
                 else:
-                    vec = next(iter(self.model.embed([embed_text]))).astype("float32")
-                    faiss_id = len(self.faiss_meta)
-                    self.faiss_index.add_with_ids(
-                        np.array([vec], dtype="float32"),
-                        np.array([faiss_id], dtype=np.int64),
-                    )
-                    self.faiss_meta.append(meta)
-                    sym["faiss_id"] = faiss_id
+                    # Embedding is an enhancement: when it cannot run (fastembed missing, model not
+                    # downloadable, OOM) the file must still get its AST and graph update. Letting the
+                    # error escape here left the file with NO graph nodes — they were removed above and
+                    # never re-added — and an incremental run then saved that loss. The symbol keeps
+                    # faiss_id -1, exactly as with --no-embed; stop trying for this indexer so a slow
+                    # failure (model download timeout) is paid once, not per symbol.
+                    try:
+                        vec = next(iter(self.model.embed([embed_text]))).astype("float32")
+                        faiss_id = len(self.faiss_meta)
+                        self.faiss_index.add_with_ids(
+                            np.array([vec], dtype="float32"),
+                            np.array([faiss_id], dtype=np.int64),
+                        )
+                        self.faiss_meta.append(meta)
+                        sym["faiss_id"] = faiss_id
+                    except Exception as exc:  # pylint: disable=broad-except
+                        self._embed_broken = True  # pylint: disable=attribute-defined-outside-init
+                        embed_enabled = False
+                        log.warning("embedding unavailable (%s: %s): indexing without vectors for %s; "
+                                    "the AST index and graph are still updated", type(exc).__name__,
+                                    str(exc)[:120], rel_path)
 
             # knowledge graph — full population weight-filtered for large repos to prevent OOM
             # (lite-graph mode, see skip_graph=None handling above): rich attrs (weight,
@@ -2404,16 +2516,16 @@ class ASTIndexer:
         """
         from data.graph.knowledge_graph import EdgeType, NodeType  # pylint: disable=import-outside-toplevel
 
-        if self.graph.G.number_of_nodes() == 0:
+        if self.graph.node_count() == 0:
             return
 
         rev = self.index_data.get("reverse_index", {})
         if names is not None:
             stub_nodes = [
-                f"symbol::{n}" for n in names if self.graph.G.has_node(f"symbol::{n}")
+                f"symbol::{n}" for n in names if self.graph.node_exists(f"symbol::{n}")
             ]
         else:
-            stub_nodes = [n for n in list(self.graph.G.nodes()) if n.startswith("symbol::")]
+            stub_nodes = [n for n in list(self.graph.node_ids()) if n.startswith("symbol::")]
 
         for stub in stub_nodes:
             fn_name = stub[len("symbol::"):]
@@ -2423,16 +2535,16 @@ class ASTIndexer:
                 # Unambiguous — redirect edges to the real node
                 file_path, line = locations[0][0], locations[0][1]
                 real_node = f"{file_path}::{fn_name}"
-                if not self.graph.G.has_node(real_node):
+                if not self.graph.node_exists(real_node):
                     self.graph.add_node(real_node, NodeType.FUNCTION,
                                         file=file_path, line=line)
                 # Redirect outgoing edges (CALLS → callers)
-                for successor in list(self.graph.G.successors(stub)):
-                    if not self.graph.G.has_edge(real_node, successor):
+                for successor in list(self.graph.successors(stub)):
+                    if not self.graph.has_edge(real_node, successor):
                         self.graph.copy_edge(stub, successor, real_node, successor)
                 # Redirect incoming edges (CALLED_BY from callers)
-                for predecessor in list(self.graph.G.predecessors(stub)):
-                    if not self.graph.G.has_edge(predecessor, real_node):
+                for predecessor in list(self.graph.predecessors(stub)):
+                    if not self.graph.has_edge(predecessor, real_node):
                         self.graph.copy_edge(predecessor, stub, predecessor, real_node)
                 self.graph.remove_node(stub)
 
@@ -2471,7 +2583,7 @@ class ASTIndexer:
         Must run AFTER _batch_embed_pending() (faiss_index/faiss_meta populated) and
         _resolve_call_stubs() (real symbol nodes exist, not just stubs).
         """
-        if self.graph.G.number_of_nodes() == 0 or self.faiss_index is None or self.faiss_index.ntotal == 0:
+        if self.graph.node_count() == 0 or self.faiss_index is None or self.faiss_index.ntotal == 0:
             return 0
 
         candidates = [
@@ -2487,7 +2599,7 @@ class ASTIndexer:
 
         for fid, meta in candidates:
             node_id = make_node_id(meta["type"], meta["name"], meta["file"])
-            if not self.graph.G.has_node(node_id) or out_degree.get(node_id, 0) >= _SIMILARITY_MAX_PER_NODE:
+            if not self.graph.node_exists(node_id) or out_degree.get(node_id, 0) >= _SIMILARITY_MAX_PER_NODE:
                 continue
             try:
                 vec = self.faiss_index.reconstruct(int(fid)).reshape(1, -1)
@@ -2509,15 +2621,15 @@ class ASTIndexer:
                 if cosine < _SIMILARITY_COSINE_THRESHOLD:
                     continue
                 cand_node_id = make_node_id(cand_meta["type"], cand_meta["name"], cand_meta["file"])
-                if cand_node_id == node_id or not self.graph.G.has_node(cand_node_id):
+                if cand_node_id == node_id or not self.graph.node_exists(cand_node_id):
                     continue
                 if out_degree.get(cand_node_id, 0) >= _SIMILARITY_MAX_PER_NODE:
                     continue
-                if not self.graph.G.has_edge(node_id, cand_node_id):
+                if not self.graph.has_edge(node_id, cand_node_id):
                     self.graph.add_edge(node_id, cand_node_id, EdgeType.SIMILAR_TO, weight=cosine)
                     out_degree[node_id] = out_degree.get(node_id, 0) + 1
                     edges_added += 1
-                if not self.graph.G.has_edge(cand_node_id, node_id):
+                if not self.graph.has_edge(cand_node_id, node_id):
                     self.graph.add_edge(cand_node_id, node_id, EdgeType.SIMILAR_TO, weight=cosine)
                     out_degree[cand_node_id] = out_degree.get(cand_node_id, 0) + 1
                     edges_added += 1
@@ -2574,7 +2686,7 @@ class ASTIndexer:
 
         tagged = 0
         dispatch_node = make_node_id("CONCEPT", "dynamic_dispatch")
-        for node_id, data in list(self.graph.G.nodes(data=True)):
+        for node_id, data in list(self.graph.nodes_with_data()):
             if data.get("type") not in (NodeType.FUNCTION, NodeType.CLASS):
                 continue
             name = node_id.rsplit("::", 1)[-1]
@@ -2846,13 +2958,46 @@ class ASTIndexer:
     # ── lookup ────────────────────────────────────────────────────────────────
 
     @functools.lru_cache(maxsize=512)
-    def lookup_symbol(self, symbol_name: str) -> list[dict]:
-        """O(1) reverse-index lookup. Returns [{'file': str, 'line': int}]."""
+    def _lookup_symbol_cached(self, symbol_name: str) -> list[dict]:
         entries = self.index_data.get("reverse_index", {}).get(symbol_name, [])
         return [{"file": f, "line": l} for f, l in entries]
 
+    def lookup_symbol(self, symbol_name: str) -> list[dict]:
+        """O(1) reverse-index lookup. Returns [{'file': str, 'line': int}].
+
+        Files tombstoned by a deletion (COGNIREPO-169) are filtered out on every call, outside
+        the cache, so a deletion made by another process hides at once without a reload.
+
+        Surrounding whitespace is ignored. A dotted name with no entry of its own
+        (``Flask.make_response``) falls back to its last segment, kept only where a class named
+        by the segment before it encloses the definition, so ``Other.make_response`` finds
+        nothing rather than Flask's method.
+        """
+        name = symbol_name.strip()
+        locations = _visible(self._lookup_symbol_cached(name))
+        owner, dot, member = name.rpartition(".")
+        if locations or not dot or not member:
+            return locations
+        owner = owner.rpartition(".")[2]
+        return [
+            loc for loc in _visible(self._lookup_symbol_cached(member))
+            if owner and self._enclosed_by_class(loc, owner)
+        ]
+
+    def _enclosed_by_class(self, location: dict, class_name: str) -> bool:
+        """Whether a class called *class_name* in the location's file spans its line."""
+        symbols = self.index_data.get("files", {}).get(location["file"], {}).get("symbols", [])
+        return any(
+            sym.get("type") == "CLASS" and sym.get("name") == class_name
+            and sym.get("start_line", 0) <= location["line"] <= sym.get("end_line", 0)
+            for sym in symbols
+        )
+
+    lookup_symbol.cache_clear = _lookup_symbol_cached.cache_clear   # type: ignore[attr-defined]
+    lookup_symbol.cache_info = _lookup_symbol_cached.cache_info     # type: ignore[attr-defined]
+
     @functools.lru_cache(maxsize=512)
-    def lookup_word(self, word: str) -> list[dict]:
+    def _lookup_word_cached(self, word: str) -> list[dict]:
         """Word-level reverse-index lookup.
 
         Returns [{'file': str, 'line': int}] for all occurrences of *word*
@@ -2865,11 +3010,18 @@ class ASTIndexer:
         word_lower = word.lower()
         entries = self.index_data.get("word_reverse_index", {}).get(word_lower, [])
         if not entries:
-            # fallback: exact symbol name match
-            return self.lookup_symbol(word)
+            # fallback: exact symbol name match (unfiltered: the caller filters)
+            return self._lookup_symbol_cached(word)
         results = [{"file": f, "line": l} for f, l in entries]
         results.sort(key=lambda x: x["file"])
         return results
+
+    def lookup_word(self, word: str) -> list[dict]:
+        """Word-level lookup with tombstoned files filtered out (see ``lookup_symbol``)."""
+        return _visible(self._lookup_word_cached(word))
+
+    lookup_word.cache_clear = _lookup_word_cached.cache_clear   # type: ignore[attr-defined]
+    lookup_word.cache_info = _lookup_word_cached.cache_info     # type: ignore[attr-defined]
 
     def faiss_meta_stats(self) -> dict:
         """Report live-vs-retained FAISS metadata records.
@@ -2904,6 +3056,18 @@ class ASTIndexer:
             "dangling": dangling,
             "dead_ratio": round(dead / retained, 4) if retained else 0.0,
         }
+
+    def compact_if_dead(self, threshold: int = 25) -> bool:
+        """``compact_faiss()`` once ``threshold`` dead/dangling metadata rows have piled up.
+
+        Compaction reconstructs every live vector, so it is gated rather than run on each save.
+        Used by ``index-repo --files`` after a tombstone purge (the watcher has its own gate).
+        """
+        stats = self.faiss_meta_stats()
+        if stats["dead"] + stats["dangling"] < threshold:
+            return False
+        self.compact_faiss()
+        return True
 
     def compact_faiss(self) -> dict:
         """Rebuild the FAISS index + metadata keeping only live symbol records.
@@ -2970,6 +3134,62 @@ class ASTIndexer:
     def _dirty(self) -> dict:
         """The dirty-file map (created lazily: some callers build an indexer via ``__new__``)."""
         return self.__dict__.setdefault("_dirty_files", {})
+
+    def remove_file(self, rel_path: str) -> set[str]:
+        """Remove one file from every store this indexer owns (in memory; the caller saves).
+
+        FAISS vectors (symbols and the file summary), graph nodes and edges, and the
+        ``index_data["files"]`` record go; ``note_file_removed`` makes rebase-on-save delete the
+        file from a newer on-disk copy too. Returns the symbol names the file defined, for scoped
+        call-stub resolution. Shared by the watcher and ``index-repo --files`` so they cannot drift.
+        """
+        existing = self.index_data.get("files", {}).get(rel_path, {})
+        names = {s["name"] for s in existing.get("symbols", [])}
+        ids = {s["faiss_id"] for s in existing.get("symbols", []) if s.get("faiss_id", -1) >= 0}
+        ids |= {i for i, m in enumerate(getattr(self, "faiss_meta", []))
+                if m.get("source") == "file_summary" and m.get("file") == rel_path}
+        if ids and self.faiss_index is not None:
+            try:
+                self.faiss_index.remove_ids(np.array(sorted(ids), dtype=np.int64))
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning("FAISS remove_ids failed for %s: %s", rel_path, exc)
+        self.graph.remove_file_nodes(rel_path)
+        self.index_data.get("files", {}).pop(rel_path, None)
+        self.note_file_removed(rel_path)
+        return names
+
+    def purge_tombstones(self, *, grace: "float | None" = None, root: "str | None" = None) -> set[str]:
+        """Purge tombstoned files whose grace window has passed (COGNIREPO-169). Caller saves.
+
+        A tombstone whose file is back on disk is cleared instead (it was an atomic save or a
+        branch switch). Returns the symbol names removed, for call-stub resolution. Call ``finish_tombstones()`` after saving.
+        """
+        names: set[str] = set()
+        purged: list[str] = []
+        revived: list[str] = []
+        base = root or self.index_data.get("repo_root") or os.getcwd()
+        for rel in _tombstones.expired(grace):
+            if os.path.exists(os.path.join(base, rel)):
+                revived.append(rel)
+                continue
+            names |= self.remove_file(rel)
+            purged.append(rel)
+        if purged or revived:
+            self._build_reverse_index()
+            self.index_data["total_symbols"] = sum(
+                len(f.get("symbols", [])) for f in self.index_data.get("files", {}).values()
+            )
+        if names:
+            self._resolve_call_stubs(names=names)
+        # Cleared by finish_tombstones() AFTER the caller saves: if the save fails the tombstone
+        # must survive, or the half-purged file would be served again.
+        self.__dict__.setdefault("_tombstones_done", []).extend(purged + revived)
+        return names
+
+    def finish_tombstones(self) -> None:
+        """Drop the tombstones ``purge_tombstones`` handled; call once the stores are saved."""
+        done = self.__dict__.pop("_tombstones_done", [])
+        _tombstones.clear(done)
 
     def note_file_removed(self, rel_path: str) -> None:
         """Record that ``rel_path`` was removed from this instance's index (for rebase-on-save)."""
@@ -3159,18 +3379,32 @@ class ASTIndexer:
             # graph_stats reported "last indexed 2h ago" and
             # "index_age_minutes: 0" in the same payload. See COGNIREPO-D14.
             self.index_data["indexed_at"] = _now()
-            self._atomic_json_dump(self.index_data, _ast_index_file())
-            if self.faiss_index is not None:
-                with atomic_path(_ast_faiss_file()) as _tmp:
-                    faiss.write_index(self.faiss_index, _tmp)
-            self._atomic_json_dump(self.faiss_meta, _ast_meta_file())
-
-            # Write integrity manifest after all index files are on disk
+            self._ensure_faiss()
             repo_root = self.index_data.get("repo_root") or None
             file_count = len(self.index_data.get("files", {}))
             symbol_count = self.index_data.get("total_symbols", len(self.faiss_meta))
-            _write_manifest(repo_root=repo_root, symbol_count=symbol_count, file_count=file_count,
-                            git_commit=git_commit)
+
+            # COGNIREPO-140: publish the four files as ONE generation. Per-file atomic renames
+            # left a window in which a lock-free reader paired the new ast_index.json with the
+            # old ast.index / ast_metadata.json and recorded that as current. The manifest is
+            # written into the generation too, so it always describes the files beside it.
+            _ast_gen_store().publish(
+                {
+                    "ast_index.json": lambda p: self._atomic_json_dump(self.index_data, p),
+                    "ast.index": lambda p: faiss.write_index(self.faiss_index, p),
+                    "ast_metadata.json": lambda p: self._atomic_json_dump(self.faiss_meta, p),
+                },
+                finalize=lambda d: _write_manifest(
+                    repo_root=repo_root, symbol_count=symbol_count, file_count=file_count,
+                    git_commit=git_commit, group_dir=d,
+                    vector_count=int(self.faiss_index.ntotal) if self.faiss_index is not None else 0),
+                mirror={
+                    "ast_index.json": _ast_index_file(),
+                    "ast.index": _ast_faiss_file(),
+                    "ast_metadata.json": _ast_meta_file(),
+                    "manifest.json": _manifest_file(),
+                },
+            )
 
             # Adopt our own write as the freshness baseline so reload_if_changed()
             # doesn't bounce the writer's in-memory state back off disk.
@@ -3271,6 +3505,22 @@ class ASTIndexer:
                 _transplant(self.faiss_meta[mine_summary[rel][-1]], mine_summary[rel][-1])
             files[rel] = rec
 
+        if vectors_ok and getattr(new_index, "d", None) == getattr(self.faiss_index, "d", None):
+            n_before = len(new_meta)
+            try:        # an enrichment: never let it abort the save
+                self._carry_local_vectors(files, rels, new_index, new_meta)
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning("ast index rebase: could not carry locally embedded vectors (%s)", exc)
+                try:                                          # undo: meta must stay aligned with the index
+                    new_index.remove_ids(np.arange(n_before, len(new_meta), dtype=np.int64))
+                except Exception:  # pylint: disable=broad-except
+                    pass
+                del new_meta[n_before:]
+                for rec in files.values():
+                    for sym in rec.get("symbols", []):
+                        if sym.get("faiss_id", -1) >= n_before:
+                            sym["faiss_id"] = -1
+
         merged = fresh.index_data
         merged["indexed_at"] = self.index_data.get("indexed_at", merged.get("indexed_at"))
         for key in ("repo_root", "full_indexed_at"):
@@ -3284,6 +3534,76 @@ class ASTIndexer:
             len(f.get("symbols", [])) for f in self.index_data["files"].values()
         )
         self._disk_stamp = fresh._disk_stamp  # pylint: disable=protected-access
+
+    def _carry_local_vectors(self, files: dict, skip_rels: set, new_index, new_meta: list) -> int:
+        """Carry vectors this instance holds for UNCHANGED files that the on-disk state lacks (COG-133).
+
+        Tier 2 embedding and the file-summary job each add vectors to files they never mark dirty,
+        so when the other one saved first, the dirty-file rebase dropped them and nothing retried.
+        A vector is carried only when the file is byte-identical on both sides (same ``sha256``
+        and symbol list) and the disk state has no live vector for it: a symbol whose ``faiss_id``
+        is unset or dead, or a ``file``/``file_summary`` vector with no live counterpart. Disk
+        vectors always win, files in *skip_rels* were already re-applied by the caller, and files
+        the other writer changed or removed are left alone, so nothing stale is resurrected.
+        Returns the number of vectors carried; ids are appended to *new_meta* in order.
+        """
+        try:
+            live = set(faiss.vector_to_array(new_index.id_map).tolist())
+        except Exception:  # pylint: disable=broad-except
+            log.debug("ast index rebase: cannot list live vector ids; not carrying local vectors")
+            return 0                # cannot tell which disk vectors are live: carry nothing rather than guess
+        theirs_keys = {(m.get("source"), m.get("file")) for i, m in enumerate(new_meta)
+                       if i in live and m.get("source") in ("file", "file_summary")}
+        pending: list = []        # (new_id, vector) in new_meta order
+
+        def _take(meta_rec: dict, fid: int) -> int:
+            try:
+                vec = self.faiss_index.reconstruct(int(fid)).reshape(1, -1)
+            except Exception:  # pylint: disable=broad-except   # removed / out of range
+                return -1
+            new_id = len(new_meta)
+            new_meta.append(meta_rec)
+            pending.append((new_id, vec))
+            return new_id
+
+        mine_files = self.index_data.get("files", {})
+        symbol_ids: set = set()
+        for rel, mine in mine_files.items():
+            symbol_ids.update(s.get("faiss_id", -1) for s in mine.get("symbols", []))
+        for rel, mine in mine_files.items():
+            theirs = files.get(rel)
+            if rel in skip_rels or theirs is None or not mine.get("sha256") \
+                    or theirs.get("sha256") != mine.get("sha256"):
+                continue
+            m_syms, t_syms = mine.get("symbols", []), theirs.get("symbols", [])
+            if len(m_syms) != len(t_syms):
+                continue
+            for m_sym, t_sym in zip(m_syms, t_syms):
+                m_fid, t_fid = m_sym.get("faiss_id", -1), t_sym.get("faiss_id", -1)
+                if not 0 <= m_fid < len(self.faiss_meta) or m_sym.get("name") != t_sym.get("name"):
+                    continue
+                if 0 <= t_fid < len(new_meta) and t_fid in live:
+                    continue
+                new_id = _take(self.faiss_meta[m_fid], m_fid)
+                if new_id >= 0:
+                    t_sym["faiss_id"] = new_id
+        newest: dict = {}                       # (source, file) -> newest local vector id
+        for fid, m in enumerate(self.faiss_meta):
+            if m.get("source") in ("file", "file_summary") and fid not in symbol_ids:
+                newest[(m["source"], m.get("file"))] = fid
+        for (source, rel), fid in newest.items():
+            theirs, mine = files.get(rel), mine_files.get(rel)
+            if (rel in skip_rels or theirs is None or mine is None or (source, rel) in theirs_keys
+                    or not mine.get("sha256") or theirs.get("sha256") != mine.get("sha256")):
+                continue
+            _take(self.faiss_meta[fid], fid)
+        if pending:
+            new_index.add_with_ids(
+                np.vstack([v for _, v in pending]).astype("float32"),
+                np.array([i for i, _ in pending], dtype=np.int64),
+            )
+            log.info("ast index rebase carried %d locally embedded vector(s) the disk state lacked", len(pending))
+        return len(pending)
 
     def load(self) -> None:
         """Load existing index from disk. Silently does nothing if not present.
@@ -3331,16 +3651,18 @@ class ASTIndexer:
         # COGNIREPO-135: loading never renames or rewrites anything. Failures are recorded
         # and save() decides (see _resolve_load_errors).
         self._load_errors: dict[str, StoreUnreadableError] = {}  # pylint: disable=attribute-defined-outside-init
-        if os.path.exists(_ast_index_file()):
-            loaded, err = self._read_json_or_default(_ast_index_file(), None)
+        # COGNIREPO-140: all three files come from one generation (a snapshot), never a mix.
+        idx_path, faiss_path, meta_path = _group_paths()
+        if os.path.exists(idx_path):
+            loaded, err = self._read_json_or_default(idx_path, None)
             if err is not None:
-                self._load_errors[_ast_index_file()] = err
+                self._load_errors[idx_path] = err
             elif loaded is not None:
                 self.index_data = loaded
-        if os.path.exists(_ast_faiss_file()):
+        if os.path.exists(faiss_path):
             try:
                 self.faiss_index = read_retry(
-                    _ast_faiss_file(), lambda: faiss.read_index(_ast_faiss_file()),
+                    faiss_path, lambda: faiss.read_index(faiss_path),
                     retry_on=(Exception,),
                 )
             except StoreUnreadableError as exc:
@@ -3349,14 +3671,14 @@ class ASTIndexer:
                     "index; the file is left untouched. Re-run `cognirepo index-repo .` "
                     "to rebuild.", exc.reason,
                 )
-                self._load_errors[_ast_faiss_file()] = exc
+                self._load_errors[faiss_path] = exc
                 self._ensure_faiss()
         else:
             self._ensure_faiss()
-        if os.path.exists(_ast_meta_file()):
-            meta, err = self._read_json_or_default(_ast_meta_file(), [])
+        if os.path.exists(meta_path):
+            meta, err = self._read_json_or_default(meta_path, [])
             if err is not None:
-                self._load_errors[_ast_meta_file()] = err
+                self._load_errors[meta_path] = err
             self.faiss_meta = meta
         self._loaded = True
         self._dirty().clear()

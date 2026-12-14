@@ -16,6 +16,7 @@ Verifies that:
 import os
 import json
 from pathlib import Path
+import pytest
 
 
 def test_init_creates_index(tmp_path, monkeypatch):
@@ -74,7 +75,12 @@ def test_no_index_flag_skips_indexing(tmp_path, monkeypatch):
     )
 
 
-def test_setup_calls_wizard_and_init(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("targets", "expected"), [
+    (None, ["claude"]),
+    (["claude", "cursor", "vscode"], ["claude", "cursor", "vscode"]),
+    ([], []),
+])
+def test_setup_calls_wizard_and_init(tmp_path, monkeypatch, targets, expected):
     """cognirepo setup must call run_wizard() then init_project() directly (no subprocess)."""
     from unittest.mock import patch, MagicMock, call
     monkeypatch.chdir(tmp_path)
@@ -85,7 +91,7 @@ def test_setup_calls_wizard_and_init(tmp_path, monkeypatch):
         "project_name": "test-proj",
         "encrypt": False,
         "install_languages": False,
-        "mcp_targets": [],
+        "mcp_targets": ["claude"],
         "org": None,
         "project": None,
         "autosave_context": True,
@@ -103,8 +109,9 @@ def test_setup_calls_wizard_and_init(tmp_path, monkeypatch):
          patch("interface.cli.init_project.init_project", mock_init), \
          patch("interface.cli.main._cmd_doctor", mock_doctor):
         from interface.cli.main import _cmd_setup
-        _cmd_setup(no_index=True)
+        _cmd_setup(no_index=True, targets=targets)
 
     assert mock_wizard.called, "run_wizard() was not called"
     assert mock_init.called,   "init_project() was not called"
+    assert mock_init.call_args.kwargs["mcp_targets"] == expected
     assert mock_doctor.called, "_cmd_doctor() was not called"

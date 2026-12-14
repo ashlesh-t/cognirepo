@@ -49,6 +49,11 @@ cognirepo doctor                # shows "FAISS index — N vectors"
 ```
 N should be > 0.
 
+**Cause 3:** The query shares no word with any retrieved code and the best vector score is low
+(typical for a misspelt name or a very vague phrase). Use an exact symbol name or different
+keywords, or fall back to grep. To loosen the check, lower `COGNIREPO_MIN_VECTOR_CONFIDENCE`
+(default `0.45`; `0` turns the check off).
+
 ---
 
 ### architecture_overview returns "Summaries not found"
@@ -66,9 +71,11 @@ cognirepo summarize
 
 **Symptom:** `doctor` shows symbols > 0 but recently added functions aren't found.
 
-**Fix:** Force full reindex:
+**Fix:** Rebuild the index from scratch (keeps memory and graph):
+
 ```bash
-cognirepo index-repo . --force
+rm -rf .cognirepo/index/
+cognirepo index-repo .
 ```
 
 ---
@@ -281,6 +288,9 @@ pip install --upgrade cognirepo
 Another process (often another agent saving a large index) held a store lock for longer than this one
 would wait (15 s for most stores). **Nothing was changed** — retry in a moment. The CLI exits 75
 (`EX_TEMPFAIL`); an MCP tool returns `{"error": …, "busy": true, "retryable": true}`.
+The response also names the `tool`. This applies to write tools including `log_episode`,
+`record_decision`, `supersede_learning`, `record_error`, `record_user_preference`, and `link_repos`,
+as well as the traced memory/retrieval tools. A busy write does not return its success flag.
 
 If it persists, look for something stuck rather than touching lock files (they are OS advisory locks; the
 kernel releases them when a process dies, and deleting the file does nothing useful):
@@ -319,8 +329,15 @@ full `cognirepo index-repo .` once, because the hook only updates an existing co
 
 ### A file I deleted still shows up in results
 
-Deleting a file in a commit does not remove it from the index through the hook yet (known issue #169).
-A full `cognirepo index-repo .`, or a running watcher, removes it.
+A file deleted in a commit or by a branch switch is hidden from retrieval at once and purged from the index
+after `indexing.delete_grace_secs` (default 60), on the next hook run, watcher flush or `index-repo`. If it
+still shows up, run `cognirepo doctor` (it flags a purge that never ran) and `cognirepo install-hooks`.
+
+### The index is stale after I switched branches or pulled
+
+`cognirepo install-hooks` also installs `post-checkout`, `post-merge` and `post-rewrite` hooks that reindex
+the files that differ. `cognirepo doctor` warns when they are missing. Repos set up before this release only
+have the post-commit hook — re-run `install-hooks`.
 
 ### `doctor` reports quarantined graph files
 
@@ -340,9 +357,23 @@ counts are kept; only old history is dropped. The bounds are configurable under 
 
 ### Graph is empty / "encrypted but could not be decrypted"
 
-With `storage.encrypt: true`, every interpreter that touches `.cognirepo/` (the MCP server, the
-`UserPromptSubmit` hook) needs `keyring` and `cryptography`. If one lacks them, `graph.pkl` is
-left untouched (never quarantined) and saving is refused. Fix the interpreter, no reindex needed:
+With `storage.encrypt: true`, every process that touches `.cognirepo/` (the MCP server, the
+`UserPromptSubmit` hook, `index-repo`) needs the encryption key. If it cannot get it, the files are
+left untouched (never quarantined) and saving is refused. The message says why, and the fix depends on it:
+
+| The message says | Fix |
+|---|---|
+| `Encryption requires additional packages` | install them in that interpreter (below) |
+| `there is no usable keyring backend here (<backend>)` | `keyring` and `cryptography` **are** installed; this session cannot reach the OS keychain (SSH without a desktop session, a container, another user, no D-Bus Secret Service). Run where the keychain is reachable, or install a keyring backend / set `PYTHON_KEYRING_BACKEND`. There is no other way to supply the key |
+| `the OS keychain is locked` | unlock it and retry |
+| `the key in this keychain does not decrypt this data` | the data was encrypted with another key (another machine, user or keychain); use the keychain it was created in |
+| `storage.encrypt is off ... but this data is encrypted` | set `storage.encrypt` back to `true` in `.cognirepo/config.json` (re-running `setup` used to switch it off before #280) |
+
+`cognirepo store-memory` and `cognirepo log-episode` report any of these as a single line, `cognirepo: nothing
+was written. <path> is unreadable (...)`, and exit 1. `store-memory` validates the episodic log before it touches
+the vector store, so a failed call leaves `.cognirepo/` unchanged and is safe to retry once the key is back.
+
+For the first row, fix the interpreter, no reindex needed:
 ```bash
 pipx inject cognirepo keyring cryptography   # or: pip install 'cognirepo[security]'
 cognirepo doctor                             # flags the missing packages
@@ -387,4 +418,4 @@ cognirepo index-repo .
 cognirepo doctor --verbose
 ```
 
-All lines should be ✓. Warnings (⚠) on optional API keys and language parsers are fine.
+All lines should be ✓. Warnings (⚠) on optional language parsers are fine. `doctor` does not check model API keys: CogniRepo does not call a model.

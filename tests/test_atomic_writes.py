@@ -194,15 +194,26 @@ _REPO = pathlib.Path(__file__).resolve().parent.parent
 # (file, enclosing function) -> why a bare write is acceptable here. Anything else that
 # truncates a file in place must go through core/config/atomic.py (COGNIREPO-134).
 _ALLOWED: dict[tuple[str, str], str] = {
+    ("core/config/generation.py", "publish"): "writes the mirror-pending marker into the scratch dir that is "
+                                              "fsynced and renamed into place whole",
     ("data/graph/journal.py", "acquire"): "pid sidecar for the writer lease; advisory",
     ("data/graph/journal.py", "append_segment"): "append-only fsynced log, not a rewrite",
     ("intelligence/orchestrator/router.py", "_write_error_log"): "append-only log",
     ("interface/cli/main.py", "_log_error_to_file"): "append-only error log",
     ("interface/tools/benchmark.py", "_save_to_history"): "append-only jsonl history",
+    ("interface/daemon/client.py", "_spawn_supervisor"): "append-mode log handed to the detached supervisor's stdout/stderr; a log, not a store",
+    ("interface/daemon/supervisor.py", "_spawn"): "append-mode log handed to a detached repo worker's stdout/stderr; a log, not a store",
+    ("interface/ui/jobs.py", "start"): "stdout/stderr capture handed to the job child; a per-run log, not a store",
+    ("interface/ui/services.py", "_index_start"): "stdout/stderr capture handed to the index child; a per-run log, not a store",
+    ("interface/ui/services.py", "_spawn_watcher"): "stdout/stderr capture handed to the launcher child; a per-attempt log, not a store",
     ("interface/cli/daemon.py", "spawn_detached_watcher"): "append-mode log handed to the child as its stdout/stderr",
     ("interface/cli/daemon.py", "write_systemd_unit"): "generated user unit file, not a store",
     ("interface/server/mcp_server.py", "_spawn_background_reindex"): "O_EXCL lock-file creation is itself atomic",
     ("interface/server/mcp_server.py", "_write_manifest"): "dev-time package manifest, not .cognirepo data",
+    ("intelligence/indexer/ast_indexer.py", "save"): "writes into the scratch dir of a GenerationStore.publish(), "
+                                                      "which fsyncs and renames the whole group into place (#140)",
+    ("core/vector_db/local_vector_db.py", "_index"): "writes into the scratch dir of a GenerationStore.publish(), "
+                                                          "which fsyncs and renames the group into place (#140)",
     ("interface/tools/bg_progress.py", "_write"): "already tmp + os.replace",
     ("interface/tools/bg_progress.py", "request_stop"): "already tmp + os.replace",
     ("interface/tools/progress_window.py", "_request_stop"): "already tmp + os.replace",

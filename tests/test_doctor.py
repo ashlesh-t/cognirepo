@@ -19,9 +19,12 @@ Covered:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import types
+
+import pytest
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -36,6 +39,9 @@ def _run_doctor(
     episodic_fail: bool = False,
     api_keys: bool = True,
     with_init: bool = True,
+    ast_files=None,
+    summaries_missing: bool = False,
+    no_mcp: bool = False,
 ) -> int:
     """
     Exercise _cmd_doctor() in isolation, returning its exit-code integer.
@@ -82,6 +88,10 @@ def _run_doctor(
                 return 4218
         class _FakeKG:
             G = _FakeG()
+            def node_count(self):
+                return self.G.number_of_nodes()
+            def edge_count(self):
+                return self.G.number_of_edges()
             def integrity_report(self, repo_root):  # pylint: disable=unused-argument
                 return {"orphans": [], "dangling_files": [], "swept_at": "2026-01-01T00:00:00+00:00"}
         fake_graph_mod.KnowledgeGraph = _FakeKG
@@ -203,6 +213,10 @@ def _run_doctor(
             # the doctor treats it as "not built" → increments issues.
             if faiss_fail and "ast_index.json" in ps:
                 return False
+            if summaries_missing and "summaries.json" in ps:
+                return False
+            if no_mcp and ps.endswith(("settings.json", "mcp.json")):
+                return False
             # Match files checked by doctor
             if "config.json" in ps or "semantic.index" in ps or \
                "graph.pkl" in ps or "ast_index.json" in ps or \
@@ -222,7 +236,8 @@ def _run_doctor(
             if "config.json" in ps and ".claude" not in ps and ".gemini" not in ps:
                 return io.StringIO('{"project_name": "test-project"}')
             if "ast_index.json" in ps:
-                return io.StringIO('{"files": {"f1.py": {"symbols": [{"name": "s1"}]}}}')
+                files = ast_files if ast_files is not None else {"f1.py": {"symbols": [{"name": "s1"}]}}
+                return io.StringIO(json.dumps({"files": files}))
             if "episodic.json" in ps:
                 # episodic is opened in "rb" mode
                 return io.BytesIO(b'[]')
@@ -254,24 +269,31 @@ class TestDoctorAllHealthy:
         assert "All checks passed" in out or "No issues" in out or "warning" in out.lower()
 
 
-class TestDoctorNoApiKeys:
-    def test_exit_0_no_api_keys(self, capsys, monkeypatch):
-        # No API keys → warning → exit 1 (new contract: 0=clean, 1=warn, 2=error)
+class TestDoctorDoesNotCheckModelKeys:
+    """Nothing calls a model (#269): a missing key is not a problem, and doctor must not probe a model stack."""
+
+    def test_keys_do_not_change_the_result(self, capsys, monkeypatch):
+        without_keys = _run_doctor(capsys, monkeypatch, api_keys=False)
+        out_without = capsys.readouterr().out
+        with_keys = _run_doctor(capsys, monkeypatch, api_keys=True)
+        out_with = capsys.readouterr().out
+
+        assert without_keys == with_keys, "a missing model key must not turn a healthy install into a warning"
+        for out in (out_without, out_with):
+            assert "API_KEY" not in out and "Model API keys" not in out and "cognirepo ask will not work" not in out
+
+    def test_doctor_does_not_probe_agent_clis_or_model_lists(self, capsys, monkeypatch):
+        def boom(*_a, **_k):
+            raise AssertionError("doctor must not probe agent CLIs or read cached model lists")
+
+        monkeypatch.setattr("intelligence.orchestrator.provider_status.detect_cli_agents", boom)
+        monkeypatch.setattr("intelligence.orchestrator.model_discovery.load_entry", boom)
+
         code = _run_doctor(capsys, monkeypatch, api_keys=False)
+
+        out = capsys.readouterr().out
         assert code <= 1
-
-    def test_all_four_key_names_in_output(self, capsys, monkeypatch):
-        _run_doctor(capsys, monkeypatch, api_keys=False)
-        out = capsys.readouterr().out
-        assert "ANTHROPIC_API_KEY" in out
-        assert "GEMINI_API_KEY" in out
-        assert "OPENAI_API_KEY" in out
-        assert "GROK_API_KEY" in out
-
-    def test_warning_mark_on_api_key_check(self, capsys, monkeypatch):
-        _run_doctor(capsys, monkeypatch, api_keys=False)
-        out = capsys.readouterr().out
-        assert "⚠" in out
+        assert "Agent CLIs" not in out and "Model lists" not in out
 
 
 class TestDoctorFaissFailure:
@@ -282,7 +304,9 @@ class TestDoctorFaissFailure:
     def test_cross_mark_on_faiss_check(self, capsys, monkeypatch):
         _run_doctor(capsys, monkeypatch, faiss_fail=True)
         out = capsys.readouterr().out
-        assert "✗" in out
+        # The hidden AST index is a warning (⚠). This used to pass on the "✗ grammar not installed"
+        # lines that every bare install printed, not on the failing check itself.
+        assert "⚠" in out or "✗" in out
 
 
 class TestDoctorGraphFailure:
@@ -336,6 +360,27 @@ class TestDoctorGraphQuarantine:
 
         assert "corrupt-" not in out
         assert code == 0
+
+
+class TestDoctorGraphBackend:
+    """#115: doctor names the SQLite backend and says when encryption overrides the choice."""
+
+    def test_pickle_backend_adds_nothing(self, capsys, monkeypatch):
+        _run_doctor(capsys, monkeypatch)
+        assert "[sqlite" not in capsys.readouterr().out
+
+    def test_sqlite_backend_is_named(self, capsys, monkeypatch):
+        monkeypatch.setenv("COGNIREPO_GRAPH_BACKEND", "sqlite")
+        _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert "Knowledge graph —" in out and "[sqlite," in out
+
+    def test_encryption_overriding_sqlite_is_reported(self, capsys, monkeypatch):
+        monkeypatch.setenv("COGNIREPO_GRAPH_BACKEND", "sqlite")
+        monkeypatch.setattr("core.security.get_storage_config", lambda: (True, "p"))
+        _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert "'sqlite' requested but 'networkx' in use" in out and "storage.encrypt is on" in out
 
 
 class TestDoctorGraphIntegrity:
@@ -540,3 +585,60 @@ def test_serve_reports_import_failure_on_stderr(capsys, monkeypatch):
     assert "cannot import the MCP server" in err
     assert sys.executable in err
     assert "cognirepo doctor" in err
+
+
+@pytest.mark.parametrize("ast_files,summaries_missing", [
+    ({}, False),
+    ({"empty.py": {"symbols": []}}, False),
+    (None, True),
+    ({}, True),
+])
+def test_doctor_counts_empty_repo_checks_as_warnings(capsys, monkeypatch, ast_files, summaries_missing):
+    code = _run_doctor(capsys, monkeypatch, ast_files=ast_files, summaries_missing=summaries_missing)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "warning(s). No errors." in out
+    assert "error(s)" not in out
+
+
+def test_doctor_real_failure_still_exits_two(capsys, monkeypatch):
+    code = _run_doctor(capsys, monkeypatch, graph_fail=True, ast_files={}, summaries_missing=True)
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "1 error(s)" in out
+
+
+# ── exit 0 on a bare install (#305 follow-up) ────────────────────────────────
+
+class TestDoctorBareInstall:
+    """No agent MCP config and no optional grammars must not fail or warn a healthy install."""
+
+    @staticmethod
+    def _no_grammars(monkeypatch, repo_exts):
+        from intelligence.indexer import language_registry
+        import interface.cli.main as cli_main
+        monkeypatch.setattr(language_registry, "_get_language", lambda ext: None)
+        monkeypatch.setattr(cli_main, "_doctor_repo_extensions", lambda root, limit=50000: set(repo_exts))
+
+    def test_no_mcp_config_is_informational_exit_0(self, capsys, monkeypatch):
+        code = _run_doctor(capsys, monkeypatch, no_mcp=True)
+        out = capsys.readouterr().out
+        assert "AI tools" in out and "no agent MCP config" in out
+        assert "\u2717  AI tools" not in out
+        assert code == 0
+
+    def test_missing_grammars_without_such_files_are_silent(self, capsys, monkeypatch):
+        self._no_grammars(monkeypatch, {".py"})
+        code = _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert "grammar not installed" not in out
+        assert code == 0
+
+    def test_missing_grammar_for_a_language_in_the_repo_warns_once(self, capsys, monkeypatch):
+        self._no_grammars(monkeypatch, {".py", ".go", ".ts"})
+        code = _run_doctor(capsys, monkeypatch)
+        out = capsys.readouterr().out
+        assert out.count("grammar not installed") == 1
+        assert "Go" in out and "TypeScript" in out and "Rust" not in out.split("grammar not installed")[1].split("\n")[0]
+        assert "cognirepo[languages]" in out
+        assert code == 1  # a warning, never an error

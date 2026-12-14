@@ -219,6 +219,48 @@ class TestJavaIndexing:
         assert any(r["file"] == "Repo.java" for r in results)
 
 
+# ── C++ (tree-sitter-cpp) ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extension", [".cc", ".cpp", ".h", ".hpp"])
+def test_cpp_function_and_method_lookup(fresh_indexer, tmp_path, extension):
+    pytest.importorskip("tree_sitter_cpp")
+    name = f"sample{extension}"
+    source = _write(tmp_path, name, """\
+        int add_one(int x) { return x + 1; }
+        const int* pointer(const int* x) { return x; }
+        const int& /* return reference */
+        reference(const int& x) { return x; }
+        template <typename T>
+        T identity(T x) { return x; }
+        class Widget {
+        public:
+            Widget() {}
+            int member() const { return add_one(1); }
+            int outside() const;
+        };
+        int Widget::outside() const { return 2; }
+        int prototype(int x);
+        int (*callback)(int) = add_one;
+    """)
+    record = fresh_indexer.index_file(name, str(source))
+    fresh_indexer._build_reverse_index()
+
+    expected = [
+        ("add_one", "FUNCTION", 1),
+        ("pointer", "FUNCTION", 2),
+        ("reference", "FUNCTION", 4),
+        ("identity", "FUNCTION", 6),
+        ("Widget", "CLASS", 7),
+        ("member", "FUNCTION", 10),
+        ("outside", "FUNCTION", 13),
+    ]
+    assert [(s["name"], s["type"], s["start_line"]) for s in record["symbols"]] == expected
+    for symbol, _, line in expected:
+        assert fresh_indexer.lookup_symbol(symbol) == [{"file": name, "line": line}]
+    assert fresh_indexer.lookup_symbol("prototype") == []
+    assert fresh_indexer.lookup_symbol("callback") == []
+
+
 # ── Go (tree-sitter-go) ────────────────────────────────────────────────────────
 
 def _callers_of(graph, name: str) -> list[str]:
@@ -554,6 +596,24 @@ class TestIndexRepoSummary:
         # .lua should appear in skipped extensions
         assert ".lua" in summary["skipped_extensions"]
         assert ".lua" in out or "Unsupported" in out
+        assert "install cognirepo[languages]" not in out
+
+    def test_summary_suggests_language_extra_only_for_known_grammars(
+        self, fresh_indexer, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            "intelligence.indexer.ast_indexer.is_supported", lambda path: path.suffix == ".py",
+        )
+        _write(tmp_path, "main.py", "def entry(): pass\n")
+        _write(tmp_path, "helper.js", "function help() {}\n")
+        _write(tmp_path, "rules.mdc", "Some notes\n")
+
+        summary = fresh_indexer.index_repo(str(tmp_path))
+        out = capsys.readouterr().out
+
+        assert summary["skipped_extensions"] == [".js", ".mdc"]
+        assert "(install cognirepo[languages] for .js)" in out
 
     def test_summary_symbol_count(self, fresh_indexer, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

@@ -47,6 +47,14 @@ class TestContextPack:
                 result = context_pack("my specific query")
         assert result["query"] == "my specific query"
 
+    @pytest.mark.parametrize("max_tokens", [0, -5])
+    @pytest.mark.parametrize("file", ["", "render.py"])
+    def test_rejects_nonpositive_token_budget(self, max_tokens, file):
+        from interface.tools.context_pack import context_pack
+
+        with pytest.raises(ValueError, match="max_tokens must be greater than zero"):
+            context_pack("rendering context", max_tokens=max_tokens, file=file)
+
     def test_max_tokens_not_exceeded(self):
         from interface.tools.context_pack import context_pack
         candidates = self._mock_candidates() * 10  # many candidates
@@ -140,6 +148,7 @@ class TestDelegationHints:
         return {
             "text": f"FUNCTION fn in {rel_path}:{line} — helper",
             "final_score": score,
+            "vector_score": score,
             "source": "ast",
             "component_id": component_id,
         }
@@ -260,13 +269,14 @@ class TestContextPackRepoPaths:
         assert "token_count" in result
 
     def test_context_pack_nonexistent_repo_path_returns_gracefully(self, isolated_cognirepo, tmp_path):
-        """MCP context_pack with a non-initialized repo_path returns empty sections, not a crash."""
+        """MCP context_pack with a nonexistent repo_path returns the structured invalid_repo_path error, not a crash."""
         from interface.server.mcp_server import context_pack
-        with patch("interface.tools.context_pack.hybrid_retrieve", return_value=[]):
-            with patch("interface.tools.context_pack.episodic_bm25_filter", return_value=[]):
-                result = context_pack("anything", repo_path=str(tmp_path / "no_such_dir"))
+        bad_path = str(tmp_path / "no_such_dir")
+        result = context_pack("anything", repo_path=bad_path)
         assert isinstance(result, dict)
-        assert "sections" in result
+        assert result.get("code") == "invalid_repo_path"
+        assert result.get("repo_path") == bad_path
+        assert result.get("error")
 
     def test_context_pack_repo_path_preserves_query(self, isolated_cognirepo, tmp_path):
         """Query string must survive the repo_path scoping."""
@@ -275,3 +285,56 @@ class TestContextPackRepoPaths:
             with patch("interface.tools.context_pack.episodic_bm25_filter", return_value=[]):
                 result = context_pack("my test query", repo_path=str(tmp_path))
         assert result["query"] == "my test query"
+
+
+class TestLexicalOverlapGate:
+    """#355 — nonsense queries return no_confident_match instead of status ok."""
+
+    @staticmethod
+    def _hit(text, vector_score, final_score=0.40):
+        return {"text": text, "final_score": final_score, "vector_score": vector_score, "source": "ast"}
+
+    @staticmethod
+    def _run(query, hits):
+        from interface.tools.context_pack import context_pack
+        with patch("interface.tools.context_pack.hybrid_retrieve", return_value=hits):
+            with patch("interface.tools.context_pack.episodic_bm25_filter", return_value=[]):
+                return context_pack(query)
+
+    def test_gibberish_returns_no_confident_match(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.38, 0.45)]
+        result = self._run("xqzvwk plorf blorptang", hits)
+        assert result["status"] == "no_confident_match"
+        assert result["sections"] == []
+        assert result["token_count"] == 0
+        assert "suggestion" in result and "best_score" in result
+
+    def test_word_overlap_keeps_status_ok(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.30, 0.36)]
+        assert self._run("parse config", hits)["status"] == "ok"
+
+    def test_camel_case_query_matches_snake_case_text(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.30, 0.36)]
+        assert self._run("ParseConfig", hits)["status"] == "ok"
+
+    def test_snake_case_query_matches_camel_case_text(self):
+        hits = [self._hit("CLASS ParseConfig in core/config.py:10 — load settings", 0.30, 0.36)]
+        assert self._run("parse_config", hits)["status"] == "ok"
+
+    def test_high_vector_score_passes_without_overlap(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.60, 0.70)]
+        assert self._run("completely unrelated phrasing", hits)["status"] == "ok"
+
+    def test_stopword_only_overlap_does_not_count(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — find the settings", 0.38, 0.45)]
+        assert self._run("the find zzzqqq", hits)["status"] == "no_confident_match"
+
+    def test_doc_intent_query_keeps_old_behaviour(self):
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.38, 0.45)]
+        assert self._run("explain xqzvwk architecture", hits)["status"] == "ok"
+
+    def test_threshold_env_override(self, monkeypatch):
+        import interface.tools.context_pack as cp
+        monkeypatch.setattr(cp, "_MIN_VECTOR_CONFIDENCE", 0.30)
+        hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.38, 0.45)]
+        assert self._run("xqzvwk plorf", hits)["status"] == "ok"

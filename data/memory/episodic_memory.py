@@ -281,6 +281,19 @@ def log_event(event: str, metadata: dict = None) -> None:
         _save(data)
 
 
+def ensure_writable() -> None:
+    """Raise ``StoreUnreadableError`` now if ``log_event`` would later fail for the same reason.
+
+    Lets a caller that writes another store first (``store_memory`` writes the vector store, then
+    logs an episode) refuse up front, so a store we cannot read (e.g. ciphertext under a key that
+    is no longer in the keychain) leaves nothing half-written. It runs exactly the load
+    ``log_event`` runs, so a corrupt-but-recoverable store is recovered the same way (quarantined,
+    never deleted); locked ciphertext is never touched. Nothing is saved.
+    """
+    with store_lock():
+        _load(writer=True)
+
+
 def get_history(limit: int = 100) -> list:
     """
     Return the last `limit` episodic events.

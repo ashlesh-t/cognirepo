@@ -29,7 +29,7 @@ pip install cognirepo[languages]     # all supported languages
 | Go | `.go` | Stable | tree-sitter-go |
 | Rust | `.rs` | Stable | tree-sitter-rust |
 | Ruby | `.rb` | Stable | tree-sitter-ruby |
-| C / C++ | `.c` `.cpp` `.cc` `.h` | Stable | tree-sitter-cpp |
+| C++ | `.cpp` `.cc` `.h` `.hpp` | Stable | tree-sitter-cpp |
 | PHP | `.php` | Stable | tree-sitter-php |
 
 **Python is always available.** Even without `tree-sitter-python` installed, CogniRepo
@@ -56,6 +56,10 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
 `ast_index.json` reverse index (symbol name → list of `(file, line)` locations).
 
 ### Language-specific notes
+
+- **C++** — lookup finds free functions, inline methods, and out-of-line methods with a return
+  type by their unqualified name. It reports the line containing that name. Standalone
+  prototypes stay out of the index.
 
 - **C#** — constructors (instance and static) are FUNCTION symbols named `Order.constructor` and a
   finalizer is named as declared (`~Order`). A property whose accessors have bodies
@@ -93,12 +97,12 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
   are indexed deliberately — they are Kotlin code and their helper functions are real symbols,
   though they count towards the Kotlin file total.
   Known limits (tree-sitter-kotlin 1.1.0):
-  - **Enum classes whose entries have bodies** (`ADD { override fun f() … }`) make the grammar
-    fail to parse that region: the enum **and every declaration after it in the same file** are
-    not indexed. Plain enums, enums with constructor arguments, and enums with members after `;`
-    are fine. (A one-line `enum class E { A, B; fun d() = x() }` directly followed by another
-    declaration does the same, but that form is rare.) Files with parse errors are reported at
-    debug level as `[parse-errors] <path>`.
+  - **Enum entries whose body is written on one line** (`ADD { override fun f() = 1 },`) make the
+    grammar fail to parse that region: the enum **and every declaration after it in the same
+    file** are not indexed. The same entry bodies spread over several lines (`{`, members, `}`
+    each on their own lines) are indexed correctly, as are plain enums, enums with constructor
+    arguments, enums with members after `;`, and a one-line `enum class E { A, B; fun d() = x() }`.
+    Files with parse errors are reported at debug level as `[parse-errors] <path>`.
   - Explicit type-argument calls (`foo<Int>(1)`) are parsed as comparisons, so those calls are
     missed.
   - Calls inside property getters/setters and property initialisers are not attributed to any
@@ -138,4 +142,6 @@ once symbols are extracted.
 cognirepo doctor --verbose
 # Shows: Language support — Python, JS, TS, Java, C#, Go, Rust, Ruby, C++, Swift, Kotlin, PHP
 # (or only "Python (built-in)" if cognirepo[languages] not installed)
+# A missing grammar is a warning only when the repo has files in that language (doctor exits 1);
+# otherwise it is listed under -v and does not affect the exit code.
 ```

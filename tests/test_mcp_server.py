@@ -14,8 +14,10 @@ since the MCP server runs over stdio and can't be unit-tested as a process.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sys
 
 
 class TestMCPToolFunctions:
@@ -98,9 +100,8 @@ class TestNewMCPTools:
         try:
             result = lookup_symbol("log_event")
             for entry in result:
-                assert "file" in entry
-                assert "line" in entry
-                assert "type" in entry
+                # a miss is a single {"hint"} entry; every location carries all three fields
+                assert set(entry) == {"hint"} or {"file", "line", "type"} <= set(entry)
         finally:
             _unseed_graph_node(g)
 
@@ -227,15 +228,16 @@ class TestNewMCPTools:
 class TestEmptyGraphWarnings:
     """A2.3 — MCP tools return correct shapes when the graph is empty."""
 
-    def test_lookup_symbol_returns_empty_list_when_graph_empty(self):
+    def test_lookup_symbol_returns_hint_when_graph_empty(self):
         from interface.server.mcp_server import lookup_symbol, _get_graph
         # conftest isolates to tmp_path → graph is always empty
         graph = _get_graph()
         assert graph.G.number_of_nodes() == 0, "graph should be empty in test"
         result = lookup_symbol("anything")
-        # T1 fix: lookup_symbol always returns a list ([] when graph empty)
+        # T1 fix: lookup_symbol always returns a list
         assert isinstance(result, list)
-        assert result == []
+        assert [set(r) for r in result] == [{"hint"}]
+        assert "cognirepo index-repo ." in result[0]["hint"]
 
     def test_who_calls_returns_dict_shape_when_graph_empty(self):
         from interface.server.mcp_server import who_calls
@@ -270,6 +272,26 @@ class TestEmptyGraphWarnings:
         graph.G.remove_node("test::node")
 
 
+def _snapshot_package_specs() -> dict[str, str]:
+    from interface.adapters import openai_spec
+    pkg_adapters = os.path.dirname(os.path.abspath(openai_spec.__file__))
+    pkg_manifest = os.path.abspath(openai_spec.MANIFEST_PATH)
+    files = {
+        f"adapters/{name}": os.path.join(pkg_adapters, name)
+        for name in sorted(os.listdir(pkg_adapters))
+        if os.path.isfile(os.path.join(pkg_adapters, name))
+    }
+    files["server/manifest.json"] = pkg_manifest
+    snapshot: dict[str, str] = {}
+    for key, path in files.items():
+        assert os.path.isfile(path), f"expected packaged file to exist: {path}"
+        with open(path, "rb") as fh:
+            snapshot[key] = hashlib.sha256(fh.read()).hexdigest()
+    assert "adapters/openai_tools.json" in snapshot
+    assert "adapters/cursor_mcp_config.json" in snapshot
+    return snapshot
+
+
 class TestManifestFormat:
     def test_manifest_tools_have_required_fields(self):
         from interface.server.mcp_server import _build_manifest
@@ -279,8 +301,6 @@ class TestManifestFormat:
             assert "description" in tool
 
     def test_openai_spec_export(self, tmp_path):
-        # MANIFEST_PATH is resolved from openai_spec.py's own location, not CWD,
-        # so this works regardless of pytest's isolated tmp_path CWD.
         from interface.adapters.openai_spec import export
         paths = export(out_dir=str(tmp_path))
         assert os.path.exists(paths["openai_tools"])
@@ -288,6 +308,49 @@ class TestManifestFormat:
             tools = json.load(f)
         assert isinstance(tools, list)
         assert all(t["type"] == "function" for t in tools)
+
+    def test_openai_spec_export_default_writes_to_cwd_not_package(self, tmp_path, monkeypatch):
+        from interface.adapters import openai_spec
+        from interface.server.mcp_server import _build_manifest
+
+        before_snapshot = _snapshot_package_specs()
+
+        monkeypatch.chdir(tmp_path)
+        paths = openai_spec.export()
+        expected_dir = os.path.join(str(tmp_path), "adapters")
+        assert os.path.dirname(paths["openai_tools"]) == expected_dir
+        assert os.path.dirname(paths["cursor_mcp_config"]) == expected_dir
+        assert os.path.exists(paths["openai_tools"])
+        assert os.path.exists(paths["cursor_mcp_config"])
+
+        with open(paths["openai_tools"], encoding="utf-8") as fh:
+            exported_tools = json.load(fh)
+        expected_tools = [openai_spec._to_openai_tool(e) for e in _build_manifest()["tools"]]
+        assert exported_tools == expected_tools
+        assert _snapshot_package_specs() == before_snapshot
+
+    def test_cli_export_spec_writes_to_cwd_adapters(self, tmp_path, monkeypatch, capsys):
+        from interface.adapters import openai_spec
+        from interface.cli.main import main
+        from interface.server.mcp_server import _build_manifest
+
+        before_snapshot = _snapshot_package_specs()
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["cognirepo", "export-spec"])
+        main()
+
+        out_dir = tmp_path / "adapters"
+        tools_file = out_dir / "openai_tools.json"
+        cursor_file = out_dir / "cursor_mcp_config.json"
+        assert tools_file.is_file()
+        assert cursor_file.is_file()
+
+        exported_tools = json.loads(tools_file.read_text(encoding="utf-8"))
+        expected_tools = [openai_spec._to_openai_tool(e) for e in _build_manifest()["tools"]]
+        assert exported_tools == expected_tools
+        assert json.loads(capsys.readouterr().out) == exported_tools
+        assert _snapshot_package_specs() == before_snapshot
 
 
 class TestCavemanSuggestion:
@@ -456,6 +519,36 @@ class TestAgentBootstrapFraming:
         assert "cognirepo" in call_args
         assert "--changed-only" in call_args
 
+    def test_agent_bootstrap_child_services_indexed_flag(self, tmp_path, monkeypatch):
+        """child_services must report indexed status per child repo."""
+        from unittest.mock import patch, MagicMock
+        monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / ".cognirepo"))
+        (tmp_path / ".cognirepo").mkdir(parents=True, exist_ok=True)
+
+        child_indexed = tmp_path / "svc-indexed"
+        child_unindexed = tmp_path / "svc-unindexed"
+        (child_indexed / ".cognirepo" / "index").mkdir(parents=True)
+        (child_indexed / ".cognirepo" / "index" / "ast_index.json").write_text("{}")
+        (child_unindexed / ".cognirepo").mkdir(parents=True)
+
+        mock_og = MagicMock()
+        mock_og.get_children.return_value = [str(child_indexed), str(child_unindexed)]
+        mock_og.G.nodes.get.return_value = {}
+
+        def fake_gcdr(path):
+            return os.path.join(path, ".cognirepo")
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr):
+            from interface.server.mcp_server import get_agent_bootstrap
+            result = get_agent_bootstrap()
+
+        children = {c["name"]: c for c in result["child_services"]}
+        assert children["svc-indexed"]["indexed"] is True
+        assert children["svc-unindexed"]["indexed"] is False
+
     def test_agent_bootstrap_no_double_reindex(self, tmp_path, monkeypatch):
         """No second Popen when lock file already exists."""
         from unittest.mock import patch, MagicMock
@@ -537,6 +630,8 @@ class TestSearchToken:
 class TestLinkRepos:
     def test_link_repos_basic_returns_linked_true(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "service_a").mkdir()
+        (tmp_path / "service_b").mkdir()
         src = str(tmp_path / "service_a")
         dst = str(tmp_path / "service_b")
         result = link_repos(src_repo=src, dst_repo=dst, relationship="imports")
@@ -548,6 +643,8 @@ class TestLinkRepos:
 
     def test_link_repos_calls_api_relationship(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "gateway").mkdir()
+        (tmp_path / "auth_svc").mkdir()
         src = str(tmp_path / "gateway")
         dst = str(tmp_path / "auth_svc")
         result = link_repos(src_repo=src, dst_repo=dst, relationship="calls_api")
@@ -556,6 +653,8 @@ class TestLinkRepos:
     def test_link_repos_with_microservice_metadata(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
         from data.graph.org_graph import get_org_graph, invalidate_org_graph
+        (tmp_path / "api_gateway").mkdir()
+        (tmp_path / "auth_service").mkdir()
         src = str(tmp_path / "api_gateway")
         dst = str(tmp_path / "auth_service")
         result = link_repos(
@@ -581,6 +680,8 @@ class TestLinkRepos:
             ("discovered", "DISCOVERED"),
             ("child_of", "CHILD_OF"),
         ]
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
         for rel, kind in mapping:
             result = link_repos(
                 src_repo=str(tmp_path / "a"),
@@ -591,6 +692,8 @@ class TestLinkRepos:
 
     def test_link_repos_unknown_relationship_defaults_to_discovered(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        (tmp_path / "x").mkdir()
+        (tmp_path / "y").mkdir()
         result = link_repos(
             src_repo=str(tmp_path / "x"),
             dst_repo=str(tmp_path / "y"),
@@ -714,8 +817,10 @@ class TestWhoCallsAllPaths:
 # ── folded from a standalone file to keep the FEATURES.md test-file count stable ──
 # pylint: disable=wrong-import-position,ungrouped-imports,import-outside-toplevel,protected-access,missing-function-docstring
 
+import hashlib
 import json
 import os
+import sys
 import subprocess
 import sys
 import threading

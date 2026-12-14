@@ -39,7 +39,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | Cosine similarity retrieval | ✅ | `data/memory/semantic_memory.py::retrieve()` |
 | Importance score (sentence length heuristic) | ✅ | `semantic_memory.py::compute_importance()` |
 | Persist to disk (`index.faiss` + `metadata.json`) | ✅ | `core/vector_db/local_vector_db.py::save()` |
-| Encryption at rest (AES-256 GCM) | ✅ | `core/security/encryption.py` + keyring; activated by `storage.encrypt: true` |
+| Encryption at rest (Fernet) | ✅ partial | `core/security/encryption.py` + keyring; activated by `storage.encrypt: true`. Coverage table: `core/security/coverage.py` / `SECURITY.md` (default Chroma store and AST index are not covered) |
 | Remove vectors by ID (`remove_ids`) | ✅ | `core/vector_db/local_vector_db.py` via `IndexIDMap2` |
 | StorageAdapter ABC | ✅ | `core/vector_db/adapter.py` |
 | FAISSAdapter | ✅ | `core/vector_db/faiss_adapter.py` |
@@ -75,6 +75,8 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | Node types: FILE, FUNCTION, CLASS, CONCEPT, QUERY | ✅ | `NodeType` constants |
 | Edge types: RELATES_TO, DEFINED_IN, CALLED_BY, QUERIED_WITH, CO_OCCURS | ✅ | `EdgeType` constants in `data/graph/knowledge_graph.py` |
 | Persist/load (`graph.pkl`) | ✅ | Pickle serialization |
+| Graph backend toggle + migrate (`graph backend` / `graph migrate`, console Controls) | ✅ | Both directions, verified before the setting changes, recommendation per repo; see the README's "Graph storage" section |
+| SQLite graph backend (`graph.sqlite`) | ✅ opt-in | `storage.graph_backend: "sqlite"` — indexed queries instead of a resident graph, transactions instead of journal + rebase, same API and change feed. Default stays `networkx`; encrypted repos stay on it ([ADR 002](adr/002-sqlite-graph-store.md)) |
 | Incremental journal (`graph.journal`) | ✅ | Indexing appends graph mutations to an fsynced, crc-checked, per-segment-encrypted journal every N files / T seconds; `_load()` replays it over `graph.pkl`, `save()` compacts it away (COGNIREPO-109). Interrupted indexing or a failed final save loses at most the last unflushed segment |
 | Single-writer lease + rebase-on-save | ✅ | A running `index-repo` holds an OS-level writer lease (released automatically if it crashes); a second one is refused with the owner's pid (or queues via `indexing.writer_wait_secs`). Journal sequence numbers come from the on-disk tail. `save()` compares disk state under `store_lock` and, if another process wrote since, reloads it and re-applies this process's unsaved ops instead of overwriting (COGNIREPO-137/139). Design: `docs/architecture/GRAPH_CONCURRENCY.md` |
 | `remove_node()`, `remove_edge()`, `set_node_attrs()`, `set_edge_attrs()`, `copy_edge()` | ✅ | Journaled mutation primitives — mutate through these (not `kg.G` directly) when the change must be crash-recoverable |
@@ -160,6 +162,8 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | Crash-recovery loop | ✅ | `run_watcher_with_crash_guard()` — restarts on crash; SIGTERM stops it with a bounded final flush (`GRACEFUL_STOP_SECS`), a stop flag that can't be swallowed, and a forced exit on a second SIGTERM |
 | Foreground watcher (`watch --foreground`) | ✅ | Registers itself, logs to stderr, stops on SIGTERM — what the systemd unit runs (`--daemon-foreground` is a legacy alias) |
 | Systemd unit file generation | ✅ | `generate_systemd_unit()` / `write_systemd_unit()` |
+| Always-on watcher (`watch --autostart on\|off`) | ✅ | Per-repo systemd / launchd / Task Scheduler service running `watch --serve`; Linux verified |
+| Catch-up reindex on watcher start | ✅ | Files edited/deleted while no watcher ran are re-indexed/removed (`find_stale_paths`, stat-only) |
 | `cognirepo list` — list running daemons | ✅ | `list_watchers()` |
 | `cognirepo list --stop` | ✅ | SIGTERM, **waits for the process to be gone**, escalates to SIGKILL after 30 s (only if the pid still looks like cognirepo), and clears the registration only afterwards (`stop_watcher_and_wait()`) |
 | `cognirepo list --view` | ✅ | Interactive log tail |
@@ -176,6 +180,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | `cognirepo init --non-interactive` | ✅ | Uses all defaults; no prompts |
 | `cognirepo index-repo [path]` | ✅ | AST index + FAISS ingest + graph build |
 | `cognirepo serve` | ✅ | MCP stdio server |
+| `cognirepo ui` | ✅ | Local-only control API (`/api/v1`) + console launcher; `--autostart on\|off`, `--stop`. See [UI_API.md](UI_API.md) |
 | `cognirepo watch` | ✅ | File watcher (foreground or daemon) |
 | `cognirepo watch --ensure-running` | ✅ | Start if heartbeat stale |
 | `cognirepo store-memory <text>` | ✅ | Direct memory storage |
@@ -236,7 +241,9 @@ These were documented here as shipped but no longer exist; they are listed so no
 | Context bundle building | ✅ | `orchestrator/context_builder.py` |
 | Local resolver (QUICK short-circuits) | ✅ | `local_adapter.py` + `try_local_resolve()` — zero-API |
 | Provider fallback chain | ✅ | `_dispatch_with_fallback()` — anthropic → gemini → grok → openai |
-| `_available_providers()` | ✅ | Checks env vars for API keys |
+| `_available_providers()` | ✅ | Checks env vars for API keys (API providers only) |
+| Model discovery (opt-in) | ✅ | `cognirepo models refresh/list/clear`; `classifier.resolve_model()` swaps a retired default or upgrades within a family from a fresh cache; never overrides a model you set; unknown families stay `unassigned` |
+| Agent CLIs as backends | ✅ | `claude` / `codex` / `gemini` run headless via `model_adapters/cli_adapter.py`; opt-in with `cognirepo agents enable`; `_ordered_backends()` merges them with API keys (keys first by default) |
 | Model adapters | ✅ | anthropic, gemini, grok, openai adapters in `orchestrator/model_adapters/` |
 | Retry with exponential backoff | ✅ | `orchestrator/model_adapters/retry.py` |
 | Error logging | ✅ | Date-stamped error logs in `.cognirepo/errors/` |
@@ -287,6 +294,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 | MIT license headers | ✅ | All source files have SPDX headers |
 | CI security gates | ✅ | Bandit (HIGH), TruffleHog (--only-verified), Trivy (CRITICAL/HIGH), pip-audit |
 | Secret scanning in CI | ✅ | TruffleHog on full git history |
+| Local control API hardening | ✅ | `interface/ui/security.py`: loopback-only bind (`--unsafe-bind` to override), per-session token (constant-time), exact Host/Origin allowlists, bad-token lockout/backoff, `confirm`-gated allowlisted service control, local audit log (COGNIREPO-129) |
 
 ---
 
@@ -296,7 +304,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 |----------|--------|---------|
 | `README.md` | ✅ | Root |
 | `ARCHITECTURE.md` | ✅ | Root + `docs/ARCHITECTURE.md` |
-| `docs/MCP_TOOLS.md` | ✅ | All 35 MCP tools with signatures and examples |
+| `docs/MCP_TOOLS.md` | ✅ | All 36 MCP tools with signatures and examples |
 | `docs/CLI_REFERENCE.md` | ✅ | All commands with flags |
 | `docs/CONFIGURATION.md` | ✅ | config.json fields, env vars, storage layout |
 | `docs/CONTRIBUTING.md` | ✅ | Dev setup, add-tool and add-language walkthroughs |
@@ -309,7 +317,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 
 ## 15. Test Coverage
 
-130 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
+191 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
 for the current test-function count). This table is representative, not exhaustive — see
 `tests/` for the full list. This count is checked by `tests/test_docs_sync.py`, which fails if it drifts
 more than 5 files from the real glob count (a small tolerance, so concurrent PRs that each add
@@ -343,7 +351,7 @@ a test file don't collide on this line).
 |---------|--------|-------|
 | ChromaDB backend (functional) | ⚠️ | Adapter exists but requires manual `pip install chromadb`; untested in CI |
 | Vertex AI adapter | 🔲 | Not in codebase |
-| Web UI / dashboard | 🔲 | No web frontend; CLI + REST only |
+| Web UI / dashboard | ⚠️ | `cognirepo ui` ships the local-only control API and a minimal status page; the full console is the separate optional package `cognirepo-console` (not in this repo) |
 | Automatic API key rotation | 🔲 | Keys loaded from env vars; no rotation logic |
 | Multi-project shared memory | 🔲 | Each `.cognirepo/` is project-scoped; no cross-project retrieval |
 | CogniRepo Cloud sync | 🔲 | All storage is strictly local |

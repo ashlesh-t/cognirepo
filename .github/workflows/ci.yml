@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, development]
   pull_request:
     branches: ["**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -91,9 +95,11 @@ jobs:
           COGNIREPO_DIR: .cognirepo
 
       - name: Run tests
+        # -n 4 matches the runner's 4 vCPUs (pyproject's -n 2 is for developer machines)
         timeout-minutes: 20
         run: |
           python -m pytest tests/ \
+            -n 4 \
             -q \
             --tb=short \
             --timeout=30 \
@@ -112,3 +118,62 @@ jobs:
           name: coverage-report
           path: coverage.xml
           retention-days: 14
+
+  # Builds the wheel and installs it in an empty venv (no requirements.txt, no dev extras), then runs
+  # init + doctor. The test job above installs `-e .[dev]` on top of a cached pip, so a dependency
+  # missing from pyproject [project].dependencies cannot fail there (#305: chromadb).
+  wheel-smoke:
+    name: Wheel smoke (clean install + doctor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system deps
+        run: sudo apt-get install -y libgomp1
+
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir dist/
+
+      - name: Install the wheel in a clean venv, run init + doctor
+        run: bash scripts/check_wheel.sh --skip-size-check
+
+  # Informational only (continue-on-error): shows what breaks on Windows in the code that is most
+  # path-, process- and rename-heavy (console install/update, control API, sessions, metrics, registry).
+  # It never blocks a merge; read its log, and fix or xfail what it finds.
+  windows:
+    name: Windows (informational) — Python 3.12
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package + dev extras
+        shell: bash
+        run: |
+          pip install -e ".[dev,languages,security]"
+          pip install --no-deps "pillow>=13.0.0"
+
+      - name: Run the Windows-sensitive tests
+        shell: bash
+        run: |
+          python -m pytest -q --tb=short --timeout=60 -o addopts="" \
+            tests/test_console_install.py tests/test_ui_app.py tests/test_ui_cli.py tests/test_ui_extra.py \
+            tests/test_ui_security.py tests/test_ui_insights.py tests/test_ui_index_hooks.py \
+            tests/test_store_metrics.py tests/test_repo_registry.py tests/test_repo_selector.py \
+            tests/test_sessions.py tests/test_graph_changes.py
+        env:
+          COGNIREPO_DIR: .cognirepo

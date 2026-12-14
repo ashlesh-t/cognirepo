@@ -22,6 +22,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from core.config import procutil
 from core.config.atomic import atomic_write
 from core.config.paths import get_cognirepo_dir, get_cognirepo_dir_for_repo
 
@@ -487,32 +488,19 @@ def generate_systemd_unit(repo_path: str) -> str:
     Returns the unit file content as a string.  The caller should write it to
     ``.cognirepo/cognirepo-watcher.service``.
     """
-    import shlex  # pylint: disable=import-outside-toplevel
     import shutil  # pylint: disable=import-outside-toplevel
     cognirepo_bin = shutil.which("cognirepo") or "cognirepo"
     abs_repo = os.path.abspath(repo_path)
     # `watch --foreground` is a real foreground mode (COGNIREPO-125): it registers itself, runs
     # under the crash guard and logs to stderr, which systemd sends to the journal. Quoting keeps
     # a repo path with spaces as ONE argument (systemd honours shell-style quotes in ExecStart).
-    exec_start = " ".join(shlex.quote(a) for a in (cognirepo_bin, "watch", "--path", abs_repo, "--foreground"))
-    unit = f"""\
-[Unit]
-Description=CogniRepo file watcher for {abs_repo}
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={exec_start}
-Restart=on-failure
-RestartSec=10
-# SIGTERM triggers the watcher's final flush (bounded by GRACEFUL_STOP_SECS = {GRACEFUL_STOP_SECS:.0f}s)
-TimeoutStopSec=60
-WorkingDirectory={abs_repo}
-
-[Install]
-WantedBy=default.target
-"""
-    return unit
+    from interface.ui.autostart import systemd  # pylint: disable=import-outside-toplevel
+    return systemd.render(
+        "cognirepo-watcher",
+        [cognirepo_bin, "watch", "--path", abs_repo, "--foreground"],
+        abs_repo,
+        f"CogniRepo file watcher for {abs_repo}",
+    )
 
 
 def write_systemd_unit(repo_path: str) -> Path:
@@ -591,7 +579,7 @@ def spawn_detached_watcher(repo_path: str, log_path: str) -> "subprocess.Popen":
                 [sys.executable, "-P", "-m", "interface.cli.main", "watch", "--foreground",
                  "--path", repo_path],
                 stdin=devnull, stdout=log, stderr=log, cwd=repo_path, env=env,
-                start_new_session=True, close_fds=True,
+                **procutil.detach_kwargs(),
             )
     except OSError as exc:
         raise WatcherSpawnError(f"could not start the watcher process ({sys.executable}): {exc}") from exc
@@ -617,22 +605,16 @@ def register_watcher(pid: int, name: str, path: str, log_path: str, kind: str | 
     if kind:
         record["kind"] = kind
     atomic_write(str(_pid_file(pid, path)), json.dumps(record, indent=2), fsync=False)  # status file
+    from core.config.repo_registry import register_repo  # pylint: disable=import-outside-toplevel
+    register_repo(path)  # #210: best-effort, never raises
 
 
 def _is_alive(pid: int) -> bool:
     """True if ``pid`` is a running process. A zombie (exited, not yet reaped by its parent) is
     NOT alive: ``kill(pid, 0)`` still succeeds on one, which made a watcher that had really
-    stopped look "running" forever and made ``list --stop`` time out (COGNIREPO-126)."""
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-            # "<pid> (<comm>) <state> ..." — comm may contain spaces/parens, so split after the LAST ')'
-            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return True  # no /proc (macOS) or unreadable: fall back to "kill succeeded"
+    stopped look "running" forever and made ``list --stop`` time out (COGNIREPO-126).
+    Platform handling (incl. Windows, where kill(pid, 0) would terminate it) is in procutil (#148)."""
+    return procutil.pid_alive(pid)
 
 
 def list_watchers() -> list[dict]:
@@ -712,7 +694,7 @@ def stop_watcher_and_wait(
         return "embedded"   # a thread inside `cognirepo serve`: signalling the pid would kill the server
     pid, path = int(w["pid"]), w.get("path")
     try:
-        os.kill(pid, signal.SIGTERM)
+        procutil.request_stop(pid)
     except ProcessLookupError:
         pass  # raced with a normal exit
     except PermissionError:
@@ -723,7 +705,7 @@ def stop_watcher_and_wait(
         if not _looks_like_cognirepo(pid):
             return "failed"  # the pid now belongs to something else — never SIGKILL a stranger
         try:
-            os.kill(pid, signal.SIGKILL)
+            procutil.force_kill(pid)
         except ProcessLookupError:
             pass
         except PermissionError:

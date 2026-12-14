@@ -119,6 +119,18 @@ class TestExplainChange:
         assert "git_summary" in result
         assert "episodic_context" in result
 
+    @pytest.mark.parametrize("since", ["yesterday", "2 weeks ago"])
+    def test_passes_git_dates_to_git_log(self, since):
+        from interface.tools.explain_change import explain_change
+
+        mock_proc = MagicMock(returncode=0, stdout="")
+        with patch("interface.tools.git_utils.subprocess.run", return_value=mock_proc) as run_git:
+            with patch("interface.tools.explain_change.episodic_bm25_filter", return_value=[]):
+                result = explain_change("auth.py", since=since)
+        assert "error" not in result
+        assert result["since"] == since
+        assert f"--since={since}" in run_git.call_args.args[0]
+
     def test_target_preserved(self):
         from interface.tools.explain_change import explain_change
         with patch("interface.tools.explain_change.git_log_patch", return_value=[]):

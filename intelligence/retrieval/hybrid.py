@@ -37,6 +37,7 @@ from data.graph.behaviour_tracker import BehaviourTracker
 from data.graph.graph_utils import extract_entities_from_text, make_node_id
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
+from intelligence.indexer import tombstones
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
@@ -155,19 +156,80 @@ def _grouping_allowed(graph: KnowledgeGraph) -> bool:
     return allowed
 
 
-def _load_weights() -> dict[str, float]:
-    if os.path.exists(_config_file()):
+_REQUIRED_WEIGHT_KEYS = tuple(DEFAULT_WEIGHTS.keys())
+_WEIGHTS_FIX_HINT = (
+    'set retrieval_weights in .cognirepo/config.json to non-negative numbers '
+    'for "vector", "graph", and "behaviour" summing to 1.0'
+)
+
+
+def _validate_weights(raw: object) -> tuple[dict[str, float] | None, str | None]:
+    """Validate a raw retrieval_weights value from config.json.
+
+    Returns ``(validated_weights, None)`` when valid, or ``(None, reason)``
+    describing what is wrong.
+    """
+    if not isinstance(raw, dict):
+        return None, f"expected a JSON object, got {type(raw).__name__}"
+
+    missing = [k for k in _REQUIRED_WEIGHT_KEYS if k not in raw]
+    unknown = [k for k in raw if k not in DEFAULT_WEIGHTS]
+    if missing or unknown:
+        parts = []
+        if missing:
+            parts.append(f"missing required key(s): {', '.join(missing)}")
+        if unknown:
+            parts.append(f"unknown key(s): {', '.join(unknown)}")
+        return None, "; ".join(parts)
+
+    parsed: dict[str, float] = {}
+    for key, val in raw.items():
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None, (
+                f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
+            )
         try:
-            with open(_config_file(), encoding="utf-8") as f:
-                cfg = json.load(f)
-            w = cfg.get("retrieval_weights", DEFAULT_WEIGHTS)
-            total = sum(w.values())
-            if abs(total - 1.0) > 1e-6:
-                raise ValueError(f"retrieval_weights must sum to 1.0, got {total:.4f}")
-            return w
-        except (json.JSONDecodeError, OSError):
-            pass
-    return DEFAULT_WEIGHTS
+            fval = float(val)
+        except OverflowError:
+            return None, f"key '{key}' is too large to represent as a finite number"
+        if not math.isfinite(fval):
+            return None, (
+                f"key '{key}' must be a finite number, got {val!r} ({type(val).__name__})"
+            )
+        if fval < 0:
+            return None, f"key '{key}' must be >= 0, got {val}"
+        parsed[key] = fval
+
+    total = sum(parsed.values())
+    if abs(total - 1.0) > 1e-6:
+        return None, f"weights must sum to 1.0, got {total:.4f}"
+
+    return parsed, None
+
+
+def _load_weights() -> dict[str, float]:
+    if not os.path.exists(_config_file()):
+        return dict(DEFAULT_WEIGHTS)
+    try:
+        with open(_config_file(), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return dict(DEFAULT_WEIGHTS)
+
+    if not isinstance(cfg, dict) or "retrieval_weights" not in cfg:
+        return dict(DEFAULT_WEIGHTS)
+
+    validated, error = _validate_weights(cfg["retrieval_weights"])
+    if error is not None or validated is None:
+        log.warning(
+            "Invalid retrieval_weights in %s (%s); falling back to defaults %s — %s.",
+            _config_file(),
+            error,
+            DEFAULT_WEIGHTS,
+            _WEIGHTS_FIX_HINT,
+        )
+        return dict(DEFAULT_WEIGHTS)
+    return validated
 
 
 # Reward-modulated salience decay (COGNIREPO-701) — eligibility-trace-inspired: a symbol hit
@@ -209,7 +271,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         self.indexer.load()
         # Cache undirected view once — to_undirected() is O(V+E) and was
         # previously called once per candidate per query (up to 20× per retrieve).
-        self._undirected = self.graph.G.to_undirected()
+        self._undirected = self.graph.undirected_snapshot()
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -375,6 +437,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         results: list[dict] = []
         seen: set[str] = set()
+        gone = tombstones.hidden()
         for dist, fid in zip(distances[0], ids[0]):
             if fid < 0 or fid >= len(self.indexer.faiss_meta):
                 continue
@@ -382,6 +445,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
             # include file_summary entries — they answer "what does X.py do?" queries
 
             file_path = meta.get("file", "")
+            if file_path in gone:
+                continue        # deleted, not yet purged (COGNIREPO-169)
             name = meta.get("name", "")
             line = meta.get("start_line", -1)
             sym_type = meta.get("type", "SYMBOL")
@@ -492,7 +557,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         score 1.0 immediately, and one-hop neighbours score 0.5.
         Falls back to undirected path search when no directed path exists.
         """
-        if not query_entities or self.graph.G.number_of_nodes() == 0:
+        if not query_entities or self.graph.node_count() == 0:
             return 0.0
 
         # candidate node id: prefer explicit _symbol, fall back to text-derived
@@ -526,11 +591,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 # Try directed first (fast), then undirected
                 hops = self.graph.hop_distance(node_id, cand_node)
                 if hops >= 1_000_000:
-                    try:
-                        import networkx as _nx  # pylint: disable=import-outside-toplevel
-                        hops = _nx.shortest_path_length(g_undirected, node_id, cand_node)
-                    except Exception:  # pylint: disable=broad-except
-                        hops = 1_000_000
+                    undirected_hops = g_undirected.hops(node_id, cand_node)
+                    hops = 1_000_000 if undirected_hops is None else undirected_hops
                 if min_hops is None or hops < min_hops:
                     min_hops = hops
                     best_entity_node = node_id
@@ -548,8 +610,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
     def _is_similar_to_only_link(self, a: str, b: str) -> bool:
         """True if the only edge(s) directly connecting a and b are SIMILAR_TO."""
-        edge_ab = self.graph.G.get_edge_data(a, b)
-        edge_ba = self.graph.G.get_edge_data(b, a)
+        edge_ab = self.graph.edge_data(a, b)
+        edge_ba = self.graph.edge_data(b, a)
         rels = [e.get("rel") for e in (edge_ab, edge_ba) if e]
         return bool(rels) and all(r == EdgeType.SIMILAR_TO for r in rels)
 
@@ -570,8 +632,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         for bounded latency and groups that actually reflect direct coupling — the same
         precautionary direction as the integrity gate (COGNIREPO-501 Analyze correction).
         """
-        g = self.graph.G
-        if not g.has_node(start_node):
+        g = self.graph
+        if not g.node_exists(start_node):
             return set()
         from collections import deque  # pylint: disable=import-outside-toplevel
         visited = {start_node}
@@ -579,7 +641,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         files: set[str] = set()
 
         def _record(node: str) -> None:
-            data = g.nodes[node]
+            data = g.node_attrs(node)
             if data.get("type") == NodeType.FILE:
                 files.add(node)
             elif data.get("file"):
@@ -598,8 +660,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     break
                 if nxt in visited:
                     continue
-                edge_fwd = g.get_edge_data(current, nxt) or {}
-                edge_bwd = g.get_edge_data(nxt, current) or {}
+                edge_fwd = g.edge_data(current, nxt) or {}
+                edge_bwd = g.edge_data(nxt, current) or {}
                 rels = {edge_fwd.get("rel"), edge_bwd.get("rel")}
                 if not rels & _STRUCTURAL_EDGE_TYPES:
                     continue
@@ -803,6 +865,10 @@ def _apply_min_score(result: list[dict], min_score: float | None) -> list[dict]:
     (cold index scenario), return full list annotated with _cold_fallback=True
     rather than returning an empty list.
     """
+    gone = tombstones.hidden()
+    if gone and result:
+        # A cached answer can predate a deletion made by another process (COGNIREPO-169).
+        result = [r for r in result if str(r.get("_id", "")).split("::", 1)[0] not in gone]
     threshold = min_score if min_score is not None else _DEFAULT_MIN_SCORE
     if threshold <= 0 or not result:
         return result
