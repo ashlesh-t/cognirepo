@@ -785,6 +785,29 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
 
     # ── Check 4: FAISS (AST indexing) ────────────────────────────────────────
     _ast_path = get_path("index/ast_index.json")
+    _index_dir = os.path.dirname(_ast_path)
+    _corrupt_faiss = False
+    _faiss_candidates: list[tuple[str, int | None]] = []
+    if os.path.isdir(_index_dir):
+        for _fname in sorted(os.listdir(_index_dir)):
+            if _fname.endswith(".index"):
+                _fpath = os.path.join(_index_dir, _fname)
+                _exp_dim = 384 if _fname == "ast.index" else None
+                _faiss_candidates.append((_fpath, _exp_dim))
+    _semantic_idx = get_path("vector_db/semantic.index")
+    if os.path.exists(_semantic_idx):
+        _faiss_candidates.append((_semantic_idx, None))
+
+    for _idx_path, _exp_dim in _faiss_candidates:
+        _ok_idx, _idx_detail = _probe_faiss_index(_idx_path, expected_dim=_exp_dim)
+        if not _ok_idx:
+            _fail(
+                f"FAISS index ({os.path.basename(_idx_path)}) — {_idx_detail}",
+                "Run: cognirepo doctor --fix",
+            )
+            issues += 1
+            _corrupt_faiss = True
+
     if os.path.exists(_ast_path):
         try:
             with open(_ast_path, encoding="utf-8") as _af:
@@ -800,14 +823,14 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             elif _sym_count == 0:
                 _warn("FAISS (AST indexing) — file exists but contains no symbols.",
                       "Run: cognirepo index-repo .")
-            else:
+            elif not _corrupt_faiss:
                 _ok(f"FAISS (AST indexing) — {_sym_count:,} symbols across {len(_ast_files)} files")
             if verbose:
                 print(f"       {os.path.abspath(_ast_path)}")
         except Exception as exc:  # pylint: disable=broad-except
             _fail(f"FAISS (AST indexing) — {exc}", "Run: cognirepo index-repo .")
             issues += 1
-    else:
+    elif not _corrupt_faiss:
         _warn(
             "FAISS (AST indexing) — 0 symbols (index not built yet)",
             "Run: cognirepo index-repo .  to index the codebase",
@@ -2421,6 +2444,31 @@ def _cmd_doctor_resources(as_json: bool = False) -> int:
     report = resources.collect(os.path.abspath(get_path("")))
     print(json.dumps(report, indent=2) if as_json else resources.render(report))
     return 0
+
+
+def _probe_faiss_index(
+    index_path: str,
+    expected_dim: int | None = None,
+) -> tuple[bool, str]:
+    """
+    Read-only integrity probe for a FAISS `.index` file (header + dimension check).
+    Returns `(is_healthy, detail_message)` without mutating or repairing files.
+    """
+    try:
+        import faiss  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return True, "faiss not installed"
+
+    try:
+        idx = faiss.read_index(index_path)
+    except Exception as exc:  # pylint: disable=broad-except
+        return False, f"CORRUPT ({exc})"
+
+    actual_dim = getattr(idx, "d", expected_dim)
+    if expected_dim is not None and actual_dim != expected_dim:
+        return False, f"DIMENSION MISMATCH ({actual_dim} != {expected_dim})"
+    ntotal = getattr(idx, "ntotal", 0)
+    return True, f"OK ({ntotal} vectors, dim={actual_dim})"
 
 
 def _cmd_doctor_fix() -> int:
