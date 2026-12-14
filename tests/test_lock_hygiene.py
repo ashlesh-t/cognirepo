@@ -333,16 +333,24 @@ class TestSurfaces:
         ("record_error", {"error_type": "ValueError"}),
         ("link_repos", {"src_repo": "/repo-a", "dst_repo": "/repo-b"}),
     ])
-    def test_other_write_tools_report_busy(self, isolated_cognirepo, monkeypatch,
+    def test_other_write_tools_report_busy(self, isolated_cognirepo, tmp_path, monkeypatch,
                                           tool_name, arguments):
         from interface.server import mcp_server
 
         def busy(*_args, **_kwargs):
             raise StoreBusy("/x/cognirepo.lock", 0.05)
 
+        call_args = dict(arguments)
+        if tool_name == "link_repos":
+            repo_a = tmp_path / "repo-a"
+            repo_b = tmp_path / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            call_args = {"src_repo": str(repo_a), "dst_repo": str(repo_b)}
+
         monkeypatch.setattr(mcp_server, "_behaviour_enabled", lambda: True)
         monkeypatch.setattr(lockmod._ReentrantStoreLock, "acquire", busy)
-        content = asyncio.run(mcp_server.mcp.call_tool(tool_name, arguments))
+        content = asyncio.run(mcp_server.mcp.call_tool(tool_name, call_args))
         result = json.loads(content[0].text)
         assert result["busy"] is True and result["retryable"] is True
         assert result["tool"] == tool_name and "retry" in result["error"]
