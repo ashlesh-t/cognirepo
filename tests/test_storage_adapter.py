@@ -252,7 +252,9 @@ class TestChromaDBAdapter:
             importlib.reload(mod)
             with pytest.raises(ImportError, match="chromadb is not installed"):
                 mod.ChromaDBAdapter()
-            importlib.reload(mod)
+        # reload with chromadb visible again: inside the patch it stays marked unavailable for
+        # every later test in this process
+        importlib.reload(mod)
 
     def test_implements_adapter_interface(self):
         from core.vector_db.adapter import VectorStorageAdapter
