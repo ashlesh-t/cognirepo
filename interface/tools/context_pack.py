@@ -202,7 +202,13 @@ def _last_context_lock(save_dir: str):
     return store_lock(timeout=_LAST_CONTEXT_LOCK_TIMEOUT, lock_path=os.path.join(save_dir, ".last_context.lock"))
 
 
-def _autosave_context(result: dict) -> None:
+def _resolve_repo_name(cfg: dict, repo_root: str | None = None) -> str:
+    """Return configured project_name or fall back to target repo directory name."""
+    target = os.path.abspath(repo_root) if repo_root else os.getcwd()
+    return cfg.get("project_name") or os.path.basename(target)
+
+
+def _autosave_context(result: dict, repo_root: str | None = None) -> None:
     """Write context_pack result to ~/.cognirepo/<repo>/last_context.json (best-effort)."""
     try:
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -214,7 +220,7 @@ def _autosave_context(result: dict) -> None:
             cfg = json.load(f)
         if not cfg.get("autosave_context", True):
             return
-        repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+        repo_name = _resolve_repo_name(cfg, repo_root)
         # Cross-agent handoff path: intentionally outside .cognirepo/ so sibling agents can read it
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
         os.makedirs(save_dir, exist_ok=True)
@@ -237,7 +243,11 @@ def _autosave_context(result: dict) -> None:
         pass  # autosave is always best-effort
 
 
-def save_query_context(query: str, tool: str = "search") -> None:
+def save_query_context(
+    query: str,
+    tool: str = "search",
+    repo_root: str | None = None,
+) -> None:
     """
     Write a minimal query snapshot to last_context.json for cross-session handoff.
 
@@ -258,7 +268,7 @@ def save_query_context(query: str, tool: str = "search") -> None:
             cfg = json.load(f)
         if not cfg.get("autosave_context", True):
             return
-        repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+        repo_name = _resolve_repo_name(cfg, repo_root)
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
         os.makedirs(save_dir, exist_ok=True)
         ctx_path = os.path.join(save_dir, "last_context.json")
@@ -419,7 +429,7 @@ def context_pack(
                     "different keywords, or fall back to grep."
                 ),
             }
-            _autosave_context(result)
+            _autosave_context(result, repo_root=repo_root)
             return result
 
         # ── BM25 boost: re-rank when FAISS confidence is in the low-confidence gap ──
@@ -460,7 +470,7 @@ def context_pack(
                         "If the repo is freshly initialised, try `cognirepo seed --from-git` first."
                     ),
                 }
-                _autosave_context(result)
+                _autosave_context(result, repo_root=repo_root)
                 return result
 
         # For doc-intent queries, allow other_hits up to 40% budget
@@ -618,7 +628,7 @@ def context_pack(
         result["suggestion"] = "run `cognirepo index-repo .` first"
     if delegation_hints:
         result["delegation_hints"] = delegation_hints
-    _autosave_context(result)
+    _autosave_context(result, repo_root=repo_root)
     return result
 
 
@@ -668,7 +678,7 @@ def _file_mode_context(file_path: str, max_tokens: int, window_lines: int, repo_
         "sections": sections,
         "truncated": token_budget <= 0,
     }
-    _autosave_context(result)
+    _autosave_context(result, repo_root=repo_root)
     return result
 
 

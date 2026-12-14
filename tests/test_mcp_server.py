@@ -658,6 +658,84 @@ class TestAgentBootstrapFraming:
 
         assert result == expected
 
+    def test_context_pack_and_get_last_context_roundtrip_without_project_name(self, tmp_path, monkeypatch):
+        """context_pack(repo_path=B) and get_last_context(repo_path=B) share ~/.cognirepo/<B>/ when project_name is absent."""
+        from unittest.mock import patch, MagicMock
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "repo-a"
+        other_repo = tmp_path / "repo-b"
+        a_store = tmp_path / "stores" / "repo-a"
+        b_store = tmp_path / "stores" / "repo-b"
+        for d in (fake_home, cwd_dir, other_repo, a_store, b_store):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+
+        # Neither config defines project_name
+        (a_store / "config.json").write_text('{"autosave_context": true}', encoding="utf-8")
+        (b_store / "config.json").write_text('{"autosave_context": true}', encoding="utf-8")
+        monkeypatch.setenv("COGNIREPO_DIR", str(a_store))
+
+        def fake_gcdr(path):
+            if os.path.abspath(path) == os.path.abspath(str(other_repo)):
+                return str(b_store)
+            return str(a_store)
+
+        mock_og = MagicMock()
+        mock_og.summary.return_value = {}
+
+        with patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr), \
+             patch("interface.tools.context_pack.hybrid_retrieve", return_value=[]), \
+             patch("interface.tools.context_pack.is_index_cold", return_value=True), \
+             patch("interface.tools.context_pack.enhance_query", side_effect=lambda q, _bt: MagicMock(text=q, was_enhanced=False)), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("interface.server.mcp_server._auto_store_hook"), \
+             patch("interface.server.mcp_server._behaviour_record_query"):
+            from interface.server.mcp_server import context_pack, get_last_context, search_docs
+            packed = context_pack("roundtrip query", repo_path=str(other_repo))
+            res = get_last_context(repo_path=str(other_repo))
+
+            assert packed["query"] == "roundtrip query"
+            assert res["query"] == "roundtrip query"
+            assert res["repo"] == "repo-b"
+            assert (fake_home / ".cognirepo" / "repo-b" / "last_context.json").exists()
+            assert not (fake_home / ".cognirepo" / "repo-a" / "last_context.json").exists()
+
+            with patch("interface.server.mcp_server._search_docs", return_value=[]):
+                search_docs("docs query", repo_path=str(other_repo))
+            res_after_docs = get_last_context(repo_path=str(other_repo))
+            assert res_after_docs["query"] == "docs query"
+            assert not (fake_home / ".cognirepo" / "repo-a" / "last_context.json").exists()
+
+    def test_agent_bootstrap_resolves_realpath_for_children(self, tmp_path, monkeypatch):
+        """get_agent_bootstrap must resolve realpath when querying OrgGraph children (#473)."""
+        from unittest.mock import patch, MagicMock
+        real_repo = tmp_path / "real-repo"
+        real_repo.mkdir()
+        child = tmp_path / "svc-a"
+        child.mkdir()
+        store = tmp_path / "store"
+        store.mkdir()
+        monkeypatch.setenv("COGNIREPO_DIR", str(store))
+
+        mock_og = MagicMock()
+        mock_og.G.nodes.get.return_value = {}
+        mock_og.get_children.return_value = [str(child)]
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("core.config.paths.get_cognirepo_dir_for_repo", return_value=str(store)), \
+             patch("os.path.realpath", return_value="RESOLVED_REALPATH") as mock_rp:
+            from interface.server.mcp_server import get_agent_bootstrap
+            res = get_agent_bootstrap(repo_path=str(real_repo))
+
+        mock_rp.assert_called_with(os.path.abspath(str(real_repo)))
+        mock_og.get_children.assert_called_with("RESOLVED_REALPATH")
+        assert [c["name"] for c in res["child_services"]] == ["svc-a"]
+
 
 # ── T5.3 search_token ─────────────────────────────────────────────────────────
 
