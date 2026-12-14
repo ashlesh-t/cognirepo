@@ -249,10 +249,11 @@ def get_vector_adapter(
                 _remove(sentinel)
             _register_open_marker(path)
             return adapter
-        except ImportError:
+        except ImportError as exc:
+            # chromadb can be installed and still fail to import something: show which
             _log.warning(
-                "chromadb not installed — falling back to faiss. "
-                "Run: pip install chromadb"
+                "chromadb could not be imported (%s) — falling back to faiss. "
+                "If it is not installed, run: pip install chromadb", exc, exc_info=True
             )
     _log.debug("vector backend: faiss")
     from core.vector_db.local_vector_db import LocalVectorDB  # pylint: disable=import-outside-toplevel
