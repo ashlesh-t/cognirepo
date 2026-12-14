@@ -3609,6 +3609,7 @@ def _cmd_repos(args) -> int:
         if not os.path.isdir(path):
             print(f"repos add: not a directory: {path}", file=sys.stderr)
             return 1
+        path = repo_registry.root_of(path)
         if not repo_registry.is_initialised(path):
             print(f"repos add: {path} has no CogniRepo store (run `cognirepo init` there first).", file=sys.stderr)
             return 1

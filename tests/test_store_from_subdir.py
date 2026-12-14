@@ -270,3 +270,23 @@ def test_commands_from_a_subdirectory_act_on_the_repo_root(tmp_path):
     assert (repo / ".cognirepo" / "config.json").is_file()
     assert cli(sub, "export-spec").returncode == 0
     assert (sub / "adapters").is_dir() and not (repo / "adapters").exists()
+
+
+def test_a_subdirectory_is_not_a_repo_of_its_own(tmp_path, monkeypatch, capsys):
+    """Review of #437: `repos add src` recorded a second repo and the daemon started a second worker."""
+    import argparse
+    from core.config import repo_registry
+    from interface.cli import main as cli
+    from interface.daemon import proxy
+    monkeypatch.setattr(paths, "_OVERRIDE_GLOBAL_DIR", str(tmp_path / "global"))
+    repo = _repo(tmp_path / "repo")
+    (repo / ".cognirepo" / "config.json").write_text("{}", encoding="utf-8")
+    sub = repo / "src"
+    assert repo_registry.is_initialised(str(repo)) and not repo_registry.is_initialised(str(sub))
+    assert not repo_registry.register_if_initialised(str(sub))
+
+    monkeypatch.setattr(proxy.paths, "enabled", lambda: True)
+    assert proxy.can_proxy(str(sub)) == str(repo)
+
+    assert cli._cmd_repos(argparse.Namespace(repos_command="add", path=str(sub))) == 0
+    assert [r["path"] for r in repo_registry.load()] == [str(repo)]
