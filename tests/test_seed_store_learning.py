@@ -142,3 +142,62 @@ def test_seed_helpers_log_warnings_on_store_failure(tmp_path: Path, caplog) -> N
 
     assert "disk full" in caplog.text
     assert "Failed to store" in caplog.text
+
+
+def test_seed_from_git_log_seeds_learnings_even_when_symbol_weights_already_seeded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify the symbol_weights idempotent guard does not block learning/ADR/comment seeding."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    repo_dir = tmp_path / "repo"
+    _init_fixture_repo(repo_dir)
+
+    store = CompositeLearningStore(project_dir=str(tmp_path / "store"))
+    tracker = MagicMock()
+    tracker.data = {
+        "symbol_weights": {
+            "app.py::run": {"hit_count": 1.0, "last_hit": None, "relevance_feedback": 0.0}
+        }
+    }
+
+    with patch("data.memory.learning_store.get_learning_store", return_value=store):
+        result = seed_from_git_log(
+            repo_root=str(repo_dir),
+            dry_run=False,
+            tracker=tracker,
+            seed_learnings=True,
+            seed_adrs=True,
+            seed_comments=True,
+        )
+
+    assert result["skipped"] == "already seeded"
+    tracker.save.assert_not_called()
+    assert result["learnings_from_commits"] > 0
+    assert result["learnings_from_adrs"] > 0
+    assert result["learnings_from_comments"] > 0
+
+
+def test_seed_helpers_always_store_in_project_scope(tmp_path: Path, monkeypatch) -> None:
+    """Verify repo-seeded learnings are stored with scope='project' and never leak globally."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    repo_dir = tmp_path / "repo"
+    _init_fixture_repo(repo_dir)
+
+    store = CompositeLearningStore(project_dir=str(tmp_path / "store"))
+    with patch("data.memory.learning_store.get_learning_store", return_value=store):
+        assert _seed_commit_messages(str(repo_dir)) == 1
+        assert _seed_adr_files(str(repo_dir)) == 1
+        assert _seed_inline_comments(str(repo_dir)) == 2
+
+    project_records = store.retrieve_learnings("learning", top_k=20, scopes=["project"])
+    global_records = store.retrieve_learnings("learning", top_k=20, scopes=["global"])
+    assert len(project_records) > 0
+    assert global_records == []

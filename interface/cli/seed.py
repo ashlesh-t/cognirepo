@@ -142,6 +142,7 @@ def _seed_commit_messages(repo_root: str, dry_run: bool = False) -> int:
                         "context_summary": context_summary,
                         "tags": ["git-seeded"],
                     },
+                    scope="project",
                 )
                 stored += 1
             except Exception as exc:  # pylint: disable=broad-except
@@ -205,6 +206,7 @@ def _seed_adr_files(repo_root: str, dry_run: bool = False) -> int:
                             "context_summary": f"from ADR {adr_file.name}",
                             "tags": ["adr-seeded", adr_file.stem.lower()],
                         },
+                        scope="project",
                     )
                     stored += 1
                 except Exception as exc:  # pylint: disable=broad-except
@@ -263,6 +265,7 @@ def _seed_inline_comments(repo_root: str, dry_run: bool = False) -> int:
                                 "context_summary": f"inline comment {rel_path}:{lineno}",
                                 "tags": ["inline-comment", tag.lower()],
                             },
+                            scope="project",
                         )
                         stored += 1
                     except Exception as exc:  # pylint: disable=broad-except
@@ -300,12 +303,22 @@ def seed_from_git_log(
         from interface.tools.store_memory import store_memory        # pylint: disable=import-outside-toplevel
         tracker = BehaviourTracker(graph=KnowledgeGraph(), store_fn=store_memory)
 
-    # idempotent guard
+    abs_root = os.path.abspath(repo_root)
+
+    # idempotent guard applies only to symbol-weight seeding so learning/ADR/comment
+    # seeding can still run after an earlier init populated symbol_weights.
     if tracker.data.get("symbol_weights"):
-        return {"skipped": "already seeded"}
+        result: dict = {"skipped": "already seeded"}
+        if not dry_run:
+            if seed_learnings:
+                result["learnings_from_commits"] = _seed_commit_messages(abs_root, dry_run=dry_run)
+            if seed_adrs:
+                result["learnings_from_adrs"] = _seed_adr_files(abs_root, dry_run=dry_run)
+            if seed_comments:
+                result["learnings_from_comments"] = _seed_inline_comments(abs_root, dry_run=dry_run)
+        return result
 
     # ── 2. parse git log ──────────────────────────────────────────────────────
-    abs_root = os.path.abspath(repo_root)
     try:
         proc = subprocess.run(  # nosec B603
             ["git", "-C", abs_root, "log", "--name-only",
