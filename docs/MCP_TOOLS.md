@@ -951,3 +951,20 @@ Repository: cognirepo
 [{"text": "...", "source_repo": "auth-service", "score": 0.72}]
 ```
 
+## `repo_path` Allowed-Roots Policy
+
+Every MCP tool that accepts `repo_path` (and `link_repos` for `src_repo` / `dst_repo`) validates the target path after resolving symlinks (`os.path.realpath`) before reading or writing any store. A path is allowed only if it is:
+
+- the server's own project directory (or a subdirectory inside it), or
+- a repository registered in `~/.cognirepo/repos.json` (or a subdirectory inside it).
+
+Nonexistent paths, `../../` traversals, symlinks pointing outside allowed roots, and unregistered directories are refused with the shared error shape:
+
+```json
+{
+  "error": "...",
+  "code": "invalid_repo_path",
+  "repo_path": "...",
+  "hint": "Run 'cognirepo init' in that repository to register it in ~/.cognirepo/repos.json."
+}
+```
