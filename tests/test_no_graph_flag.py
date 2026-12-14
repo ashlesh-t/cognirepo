@@ -15,6 +15,7 @@ Acceptance criteria from issue #452:
 """
 from __future__ import annotations
 
+import json
 import os
 import textwrap
 from pathlib import Path
@@ -131,3 +132,98 @@ class TestNoGraphCli:
         res = _run("init", "--no-graph", "--non-interactive")
         assert res.returncode == 0, res.stderr
         assert _graph_artifacts() == []
+        from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+        assert graph_disabled() is True
+
+    def test_files_after_no_graph_still_updates_ast_index(self, tmp_path):
+        """COG-31: a --no-graph repo is not an incomplete-graph error for --files / the hooks."""
+        _sample_repo(tmp_path)
+        res = _run("index-repo", "sample_repo", "--no-graph", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        (tmp_path / "sample_repo" / "pkg" / "added.py").write_text(
+            "def added_after_no_graph():\n    return 1\n", encoding="utf-8"
+        )
+        res = _run("index-repo", "--files", "pkg/added.py", "--no-embed", "--no-watch")
+        assert res.returncode == 0, res.stderr
+        assert _graph_artifacts() == []
+        from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+        assert KnowledgeGraph().node_count() == 0
+        from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+        data = json.loads(
+            Path(get_path("index/ast_index.json")).read_text(encoding="utf-8")
+        )
+        assert "pkg/added.py" in data["files"]
+
+    def test_full_index_without_flag_turns_the_graph_back_on(self, tmp_path):
+        _sample_repo(tmp_path)
+        res = _run("index-repo", "sample_repo", "--no-graph", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        res = _run("index-repo", ".", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+        assert KnowledgeGraph().node_count() > 0
+        from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+        assert graph_disabled() is False
+
+
+class TestNoGraphTier2:
+    def test_init_passes_no_graph_to_the_tier2_child(self, isolated_cognirepo, monkeypatch):
+        import subprocess as _sp
+        from interface.cli import init_project as ip
+        from core.config.paths import pending_tier2_path
+        from intelligence.indexer.ast_indexer import ASTIndexer
+
+        def fake_index_repo(self, repo_root, embed=True, skip_graph=None, tier=None):  # pylint: disable=unused-argument
+            with open(pending_tier2_path(), "w", encoding="utf-8") as fh:
+                json.dump({"files": [{"rel_path": "a.py", "abs_path": "a.py", "weight": 0.5}]}, fh)
+            return {"files_indexed": 1, "symbols": 1}
+
+        spawned = []
+
+        def fake_popen(argv, **_kwargs):
+            spawned.append(list(argv))
+            return object()
+
+        monkeypatch.setattr(ASTIndexer, "index_repo", fake_index_repo)
+        monkeypatch.setattr(_sp, "Popen", fake_popen)
+        from intelligence.indexer.summarizer import SummarizationEngine
+        from intelligence.indexer import doc_ingester
+        monkeypatch.setattr(SummarizationEngine, "run_full_summarization", lambda self: {})
+        monkeypatch.setattr(doc_ingester, "run_ingest_subprocess", lambda *_a, **_k: {})
+
+        summary, _kg, _indexer = ip.init_project(no_graph=True, interactive=False, non_interactive=True)
+        assert summary is not None
+        tier2 = [argv for argv in spawned if "index-repo" in argv and "--tier" in argv]
+        assert tier2, spawned
+        assert "--no-graph" in tier2[0]
+
+
+class TestNoGraphWatcher:
+    def test_watcher_updates_ast_but_not_the_graph_when_disabled(self, isolated_cognirepo, tmp_path):
+        from unittest.mock import MagicMock
+        import networkx as nx
+        from watchdog.events import FileModifiedEvent
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.file_watcher import RepoFileHandler
+        from core.config.graph_mode import set_graph_disabled
+
+        set_graph_disabled(True)
+        kg = KnowledgeGraph.__new__(KnowledgeGraph)
+        kg.G = nx.DiGraph()
+        kg.save = MagicMock()
+        kg.remove_file_nodes = MagicMock()
+        kg.nodes_for_file = MagicMock(return_value=[])
+        indexer = MagicMock()
+        indexer.faiss_index = None
+        indexer.index_data = {"files": {}, "reverse_index": {}}
+        handler = RepoFileHandler(
+            repo_root=str(tmp_path), indexer=indexer, graph=kg,
+            behaviour=MagicMock(), session_id="test", debounce_ms=0,
+        )
+        f = tmp_path / "a.py"
+        f.write_text("def x():\n    return 1\n", encoding="utf-8")
+        handler.on_modified(FileModifiedEvent(str(f)))
+        indexer.save.assert_called_once()
+        kg.remove_file_nodes.assert_not_called()
+        kg.save.assert_not_called()
+        assert indexer._skip_graph is True  # pylint: disable=protected-access

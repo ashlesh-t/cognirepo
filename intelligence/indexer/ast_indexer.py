@@ -2035,7 +2035,9 @@ class ASTIndexer:
             print(
                 "  ℹ  Large repo: FAISS embedding deferred to Tier 2 background. "
                 "Symbol lookup (AST index) works immediately. "
-                "Run 'cognirepo index-repo . --tier 2' to add semantic embeddings."
+                "Run 'cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
+                + "' to add semantic embeddings."
             )
         self._embed_enabled = _effective_embed  # pylint: disable=attribute-defined-outside-init
 
@@ -2158,6 +2160,7 @@ class ASTIndexer:
                 f"  ℹ  Tier 1 complete ({total_files} files, {total_symbols} symbols). "
                 f"Tier 2: {len(_tier2_pending)} low-weight files queued for background indexing. "
                 "Run: cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
             )
         if _similarity_edges:
             print(f"  SIMILAR_TO edges: {_similarity_edges}")
@@ -2222,8 +2225,9 @@ class ASTIndexer:
 
         raw_symbols = self._parse_file(abs_path, ext)
 
-        # remove stale graph nodes so deleted/renamed symbols don't linger
-        if existing:
+        # remove stale graph nodes so deleted/renamed symbols don't linger. Not when the graph
+        # is disabled (--no-graph): nothing should be written to it, not even removals.
+        if existing and not getattr(self, "_skip_graph", False):
             self.graph.remove_file_nodes(rel_path)
 
         # remove old FAISS entries for this file
@@ -2502,6 +2506,8 @@ class ASTIndexer:
         """
         from data.graph.knowledge_graph import EdgeType, NodeType  # pylint: disable=import-outside-toplevel
 
+        if getattr(self, "_skip_graph", False):
+            return
         if self.graph.node_count() == 0:
             return
 
@@ -3139,7 +3145,8 @@ class ASTIndexer:
                 self.faiss_index.remove_ids(np.array(sorted(ids), dtype=np.int64))
             except Exception as exc:  # pylint: disable=broad-except
                 log.warning("FAISS remove_ids failed for %s: %s", rel_path, exc)
-        self.graph.remove_file_nodes(rel_path)
+        if not getattr(self, "_skip_graph", False):
+            self.graph.remove_file_nodes(rel_path)
         self.index_data.get("files", {}).pop(rel_path, None)
         self.note_file_removed(rel_path)
         return names

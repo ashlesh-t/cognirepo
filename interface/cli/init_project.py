@@ -1293,6 +1293,11 @@ def init_project(
             else:
                 raise
 
+    # COG-31 (#452): remember the choice so incremental runs and the watcher keep the AST
+    # index fresh without quietly rebuilding the graph the user turned off.
+    from core.config.graph_mode import set_graph_disabled  # pylint: disable=import-outside-toplevel
+    set_graph_disabled(no_graph)
+
     # ── auto-launch Tier 2 background pass if pending queue was written ──────
     try:
         from core.config.paths import pending_tier2_path  # pylint: disable=import-outside-toplevel
@@ -1315,7 +1320,8 @@ def init_project(
                 # run different code than the one the user is working from.
                 _cogcmd = [sys.executable, "-m", "interface.cli.main"]
                 _sp.Popen(
-                    [*_cogcmd, "index-repo", cwd, "--tier", "2", "--no-watch"],
+                    [*_cogcmd, "index-repo", cwd, "--tier", "2", "--no-watch"]
+                    + (["--no-graph"] if no_graph else []),
                     stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
                     start_new_session=True,
                 )
