@@ -125,6 +125,8 @@ Run `cognirepo benchmark` on your own codebase to reproduce. See [docs/METRICS.m
 
 ---
 
+> **Note:** `main` includes changes that are not released yet. `pip install cognirepo` installs 2.5.0. See [Unreleased](CHANGELOG.md#unreleased).
+
 ## Quick start
 
 ### Requirements
@@ -708,7 +710,7 @@ Every command, flag and exit code: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md
 
 ## Future Plans
 
-Priorities drawn from the v0.3.0 benchmark findings and community feedback. Now at v2.4.1 —
+Priorities drawn from the v0.3.0 benchmark findings and community feedback. Now at v2.5.0 —
 some items below have since landed; each is annotated where that's the case.
 
 ### Near-term
