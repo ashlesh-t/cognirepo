@@ -231,11 +231,14 @@ def test_lookup_symbol_finds_symbols_when_the_graph_is_empty(monkeypatch):
 
 def test_lookup_symbol_miss_on_other_repo_does_not_bind_the_server_graph(tmp_path, monkeypatch):
     """Behaviour tracking must not build the graph singleton while pointed at repo_path."""
+    from core.config import paths, repo_registry
     from interface.server import mcp_server
 
+    paths.set_global_dir(str(tmp_path / ".cognirepo-global"))
     other = tmp_path / "other repo"
     (other / ".cognirepo").mkdir(parents=True)
     (other / ".cognirepo" / "config.json").write_text('{"behaviour_tracking": true}', encoding="utf-8")
+    repo_registry.register_repo(str(other))
     monkeypatch.setattr(mcp_server, "_GRAPH", None)
 
     hint = mcp_server.lookup_symbol("far_fn", repo_path=str(other))[0]["hint"]
@@ -305,6 +308,17 @@ def test_architecture_overview_root(tmp_path):
     summary_path.write_text(json.dumps(summaries))
     with patch("core.config.paths.get_path", return_value=str(summary_path)):
         result = architecture_overview(scope="root")
+    assert "cognitive" in result
+
+
+@pytest.mark.parametrize("scope", ["", "   ", " root "])
+def test_architecture_overview_blank_scope_is_root(tmp_path, scope):
+    from interface.server.mcp_server import architecture_overview
+    summaries = {"repo": "This is a cognitive infrastructure repo."}
+    summary_path = tmp_path / "summaries.json"
+    summary_path.write_text(json.dumps(summaries))
+    with patch("core.config.paths.get_path", return_value=str(summary_path)):
+        result = architecture_overview(scope=scope)
     assert "cognitive" in result
 
 

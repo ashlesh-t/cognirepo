@@ -87,6 +87,7 @@ MAX_SESSIONS = DEFAULT_LIMITS["max_sessions"]
 MAX_FILES_PER_SESSION = DEFAULT_LIMITS["max_files_per_session"]
 MAX_COOC_PARTNERS = DEFAULT_LIMITS["max_cooc_partners"]
 MAX_TERMS = DEFAULT_LIMITS["max_terms"]
+MAX_TERM_LENGTH = 40
 MAX_ERROR_FILES = DEFAULT_LIMITS["max_error_files"]
 #: a single prune that drops at least this many entries in total is logged at INFO (an overflow or the
 #: first shrink of an old oversized file); routine one-entry trims are DEBUG
@@ -263,7 +264,9 @@ class BehaviourTracker:
             },
         }
         # read once per tracker, not per edit: record_file_edit runs on every file change
-        self._max_files_per_session = behaviour_limits()["max_files_per_session"]
+        limits = behaviour_limits()
+        self._max_files_per_session = limits["max_files_per_session"]
+        self._max_query_text = limits["max_query_text"]
         self._load()
         # Snapshot of interaction_style as of load time — used by save() to tell
         # apart "this instance's own new queries" from "another writer already
@@ -344,12 +347,28 @@ class BehaviourTracker:
         if n:
             dropped["file_edit_cooccurrence"] = n
 
-        terms = d.get("interaction_style", {}).get("terminology", {})
-        if len(terms) > lim["max_terms"]:
-            top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
-            dropped["terminology"] = len(terms) - len(top)
-            terms.clear()
-            terms.update(top)
+        style = d.get("interaction_style", {})
+        terms = style.get("terminology", {})
+        if terms:
+            if any(len(k) > MAX_TERM_LENGTH for k in terms):
+                merged: dict[str, int] = {}
+                for k, v in terms.items():
+                    tk = k[:MAX_TERM_LENGTH]
+                    merged[tk] = merged.get(tk, 0) + v
+                terms.clear()
+                terms.update(merged)
+            if len(terms) > lim["max_terms"]:
+                top = sorted(terms.items(), key=lambda kv: kv[1], reverse=True)[:lim["max_terms"]]
+                dropped["terminology"] = len(terms) - len(top)
+                terms.clear()
+                terms.update(top)
+
+        qpatterns = style.get("query_patterns")
+        if isinstance(qpatterns, list):
+            max_qt = lim["max_query_text"]
+            for i, q in enumerate(qpatterns):
+                if isinstance(q, str) and len(q) > max_qt:
+                    qpatterns[i] = q[:max_qt]
 
         for ep in d.get("error_patterns", {}).values():
             if isinstance(ep, dict) and len(ep.get("files", ())) > lim["max_error_files"]:
@@ -447,6 +466,7 @@ class BehaviourTracker:
         Log a retrieval event. Adds QUERY node + QUERIED_WITH edges to graph.
         faiss_rows — parallel list of vector DB row indices for retrieved_symbols.
         """
+        query_text = query_text[:self.__dict__.get("_max_query_text", MAX_QUERY_TEXT)]
         self.data["query_history"][query_id] = {
             "query_text": query_text,
             "timestamp": _now(),
@@ -470,7 +490,8 @@ class BehaviourTracker:
         for word in query_text.lower().split():
             word = word.strip(".,!?;:()'\"")
             if len(word) > 3:
-                terms[word] = terms.get(word, 0) + 1
+                term = word[:MAX_TERM_LENGTH]
+                terms[term] = terms.get(term, 0) + 1
         # infer preferred depth from median query length
         avg_len = sum(len(q) for q in patterns) / max(len(patterns), 1)
         style["preferred_depth"] = (
@@ -658,7 +679,7 @@ class BehaviourTracker:
         if code_focus_pct > 60:
             hints_parts.append("focuses on code/symbols, not prose")
         if top_terms:
-            hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+            hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
 
         # Use cached snapshot when patterns were cleared after summarization
         framing_hints = (
@@ -932,7 +953,7 @@ class BehaviourTracker:
             summary = (
                 f"User interaction style: prefers {depth} answers. "
                 f"Most common question type: {top_qtype}. "
-                f"Common terminology: {', '.join(top_terms) if top_terms else 'N/A'}. "
+                f"Common terminology: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms) if top_terms else 'N/A'}. "
                 f"Recent query examples: {' | '.join(q[:80] for q in sample_queries)}."
             )
             self._store_fn(summary, source="interaction_style")
@@ -943,7 +964,7 @@ class BehaviourTracker:
             if top_qtype not in ("N/A", "other"):
                 hints_parts.append(f"often asks '{top_qtype}' questions")
             if top_terms:
-                hints_parts.append(f"domain vocabulary: {', '.join(top_terms[:5])}")
+                hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
             style["framing_hints"] = "; ".join(hints_parts)
             style["last_summarized"] = _now()
             # Clear buffer after summarising so next batch is fresh
