@@ -161,20 +161,27 @@ class TestOrgDependencies:
 
 class TestLinkRepos:
     def test_link_repos_basic(self, isolated_cognirepo, tmp_path):
+        import os
         from interface.server.mcp_server import link_repos
-        src = str(tmp_path / "service_a")
-        dst = str(tmp_path / "service_b")
+        src_dir = tmp_path / "service_a"
+        dst_dir = tmp_path / "service_b"
+        src_dir.mkdir()
+        dst_dir.mkdir()
+        src = str(src_dir)
+        dst = str(dst_dir)
         result = link_repos(src_repo=src, dst_repo=dst, relationship="imports")
         assert result["linked"] is True
         assert result["edge"]["kind"] == "IMPORTS"
-        assert result["edge"]["src"] == src
-        assert result["edge"]["dst"] == dst
+        assert result["edge"]["src"] == os.path.realpath(src)
+        assert result["edge"]["dst"] == os.path.realpath(dst)
 
     def test_link_repos_calls_api(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
-        src = str(tmp_path / "api_gateway")
-        dst = str(tmp_path / "auth_service")
-        result = link_repos(src_repo=src, dst_repo=dst, relationship="calls_api")
+        src_dir = tmp_path / "api_gateway"
+        dst_dir = tmp_path / "auth_service"
+        src_dir.mkdir()
+        dst_dir.mkdir()
+        result = link_repos(src_repo=str(src_dir), dst_repo=str(dst_dir), relationship="calls_api")
         assert result["linked"] is True
         assert result["edge"]["kind"] == "CALLS_API"
 
@@ -188,27 +195,39 @@ class TestLinkRepos:
             ("child_of", "CHILD_OF"),
         ]
         for idx, (rel, kind) in enumerate(mappings):
+            src_dir = tmp_path / f"a{idx}"
+            dst_dir = tmp_path / f"b{idx}"
+            src_dir.mkdir()
+            dst_dir.mkdir()
             result = link_repos(
-                src_repo=str(tmp_path / f"a{idx}"),
-                dst_repo=str(tmp_path / f"b{idx}"),
+                src_repo=str(src_dir),
+                dst_repo=str(dst_dir),
                 relationship=rel,
             )
             assert result["edge"]["kind"] == kind, f"Expected {kind}, got {result['edge']['kind']}"
 
     def test_link_repos_unknown_relationship_defaults_to_discovered(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        src_dir = tmp_path / "x"
+        dst_dir = tmp_path / "y"
+        src_dir.mkdir()
+        dst_dir.mkdir()
         result = link_repos(
-            src_repo=str(tmp_path / "x"),
-            dst_repo=str(tmp_path / "y"),
+            src_repo=str(src_dir),
+            dst_repo=str(dst_dir),
             relationship="unknown_kind",
         )
         assert result["edge"]["kind"] == "DISCOVERED"
 
     def test_link_repos_returns_linked_true(self, isolated_cognirepo, tmp_path):
         from interface.server.mcp_server import link_repos
+        src_dir = tmp_path / "p"
+        dst_dir = tmp_path / "q"
+        src_dir.mkdir()
+        dst_dir.mkdir()
         result = link_repos(
-            src_repo=str(tmp_path / "p"),
-            dst_repo=str(tmp_path / "q"),
+            src_repo=str(src_dir),
+            dst_repo=str(dst_dir),
         )
         assert result["linked"] is True
 
@@ -251,7 +270,9 @@ class TestCrossRepoTraverse:
         """End-to-end: link two repos then traverse finds the edge."""
         from interface.server.mcp_server import link_repos, cross_repo_traverse
         src = str(tmp_path)
-        dst = str(tmp_path / "child_service")
+        dst_dir = tmp_path / "child_service"
+        dst_dir.mkdir()
+        dst = str(dst_dir)
         link_repos(src_repo=src, dst_repo=dst, relationship="imports")
         result = cross_repo_traverse(start_repo=src, direction="dependencies")
         assert isinstance(result["dependencies"], list)

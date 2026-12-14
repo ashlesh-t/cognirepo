@@ -111,11 +111,24 @@ SCAN_SKIP = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", "
 SCAN_MAX_DIRS = 20_000
 
 
+def root_of(path: str) -> str:
+    """The repo ``path`` belongs to: the enclosing repo's root for a subdirectory that uses its store
+    (COG-92), else ``path`` itself. Map a user's or agent's path through this before registering or
+    serving it, so one repo never appears twice."""
+    from core.config.paths import get_cognirepo_dir_for_repo, repo_root_for  # pylint: disable=import-outside-toplevel
+    path = os.path.abspath(path)
+    return repo_root_for(path, str(get_cognirepo_dir_for_repo(path)))
+
+
 def is_initialised(path: str) -> bool:
-    """True if ``path`` is a repo CogniRepo has a store for (``<store>/config.json`` exists)."""
+    """True if ``path`` is a repo CogniRepo has a store for (``<store>/config.json`` exists).
+
+    A subdirectory that only finds its parent repo's store is not a repo of its own."""
     try:
         from core.config.paths import get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
-        return os.path.isfile(os.path.join(str(get_cognirepo_dir_for_repo(os.path.abspath(path))), "config.json"))
+        path = os.path.abspath(path)
+        return root_of(path) == path and os.path.isfile(
+            os.path.join(str(get_cognirepo_dir_for_repo(path)), "config.json"))
     except Exception:  # pylint: disable=broad-except
         return False
 
