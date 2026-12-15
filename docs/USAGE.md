@@ -406,7 +406,7 @@ without a `.env`. The CLI/server resolve `.env` from the project directory upwar
 | `indexing.unskip_dirs` | list | `[]` | Default-skipped directory names to index anyway (e.g. `["gen"]`) |
 
 > **Note:** `staging/` is **not** skipped by default — in Kubernetes-style repos it holds
-> real first-party source. `vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
+> real first-party source. `vendor/`, `_vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
 >
 > In a git repo the skip list is narrower: only dependency directories (`vendor/`, `third_party/`,
 > `node_modules/`, `site-packages/`, `Pods/`, `Carthage/`, `venv/`, `.venv/`, `bower_components/`,
