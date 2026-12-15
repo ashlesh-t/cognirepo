@@ -786,19 +786,39 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     # ── Check 4: FAISS (AST indexing) ────────────────────────────────────────
     _ast_path = get_path("index/ast_index.json")
     _index_dir = os.path.dirname(_ast_path)
-    _corrupt_faiss = False
-    _faiss_candidates: list[tuple[str, int | None]] = []
+    _corrupt_ast_faiss = False
+    _faiss_candidates: list[tuple[str, int | None, bool]] = []
+    _seen_idx: set[str] = set()
+
+    # Probe the active reader path first (handles generation dirs such as index/ast.gen/gen-N/)
+    try:
+        from intelligence.indexer.ast_indexer import _ast_faiss_file  # pylint: disable=import-outside-toplevel
+        _active_ast_idx = _ast_faiss_file()
+        if os.path.exists(_active_ast_idx):
+            _norm = os.path.realpath(_active_ast_idx)
+            _seen_idx.add(_norm)
+            _faiss_candidates.append((_active_ast_idx, 384, True))
+    except Exception:  # pylint: disable=broad-except
+        pass
+
     if os.path.isdir(_index_dir):
         for _fname in sorted(os.listdir(_index_dir)):
             if _fname.endswith(".index"):
                 _fpath = os.path.join(_index_dir, _fname)
-                _exp_dim = 384 if _fname == "ast.index" else None
-                _faiss_candidates.append((_fpath, _exp_dim))
+                _norm = os.path.realpath(_fpath)
+                if _norm not in _seen_idx:
+                    _seen_idx.add(_norm)
+                    _is_ast = _fname == "ast.index"
+                    _exp_dim = 384 if _is_ast else None
+                    _faiss_candidates.append((_fpath, _exp_dim, _is_ast))
     _semantic_idx = get_path("vector_db/semantic.index")
     if os.path.exists(_semantic_idx):
-        _faiss_candidates.append((_semantic_idx, None))
+        _norm = os.path.realpath(_semantic_idx)
+        if _norm not in _seen_idx:
+            _seen_idx.add(_norm)
+            _faiss_candidates.append((_semantic_idx, None, False))
 
-    for _idx_path, _exp_dim in _faiss_candidates:
+    for _idx_path, _exp_dim, _is_ast in _faiss_candidates:
         _ok_idx, _idx_detail = _probe_faiss_index(_idx_path, expected_dim=_exp_dim)
         if not _ok_idx:
             _fail(
@@ -806,7 +826,8 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 "Run: cognirepo doctor --fix",
             )
             issues += 1
-            _corrupt_faiss = True
+            if _is_ast:
+                _corrupt_ast_faiss = True
 
     if os.path.exists(_ast_path):
         try:
@@ -823,14 +844,14 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             elif _sym_count == 0:
                 _warn("FAISS (AST indexing) — file exists but contains no symbols.",
                       "Run: cognirepo index-repo .")
-            elif not _corrupt_faiss:
+            elif not _corrupt_ast_faiss:
                 _ok(f"FAISS (AST indexing) — {_sym_count:,} symbols across {len(_ast_files)} files")
             if verbose:
                 print(f"       {os.path.abspath(_ast_path)}")
         except Exception as exc:  # pylint: disable=broad-except
             _fail(f"FAISS (AST indexing) — {exc}", "Run: cognirepo index-repo .")
             issues += 1
-    elif not _corrupt_faiss:
+    elif not _corrupt_ast_faiss:
         _warn(
             "FAISS (AST indexing) — 0 symbols (index not built yet)",
             "Run: cognirepo index-repo .  to index the codebase",
