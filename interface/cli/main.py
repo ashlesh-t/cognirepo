@@ -2772,8 +2772,12 @@ def _peak_rss_kb() -> int:
         return 0
 
 
-def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None):
-    """Index a repository directly. Exits with code 1 if *path* does not exist."""
+def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None, auto: bool = False):
+    """Index a repository directly. Exits with code 1 if *path* does not exist.
+
+    *auto* marks an unattended full run (the git hook's >1000-file path). Such a run
+    honours the persisted ``--no-graph`` choice instead of silently clearing it and
+    rebuilding the graph the user disabled (COG-31 / #452)."""
     # Raise CB limit before indexing so graph.pkl save doesn't OOM on large repos.
     # User env overrides still work (setdefault only writes when unset).
     os.environ.setdefault("COGNIREPO_CB_RSS_LIMIT_MB", "4000")
@@ -2792,6 +2796,12 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
 
     rss_before = _peak_rss_kb()
     t0 = time.time()
+    # COG-31 (#452): an automatic (hook) full run honours the persisted --no-graph choice
+    # instead of silently rebuilding the graph the user disabled. Must happen before the
+    # walk so the indexer never adds graph nodes.
+    from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+    if auto and skip_graph is None and graph_disabled():
+        skip_graph = True
     from data.graph.journal import JournalBusy  # pylint: disable=import-outside-toplevel
     try:
         summary = indexer.index_repo(abs_path, embed=embed, skip_graph=skip_graph, tier=tier)
@@ -2802,9 +2812,20 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         sys.exit(1)
     # COG-31 (#452): record whether this full run disabled the graph, so incremental runs
     # (--files / --changed-only) and the watcher honour the choice instead of rejecting updates
-    # or saving a stray fragment. A later full run without --no-graph turns it back on.
+    # or saving a stray fragment. A later explicit full run without --no-graph turns it back on;
+    # an automatic (hook) run keeps the persisted choice instead of silently clearing it.
     from core.config.graph_mode import set_graph_disabled  # pylint: disable=import-outside-toplevel
     set_graph_disabled(skip_graph is True)
+    # COG-31 (#452): a full run that disables the graph must not leave a stale code graph on
+    # disk for tools to read. Drop the code nodes (keep non-code data) so queries see it absent.
+    if skip_graph is True:
+        from data.graph.knowledge_graph import _graph_file  # pylint: disable=import-outside-toplevel
+        if os.path.exists(_graph_file()):
+            try:
+                kg.remove_code_nodes()
+                kg.save()
+            except Exception as _stale_exc:  # pylint: disable=broad-except
+                log.debug("index-repo: stale graph not invalidated: %s", _stale_exc)
     # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
     from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
     _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])
@@ -3602,7 +3623,7 @@ def _hook_block(event: str = "post-commit") -> str:
         )
     run = (
         "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
-        "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
+        "        cognirepo index-repo . --no-watch --no-embed --auto 2>&1\n"
         "      else\n"
         "        cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
         "      fi\n"
@@ -4463,6 +4484,12 @@ def _main():
             "For repos >10k files, a lightweight graph (w≥0.75 symbols only) is built by default. "
             "Use --no-graph to skip graph completely (slightly faster, lower peak RAM)."
         ),
+    )
+    p_idx.add_argument(
+        "--auto",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     p_idx.add_argument(
         "--no-watch",
@@ -5326,6 +5353,7 @@ def _main():
                 summary, kg, indexer = _direct_index(
                     args.path, embed=not args.no_embed,
                     skip_graph=_skip_graph_arg, tier=_tier_arg,
+                    auto=getattr(args, "auto", False),
                 )
             except Exception as exc:  # pylint: disable=broad-except
                 log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")

@@ -165,6 +165,36 @@ class TestNoGraphCli:
         from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
         assert graph_disabled() is False
 
+    def test_auto_full_run_keeps_the_disabled_choice(self, tmp_path):
+        """COG-31: the hook's automatic full run must not clear --no-graph or rebuild the graph."""
+        _sample_repo(tmp_path)
+        res = _run("index-repo", "sample_repo", "--no-graph", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        res = _run("index-repo", ".", "--auto", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+        from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+        assert graph_disabled() is True
+        assert KnowledgeGraph().node_count() == 0
+
+    def test_no_graph_invalidates_an_existing_graph(self, tmp_path):
+        """COG-31: disabling the graph on a repo that had one drops the stale code graph,
+        but keeps non-code data (a MEMORY node) so it is not lost."""
+        from data.graph.knowledge_graph import KnowledgeGraph, NodeType  # pylint: disable=import-outside-toplevel
+        _sample_repo(tmp_path)
+        res = _run("index-repo", "sample_repo", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        kg = KnowledgeGraph()
+        assert kg.node_count() > 0
+        kg.add_node("mem-keep", NodeType.MEMORY, name="keep me")
+        kg.save()
+        res = _run("index-repo", ".", "--no-graph", "--no-watch", "--no-embed")
+        assert res.returncode == 0, res.stderr
+        kg2 = KnowledgeGraph()
+        code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
+        assert not [n for n, a in kg2.G.nodes(data=True) if a.get("type") in code_types]
+        assert kg2.node_exists("mem-keep")
+
 
 class TestNoGraphTier2:
     def test_init_passes_no_graph_to_the_tier2_child(self, isolated_cognirepo, monkeypatch):
