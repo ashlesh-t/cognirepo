@@ -82,6 +82,24 @@ docker compose up mcp   # Pure MCP server via stdio
 
 ## CLI Commands
 
+> **Run from anywhere inside a repo.** Like git, every command except `init`, `setup`, `index-repo`,
+> `watch`, `insights`, `ui` and `daemon` finds the repo's `.cognirepo/` by looking in the current
+> directory and then in each parent up to the repo root (the nearest directory with a `.git`). It never
+> looks outside that git work tree and never treats `~/.cognirepo` as a repo store. Those seven always use
+> the current directory as the repo root, so indexing or watching a subdirectory cannot overwrite the
+> parent repo's index.
+>
+> A command that finds the store in a parent directory also runs from that repo root, so `coverage`,
+> `verify-index`, `summarize`, `doctor`, `prime`, `update-directives` and the rest behave as they do there.
+> Paths you type (`summarize --scope`, `seed --path`) stay relative to where you typed them. `export-spec`
+> still writes `./adapters/` in the current directory, `delete` still removes `./.cognirepo`, and `org` /
+> `repos` take the paths as given.
+>
+> `cognirepo serve` (the MCP server) started in a subdirectory, or with `--project-dir` pointing at one,
+> serves the enclosing repo from its root: it changes its working directory to the directory that holds
+> the `.cognirepo/` it found, and roots its file watcher there. The index stores paths relative to that
+> root, so a watcher rooted in the subdirectory would see the rest of the repo as deleted.
+
 ### `cognirepo init`
 
 Scaffold `.cognirepo/` directory structure and write `config.json`.
@@ -390,9 +408,13 @@ without a `.env`. The CLI/server resolve `.env` from the project directory upwar
 > **Note:** `staging/` is **not** skipped by default — in Kubernetes-style repos it holds
 > real first-party source. `vendor/`, `_vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
 >
-> Skip-dirs apply to **git-tracked files too**: a committed `vendor/x.py` or `bin/tool.py` is
-> not indexed, same as in a non-git folder. To index a default-skipped directory on purpose,
-> list its name in `indexing.unskip_dirs`.
+> In a git repo the skip list is narrower: only dependency directories (`vendor/`, `third_party/`,
+> `node_modules/`, `site-packages/`, `Pods/`, `Carthage/`, `venv/`, `.venv/`, `bower_components/`,
+> `jspm_packages/`, `__pypackages__/`, `_vendor/`) are dropped from git-tracked files, at any depth.
+> First-party source in `bin/`, `build/`, `logs/`, `env/` and similar is indexed. Committed build
+> output such as `dist/` is indexed too, so list it in `indexing.skip_dirs`. A tracked first-party
+> submodule under `third_party/` is skipped; opt it in with `indexing.unskip_dirs`. Folders without
+> git use the full default list.
 
 ### Org graph maintenance
 
@@ -633,6 +655,8 @@ keys are absent entirely when no persona is set OR after clearing one (zero beha
 the pre-402 baseline). An unknown persona name is rejected outright — `{"recorded": false,
 "error": "unknown persona '...' — valid: ['caveman', 'mentor', 'pair']"}` — nothing silently
 no-ops. `"none"` is reserved to mean "clear" — it is not a 4th persona.
+Clearing also turns off a persona set globally with `cognirepo user-prefs --set persona …`, for this repo,
+until it is set from the CLI again.
 
 Exactly three personas, each a concrete behavior delta — never a decorative tone label:
 
