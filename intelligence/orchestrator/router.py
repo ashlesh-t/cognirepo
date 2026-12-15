@@ -575,6 +575,13 @@ def try_local_resolve(query: str, context_bundle, *, top_k: int | None = None) -
     return None
 
 
+def _format_lookup_results(lines: list[str], total: int, top_k: int | None) -> str:
+    """Tell CLI users how to retrieve the remaining matches."""
+    if top_k is not None and total > top_k:
+        lines.append(f"(showing {top_k} of {total}; use --top-k {total} to see all)")
+    return "\n".join(lines)
+
+
 def _lookup_symbol(symbol: str, _bundle, *, top_k: int | None = None) -> str | None:
     """Reverse-index lookup for a symbol name."""
     try:
@@ -602,7 +609,7 @@ def _lookup_symbol(symbol: str, _bundle, *, top_k: int | None = None) -> str | N
             lines = [f"`{symbol}` found at:"]
             for h in hits[:top_k]:
                 lines.append(f"  {h['file']}:{h['line']}")
-            return "\n".join(lines)
+            return _format_lookup_results(lines, len(hits), top_k)
         return f"`{symbol}` not found in index."
     except Exception:  # pylint: disable=broad-except
         return None
@@ -639,7 +646,7 @@ def _who_calls(func_name: str, _bundle, *, top_k: int | None = None) -> str | No
         for c in callers[:limit]:
             display = c.replace("symbol::", "").replace("function::", "")
             lines.append(f"  • {display}")
-        return "\n".join(lines)
+        return _format_lookup_results(lines, len(callers), top_k)
     except Exception:  # pylint: disable=broad-except
         return None
 
