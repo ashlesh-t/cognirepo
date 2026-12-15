@@ -44,10 +44,15 @@ from intelligence.orchestrator.model_adapters.errors import ModelCallError
 
 logger = logging.getLogger(__name__)
 
-from core.config.paths import get_path
+from core.config.paths import get_cognirepo_dir, get_path
 
 def _config_file() -> str:
     return get_path("config.json")
+
+def _ast_index_file() -> str:
+    # Resolve through the store lookup so `ask` works from a subdirectory (COG-92).
+    # Not get_path(): that creates index/ as a side effect of a read-only probe.
+    return os.path.join(get_cognirepo_dir(), "index", "ast_index.json")
 
 def _error_log_dir() -> str:
     return get_path("errors")
@@ -576,7 +581,7 @@ def _lookup_symbol(symbol: str, _bundle, *, top_k: int | None = None) -> str | N
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
 
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        if not os.path.exists(_ast_index_file()):
             return None
 
         kg = KnowledgeGraph()
@@ -642,10 +647,11 @@ def _who_calls(func_name: str, _bundle, *, top_k: int | None = None) -> str | No
 def _list_files() -> str | None:
     """Return indexed file list from the AST index."""
     try:
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        index_file = _ast_index_file()
+        if not os.path.exists(index_file):
             return None
 
-        with open(".cognirepo/index/ast_index.json", encoding="utf-8") as f:
+        with open(index_file, encoding="utf-8") as f:
             data = json.load(f)
         files = sorted(data.get("files", {}).keys())
         if not files:

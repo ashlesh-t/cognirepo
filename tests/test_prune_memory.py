@@ -10,8 +10,25 @@ Task 1.4 — Fix FAISS rebuild path in cron/prune_memory.py.
 Verifies that the pruner writes the rebuilt FAISS index to the configured
 project path, not a hard-coded relative ./vector_db/ path.
 """
+import pytest
 import json
 import os
+
+
+@pytest.fixture(autouse=True)
+def _faiss_backend(isolated_cognirepo):
+    """These tests build a local FAISS store; the default backend is chroma (see test_prune_chroma.py)."""
+    import json as _json
+    from core.config.paths import get_path as _gp
+    _p = _gp("config.json")
+    try:
+        with open(_p, encoding="utf-8") as _f:
+            _cfg = _json.load(_f)
+    except (OSError, ValueError):
+        _cfg = {}
+    _cfg.setdefault("storage", {})["vector_backend"] = "faiss"
+    with open(_p, "w", encoding="utf-8") as _f:
+        _json.dump(_cfg, _f)
 
 
 def test_rebuild_writes_to_configured_path(tmp_path, monkeypatch):

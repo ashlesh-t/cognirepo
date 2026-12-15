@@ -77,6 +77,66 @@ def get_orgs_path() -> str:
     """Return the absolute path to the global organizations registry."""
     return get_global_path("orgs.json")
 
+_UPWARD_SEARCH = True
+
+
+def set_upward_search(enabled: bool) -> None:
+    """Turn the "find the repo's .cognirepo from a subdirectory" search on or off.
+
+    ``init``, ``setup`` and ``index-repo`` treat the current directory as the repo root, so they
+    turn it off: indexing a subdirectory must never write into the parent repo's store.
+    """
+    global _UPWARD_SEARCH
+    _UPWARD_SEARCH = enabled
+
+
+def find_local_store(start: str) -> "str | None":
+    """The ``.cognirepo`` directory that serves *start*, or None.
+
+    ``start/.cognirepo`` wins. Otherwise, like git, look in each parent up to and including the
+    nearest directory holding ``.git`` (the repo root); the nearest store wins. The search never
+    leaves that git work tree, so a nested project does not adopt an outer repo's store, never
+    runs without a ``.git`` boundary, and never returns the global ``~/.cognirepo``.
+    """
+    here = os.path.join(start, ".cognirepo")
+    if os.path.isdir(here):
+        return here
+    if not _UPWARD_SEARCH:
+        return None
+    home_store = os.path.join(str(Path.home()), ".cognirepo")
+    levels: list[str] = []
+    cur = os.path.abspath(start)
+    while True:
+        levels.append(cur)
+        if os.path.exists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None                      # no git root above: stay at the cwd
+        cur = parent
+    for level in levels[1:]:
+        cand = os.path.join(level, ".cognirepo")
+        if os.path.isdir(cand) and os.path.abspath(cand) != os.path.abspath(home_store):
+            return cand
+    return None
+
+
+def repo_root_for(start: str, store: str) -> str:
+    """The directory a process using *store* must treat as the repo root when it started at *start*.
+
+    When *store* is the ``.cognirepo`` that ``find_local_store`` finds for *start* (its own, or an
+    enclosing repo's), the root is the directory holding that store. Otherwise (the global fallback,
+    a ``COGNIREPO_DIR`` / ``set_cognirepo_dir`` override) it stays *start*. Index paths are relative
+    to the directory that holds the store, so anything that walks the working tree for that store
+    (the watcher's catch-up, ``git``, file reads) must start there, not in a subdirectory (COG-92).
+    """
+    abs_start = os.path.abspath(start)
+    local = find_local_store(abs_start)
+    if local and os.path.abspath(local) == os.path.abspath(store):
+        return os.path.dirname(os.path.abspath(local))
+    return abs_start
+
+
 def get_cognirepo_dir() -> str:
     """
     Determine the base directory for .cognirepo storage.
@@ -85,7 +145,7 @@ def get_cognirepo_dir() -> str:
     1. Per-task context override via _CTX_DIR (used by CrossRepoRouter for thread safety)
     2. Explicit process-wide override via set_cognirepo_dir()
     3. COGNIREPO_DIR environment variable
-    4. Local .cognirepo/ directory in CWD (if it exists)
+    4. Local .cognirepo/ directory in CWD, or in an ancestor inside the same git work tree
     5. Global ~/.cognirepo/storage/<hash_of_cwd>/
     """
     ctx = _CTX_DIR.get()
@@ -100,9 +160,9 @@ def get_cognirepo_dir() -> str:
     if env_dir:
         return os.path.abspath(env_dir)
 
-    # 2. Local directory (backward compatibility / explicit local)
-    local_dir = os.path.join(os.getcwd(), ".cognirepo")
-    if os.path.isdir(local_dir):
+    # 2. Local directory: cwd's own .cognirepo, else the enclosing git work tree's (COG-92)
+    local_dir = find_local_store(os.getcwd())
+    if local_dir:
         return local_dir
 
     # 3. Global directory (Issue 2)
@@ -126,8 +186,8 @@ def get_cognirepo_dir_for_repo(repo_path: str) -> str:
     2. Global ~/.cognirepo/storage/<name>_<hash>/  (fallback)
     """
     abs_path = os.path.abspath(repo_path)
-    local_dir = os.path.join(abs_path, ".cognirepo")
-    if os.path.isdir(local_dir):
+    local_dir = find_local_store(abs_path)      # same resolution as get_cognirepo_dir() (COG-92)
+    if local_dir:
         return local_dir
     project_name = os.path.basename(abs_path)
     project_hash = get_project_hash(abs_path)
