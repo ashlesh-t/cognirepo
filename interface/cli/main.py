@@ -2310,7 +2310,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         if result.get("status") in ("no_confident_match", "index_empty"):
             print("No local match found. Run `cognirepo index-repo .` first.", file=sys.stderr)
             sys.exit(1)
-        for s in result.get("sections", []):
+        for s in result.get("sections", [])[:top_k]:
             print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
         return
 
@@ -2328,7 +2328,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
     except Exception:  # pylint: disable=broad-except
         bundle = None
 
-    answer = try_local_resolve(query, bundle)
+    answer = try_local_resolve(query, bundle, top_k=top_k)
 
     if answer is not None:
         print(answer)
@@ -4611,7 +4611,8 @@ def _main():
     )
     p_ask.add_argument("query", nargs="?", help="Natural language query")
     p_ask.add_argument("--verbose", "-v", action="store_true", help="Show the classifier tier and score")
-    p_ask.add_argument("--top-k", type=int, default=5, help="Symbols to retrieve for context (default: 5)")
+    p_ask.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum number of symbol locations or callers to show (default: 5)")
 
     # sessions — list recent conversations
     p_sess = sub.add_parser("sessions", help="List recent conversation sessions")

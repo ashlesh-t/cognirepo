@@ -48,7 +48,7 @@ def resolver(monkeypatch):
     from intelligence.orchestrator import router
 
     def _set(answer):
-        monkeypatch.setattr(router, "try_local_resolve", lambda _q, _bundle: answer)
+        monkeypatch.setattr(router, "try_local_resolve", lambda _q, _bundle, *, top_k: answer)
     return _set
 
 
@@ -69,6 +69,50 @@ def _cli(monkeypatch, *argv: str) -> int:
 
 
 # ── ask answers from the local index and never reaches a model ────────────────
+
+@pytest.mark.parametrize(
+    "options, count", [([], 5), (["--top-k", "1"], 1), (["--top-k", "6"], 6), (["--top-k", "7"], 6)]
+)
+def test_ask_limits_symbol_locations(no_model, monkeypatch, capsys, options, count):
+    _initialised_repo()
+    locations = [[f"view{i}.py", i] for i in range(1, 7)]
+    with open(get_path("index/ast_index.json"), "w", encoding="utf-8") as f:
+        json.dump({"files": {}, "reverse_index": {"make_response": locations}}, f)
+
+    assert _cli(monkeypatch, "ask", *options, "where is make_response") == 0
+    expected = [
+        "`make_response` found at:",
+        *(f"  {path}:{line}" for path, line in locations[:count]),
+    ]
+    if count < 6:
+        expected.append(f"(showing {count} of 6; use --top-k 6 to see all)")
+    assert capsys.readouterr().out.splitlines() == expected
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_ask_limits_callers(no_model, monkeypatch, capsys, limit):
+    from data.graph.knowledge_graph import KnowledgeGraph
+
+    _initialised_repo()
+    graph = KnowledgeGraph()
+    graph.add_edge("symbol::first", "symbol::render", "CALLS")
+    graph.add_edge("symbol::second", "symbol::render", "CALLS")
+    graph.save()
+
+    assert _cli(monkeypatch, "ask", "--top-k", str(limit), "who calls render") == 0
+    header, *callers = capsys.readouterr().out.splitlines()
+    assert header == "Callers of `render`:"
+    if limit == 1:
+        assert callers.pop() == "(showing 1 of 2; use --top-k 2 to see all)"
+    assert len(callers) == len(set(callers)) == min(limit, 2)
+    assert set(callers) <= {"  • first", "  • second"}
+
+
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_ask_rejects_nonpositive_top_k(monkeypatch, capsys, limit):
+    assert _cli(monkeypatch, "ask", "--top-k", limit, "where is make_response") == 2
+    assert "argument --top-k: must be a positive integer" in capsys.readouterr().err
+
 
 def test_a_local_answer_is_printed_and_exits_zero(no_model, resolver, monkeypatch, capsys):
     _initialised_repo()
