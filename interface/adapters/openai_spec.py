@@ -50,7 +50,9 @@ def _load_manifest() -> list[dict]:
 
 
 def _load_config() -> dict:
-    cfg_path = ".cognirepo/config.json"
+    # The repo's store, found from a subdirectory too (COG-92); never the cwd literal.
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    cfg_path = os.path.join(get_cognirepo_dir(), "config.json")
     if os.path.exists(cfg_path):
         with open(cfg_path, encoding="utf-8") as f:
             return json.load(f)

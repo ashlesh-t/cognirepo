@@ -100,8 +100,8 @@ def can_proxy(project_dir: str | None) -> str | None:
     """The repo root to proxy for, or ``None`` when the daemon should not be used for this launch."""
     if not paths.enabled():
         return None
-    repo = os.path.abspath(project_dir or os.getcwd())
     from core.config import repo_registry  # pylint: disable=import-outside-toplevel
+    repo = repo_registry.root_of(project_dir or os.getcwd())   # one worker per repo, not per subdirectory
     return repo if repo_registry.is_initialised(repo) else None
 
 
