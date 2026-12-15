@@ -122,9 +122,11 @@ It searches the call graph (AST-indexed edges) first. If that is empty it falls 
     { "caller": "api/routes/graph.py::symbol_lookup", "file": "api/routes/graph.py", "line": 15, "source": "graph" }
   ],
   "cross_repo_callers": [],
-  "truncated": false
+  "truncated": false,
+  "coverage_note": "Static call graph returned few callers; results were augmented with a text-scan fallback (see found_via tags). Dynamic/interface dispatch call sites may still be missing — verify critical callers."
 }
 ```
+When the static call graph returns 1–2 callers, `who_calls` augments `local_callers` with grep-fallback entries and includes `coverage_note`. Fallback entries carry `caller`, `file`, `line`, `code_snippet`, and `found_via` (`"dynamic_dispatch_fallback"` | `"go_receiver_fallback"` | `"jvm_method_fallback"`) instead of `source`.
 
 ---
 
@@ -153,7 +155,7 @@ Return the local knowledge graph neighbourhood around an entity.
   "resolved_to": "symbol::HybridRetriever"
 }
 ```
-`resolved_to` is included when `entity` was resolved via a prefix or fuzzy match (omitted on exact `node_id` matches). When the entity is not found, returns `{"nodes": [], "edges": [], "status": "not_found", "hint": "..."}`.
+`resolved_to` is included when `entity` was resolved via a prefix or fuzzy match (omitted on exact `node_id` matches). When the entity is not found, returns `{"nodes": [], "edges": [], "status": "not_found", "hint": "..."}`. When the knowledge graph is empty (unindexed repo), returns `{"warning": "Graph is empty. Run 'cognirepo index-repo .' first.", "results": []}` (no `nodes` or `edges` keys).
 
 ---
 
@@ -200,15 +202,20 @@ Full-text and semantic search across indexed `.md` documentation files with snip
   "results": [
     {
       "path": "LANGUAGES.md",
-      "line": 14,
+      "line": 0,
       "context": "## Adding a new language\n1. Create `language_grammars/<lang>.py`...",
       "score": 0.87
+    },
+    {
+      "path": "LANGUAGES.md",
+      "line": 14,
+      "context": "## Adding a new language\n1. Create `language_grammars/<lang>.py`..."
     }
   ],
-  "count": 1
+  "count": 2
 }
 ```
-`score` is included on semantic hits and omitted on plain string-match hits. When nothing matches, the response also includes `"status": "no_doc_matches"` and `"hint"`.
+Semantic hits always have `"line": 0` and include `"score"`; plain string-match hits have a 1-based `"line"` and omit `"score"`. When nothing matches, the response also includes `"status": "no_doc_matches"` and `"hint"`.
 > **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
 ---
@@ -236,7 +243,7 @@ The episodic log is validated before anything is written. If it cannot be read (
   "conflicts": []
 }
 ```
-Each entry in `conflicts` has `{"id", "text", "type"}` (pass `id` to `supersede_learning` to replace an outdated entry). Exact duplicates are not stored again and return `"status": "deduplicated"` with `"existing_id"`.
+Each entry in `conflicts` has `{"id", "text", "type"}` (note: `id` may be `""` on the default `LocalVectorDB` backend, which does not attach document IDs to search hits). Exact duplicates are not stored again and return `"status": "deduplicated"` with `"existing_id"` (which may likewise be `""` on the default backend).
 
 ---
 
@@ -333,9 +340,15 @@ store only). Archived hits are tagged `{"archived": true}`. `repo_path` (optiona
 **Output:**
 ```json
 [
-  { "event": "Fixed Redis cache encoding bug", "timestamp": "2026-04-02T12:30:00Z", "score": 3.8 }
+  {
+    "id": "e_42",
+    "event": "Fixed Redis cache encoding bug",
+    "metadata": { "source": "debug" },
+    "time": "2026-04-02T12:30:00+00:00"
+  }
 ]
 ```
+Entries are returned as stored (no `score` or `timestamp` field); chained entries may also include `prev`, and archived hits add `"archived": true`.
 
 ---
 
@@ -410,11 +423,11 @@ Explain recent git changes to a file or function using commit history and episod
   "git_summary": {
     "commits": [
       {
-        "sha": "a1b2c3d",
+        "hash": "a1b2c3d",
         "message": "fix: Redis cache encoding",
         "author": "dev",
         "date": "2026-04-02",
-        "diff_summary": { "added": 12, "removed": 3 }
+        "diff_summary": { "added": 12, "removed": 3, "hunks": 2 }
       }
     ],
     "total_added": 12,
@@ -598,8 +611,16 @@ If `symbol` is given, the result also reports where that symbol exists in each t
 ```
 **Output:**
 ```json
-{"start_repo": "...", "dependencies": [...], "dependents": [...]}
+{
+  "start_repo": "/projects/api",
+  "start_repo_name": "api",
+  "direction": "dependents",
+  "depth": 2,
+  "symbol": "authenticate",
+  "dependents": [...]
+}
 ```
+`dependencies` is included only when `direction` is `"dependencies"` or `"both"`, and `dependents` only when `direction` is `"dependents"` or `"both"`. `symbol` is omitted when not passed.
 
 ---
 
@@ -634,8 +655,20 @@ Examples: `search_token("background")` finds files containing "background" in na
 
 **Output:**
 ```json
-{"architecture": "...", "hot_symbols": [...], "index_health": {...}, "recent_decisions": [...]}
+{
+  "generated_at": "2026-08-08T09:00:00+00:00",
+  "repo": "cognirepo",
+  "architecture": [{ "text": "...", "type": "architecture" }],
+  "entry_points": [{ "symbol": "context_pack", "in_degree": 14 }],
+  "recent_decisions": [{ "text": "...", "type": "decision" }],
+  "queried_symbols": [{ "symbol": "hybrid_retrieve", "path": "intelligence/retrieval/hybrid.py::hybrid_retrieve", "score": 0.92 }],
+  "hot_symbols": [{ "symbol": "hybrid_retrieve", "path": "intelligence/retrieval/hybrid.py::hybrid_retrieve", "score": 0.92 }],
+  "recently_modified_files": ["interface/server/mcp_server.py"],
+  "index_health": { "symbols": 1240, "files": 92, "last_indexed": "2026-08-08T08:55:00+00:00" },
+  "known_blind_spots": []
+}
 ```
+`hot_symbols` is a deprecated alias for `queried_symbols`. `recently_modified_files` is omitted when git history is unavailable, and `setup_required` is included when `architecture` is empty.
 
 ---
 
@@ -954,9 +987,18 @@ edge/repo counts), so infrastructure activity shows up in `recent_timeline` /
 ```
 **Output:**
 ```json
-{ "path": ["bank-service::handleTransfer", "npci-service::settle"], "hops": 2, "crosses_services": true, "services_traversed": ["bank-service", "npci-service"] }
+{
+  "path": [
+    { "node": "symbol::handleTransfer", "repo": "bank-service", "repo_path": "/projects/bank-service", "type": "local" },
+    { "node": "→ npci-service/api/settle", "type": "org_edge", "kind": "CALLS_API", "endpoint_pattern": "/api/settle" },
+    { "node": "symbol::settleNpci", "repo": "npci-service", "repo_path": "/projects/npci-service", "type": "local" }
+  ],
+  "hops": 1,
+  "crosses_services": true,
+  "services_traversed": ["bank-service", "npci-service"]
+}
 ```
-Returns `{error: ...}` when no path exists.
+Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 ---
 
@@ -1012,7 +1054,16 @@ Repository: cognirepo
 ```
 **Output:**
 ```json
-[{"text": "...", "source_repo": "auth-service", "score": 0.72}]
+[
+  {
+    "text": "...",
+    "importance": 0.72,
+    "source": "memory",
+    "behaviour_score": 0.0,
+    "source_repo": "auth-service",
+    "repo_path": "/projects/auth-service"
+  }
+]
 ```
 
 ## `repo_path` Allowed-Roots Policy
