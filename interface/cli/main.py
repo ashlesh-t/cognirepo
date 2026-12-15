@@ -2819,14 +2819,11 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
     # COG-31 (#452): a full run that disables the graph must not leave a stale code graph on
     # disk for tools to read. Drop the code nodes (keep non-code data) so queries see it absent.
     if skip_graph is True:
-        # The file depends on the backend in force: graph.pkl (networkx) or graph.sqlite.
-        from data.graph.backend import graph_store_path  # pylint: disable=import-outside-toplevel
-        if os.path.exists(graph_store_path()):
-            try:
-                kg.remove_code_nodes()
+        try:
+            if kg.remove_code_nodes():
                 kg.save()
-            except Exception as _stale_exc:  # pylint: disable=broad-except
-                log.warning("index-repo: stale graph not invalidated: %s", _stale_exc)
+        except Exception as _stale_exc:  # pylint: disable=broad-except
+            log.warning("index-repo: stale graph not invalidated: %s", _stale_exc)
     # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
     from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
     _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])

@@ -200,11 +200,13 @@ class TestNoGraphCli:
         assert kg.node_count() > 0
         kg.add_node("mem-keep", NodeType.MEMORY, name="keep me")
         kg.save()
+        if hasattr(kg, "close"):
+            kg.close()
         res = _run("index-repo", ".", "--no-graph", "--no-watch", "--no-embed")
         assert res.returncode == 0, res.stderr
         kg2 = KnowledgeGraph()
         code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
-        assert not [n for n, a in kg2.nodes_with_data() if a.get("type") in code_types]
+        assert not [n for n, a in kg2.nodes_with_data() if a.get("type") in code_types], res.stderr
         assert kg2.node_exists("mem-keep")
 
     def test_hook_full_reindex_passes_auto(self):
