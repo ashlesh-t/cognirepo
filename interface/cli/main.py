@@ -2819,8 +2819,9 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
     # COG-31 (#452): a full run that disables the graph must not leave a stale code graph on
     # disk for tools to read. Drop the code nodes (keep non-code data) so queries see it absent.
     if skip_graph is True:
-        from data.graph.knowledge_graph import _graph_file  # pylint: disable=import-outside-toplevel
-        if os.path.exists(_graph_file()):
+        # The file depends on the backend in force: graph.pkl (networkx) or graph.sqlite.
+        from data.graph.backend import graph_store_path  # pylint: disable=import-outside-toplevel
+        if os.path.exists(graph_store_path()):
             try:
                 kg.remove_code_nodes()
                 kg.save()

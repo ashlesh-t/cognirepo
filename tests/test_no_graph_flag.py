@@ -20,6 +20,8 @@ import os
 import textwrap
 from pathlib import Path
 
+import pytest
+
 # A sample repo with cross-file imports, a subclass and calls, so the per-file
 # call/inheritance/import edge passes (the ones that ignored _skip_graph) run.
 _SAMPLE_FILES = {
@@ -75,6 +77,7 @@ def _run(*args: str):
     out, err = io.StringIO(), io.StringIO()
     code = 0
     old_argv = sys.argv
+    old_cognirepo_dir = os.environ.get("COGNIREPO_DIR")
     sys.argv = ["cognirepo", *args]
     try:
         with redirect_stdout(out), redirect_stderr(err):
@@ -85,6 +88,12 @@ def _run(*args: str):
         code = 1
     finally:
         sys.argv = old_argv
+        # _enter_index_target absolutises COGNIREPO_DIR for the duration of a run; restore it so
+        # subprocess-based tests later in this worker do not inherit this test's temp store.
+        if old_cognirepo_dir is None:
+            os.environ.pop("COGNIREPO_DIR", None)
+        else:
+            os.environ["COGNIREPO_DIR"] = old_cognirepo_dir
     return subprocess.CompletedProcess(sys.argv, code, out.getvalue(), err.getvalue())
 
 
@@ -177,10 +186,13 @@ class TestNoGraphCli:
         assert graph_disabled() is True
         assert KnowledgeGraph().node_count() == 0
 
-    def test_no_graph_invalidates_an_existing_graph(self, tmp_path):
+    @pytest.mark.parametrize("backend", ["networkx", "sqlite"])
+    def test_no_graph_invalidates_an_existing_graph(self, tmp_path, monkeypatch, backend):
         """COG-31: disabling the graph on a repo that had one drops the stale code graph,
         but keeps non-code data (a MEMORY node) so it is not lost."""
+        from data.graph import backend as graph_backend  # pylint: disable=import-outside-toplevel
         from data.graph.knowledge_graph import KnowledgeGraph, NodeType  # pylint: disable=import-outside-toplevel
+        monkeypatch.setenv(graph_backend.ENV_VAR, backend)
         _sample_repo(tmp_path)
         res = _run("index-repo", "sample_repo", "--no-watch", "--no-embed")
         assert res.returncode == 0, res.stderr
@@ -192,8 +204,12 @@ class TestNoGraphCli:
         assert res.returncode == 0, res.stderr
         kg2 = KnowledgeGraph()
         code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
-        assert not [n for n, a in kg2.G.nodes(data=True) if a.get("type") in code_types]
+        assert not [n for n, a in kg2.nodes_with_data() if a.get("type") in code_types]
         assert kg2.node_exists("mem-keep")
+
+    def test_hook_full_reindex_passes_auto(self):
+        from interface.cli.main import _hook_block  # pylint: disable=import-outside-toplevel
+        assert "cognirepo index-repo . --no-watch --no-embed --auto" in _hook_block("post-commit")
 
 
 class TestNoGraphTier2:

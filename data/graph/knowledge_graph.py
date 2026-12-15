@@ -1006,7 +1006,7 @@ class KnowledgeGraph:
         (COG-31 / #452). Returns the number of removed nodes."""
         code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
         doomed = [
-            nid for nid, attrs in self.G.nodes(data=True)
+            nid for nid, attrs in self.nodes_with_data()
             if attrs.get("type") in code_types or nid.startswith("symbol::")
         ]
         for nid in doomed:
