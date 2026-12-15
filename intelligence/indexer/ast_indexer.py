@@ -1100,7 +1100,7 @@ def _resolve_import_to_file(
     if not module_clean:
         return None
 
-    active_skip = _effective_skip_dirs() if skip_dirs is None else skip_dirs
+    active_skip = _effective_skip_dirs(git_tracked=True) if skip_dirs is None else skip_dirs
     parts = module_clean.split(".")
     candidates = [
         os.path.join(*parts) + ".py",
@@ -2225,7 +2225,7 @@ class ASTIndexer:
             return {}
 
         norm_rel = rel_path.replace("\\", "/")
-        if not _filter_skip_dirs({norm_rel}, _effective_skip_dirs()):
+        if not _filter_skip_dirs({norm_rel}, _effective_skip_dirs(git_tracked=True)):
             log.debug("[skip-dir] %s sits under a skipped directory", rel_path)
             return {}
 
@@ -2454,7 +2454,7 @@ class ASTIndexer:
                     _imports = _extract_imports_go(_go_tree, _go_source)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
-                    _active_skip = _effective_skip_dirs()
+                    _active_skip = _effective_skip_dirs(git_tracked=True)
                     for imp in _imports:
                         _target = _resolve_go_import_to_file(imp["module"], _repo_root)
                         if (
