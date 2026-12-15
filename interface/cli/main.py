@@ -2826,7 +2826,7 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                 kg.remove_code_nodes()
                 kg.save()
             except Exception as _stale_exc:  # pylint: disable=broad-except
-                log.debug("index-repo: stale graph not invalidated: %s", _stale_exc)
+                log.warning("index-repo: stale graph not invalidated: %s", _stale_exc)
     # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
     from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
     _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])
