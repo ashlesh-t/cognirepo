@@ -978,8 +978,9 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
     def subgraph_around(self, node_id: str, radius: int = 2, max_nodes: int = 200,
                         max_edges: int = 500, hub_degree_limit: int = 500) -> dict:
         """Bounded neighbourhood with the same deterministic order as the networkx
-        backend (#467): hop distance, then total degree, then node id. Without it a
-        truncated query kept a different node set after ``graph migrate``.
+        backend (#467): hop distance, then total degree (highest first), then node
+        id. Without it a truncated query kept a different node set after
+        ``graph migrate``.
         """
         if not self.node_exists(node_id):
             return {"nodes": [], "edges": []}

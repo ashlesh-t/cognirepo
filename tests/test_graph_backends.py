@@ -190,13 +190,57 @@ class TestConformance:
         assert results["networkx"]["truncated"] is True
         assert len(results["networkx"]["nodes"]) == 8
 
+    def test_truncated_subgraph_prefers_the_most_connected_nodes(self, use, tmp_path):
+        """#467 review: a cap keeps the highest-degree candidates within a hop,
+        not low-degree leaves, and returns nodes in that same descending order."""
+        def fixture_edges():
+            return [("center", "low", EdgeType.CALLS),
+                    ("center", "mid", EdgeType.CALLS),
+                    ("center", "high", EdgeType.CALLS),
+                    ("mid", "mid_leaf", EdgeType.CALLS),
+                    ("high", "high_leaf1", EdgeType.CALLS),
+                    ("high", "high_leaf2", EdgeType.CALLS)]
+
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            edges = fixture_edges()
+            g = KnowledgeGraph()
+            node_ids = {"center"} | {s for s, _, _ in edges} | {d for _, d, _ in edges}
+            for nid in sorted(node_ids):
+                g.add_node(nid, NodeType.FUNCTION)
+            # Same graph, different insertion order on purpose (see the node test).
+            for src, dst, rel in (edges if name == "networkx" else reversed(edges)):
+                g.add_edge(src, dst, rel)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()          # what another process (or graph migrate) reads
+            capped = g.subgraph_around("center", radius=1, max_nodes=2)
+            full = g.subgraph_around("center", radius=1, max_nodes=10)
+            results[name] = {
+                "capped_nodes": [n["node_id"] for n in capped["nodes"]],
+                "capped_truncated": capped["truncated"],
+                "full_nodes": [n["node_id"] for n in full["nodes"]],
+                "full_truncated": full["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        # low has degree 1, mid 2, high 3: the cap keeps center + high.
+        assert results["networkx"]["capped_nodes"] == ["center", "high"]
+        assert results["networkx"]["capped_truncated"] is True
+        assert results["networkx"]["full_nodes"] == ["center", "high", "mid", "low"]
+        assert results["networkx"]["full_truncated"] is False
+
     def test_truncated_subgraph_keeps_the_same_edges_on_both_backends(self, use, tmp_path):
         """#467: Edge trimming must not follow backend iteration order and
         must keep edges incident to the start node first, no matter which way they point
-        (#404). The incoming edge c->center sorts at (0, 2) — level with the start
-        node's outgoing edges — and must outrank a->c at (1, 2); a
-        direction-sensitive key (rank[src], rank[dst]) puts it at (2, 0), behind
-        a->c, and drops it."""
+        (#404). With descending-degree ranks, c (degree 3) precedes a (degree 2),
+        so the incoming c->center ties with center->c at (0, 1) and both outrank
+        center->a at (0, 2); a direction-sensitive key puts c->center behind a->c
+        and drops it."""
         def fixture_edges():
             return [("center", "a", EdgeType.CALLS),
                     ("center", "c", EdgeType.CALLS),
@@ -231,7 +275,7 @@ class TestConformance:
         # Every kept edge is incident to the start node: the incoming c->center
         # survives. A direction-sensitive key would keep a->c instead.
         assert results["networkx"]["edges"] == [
-            ("center", "a"), ("c", "center"), ("center", "c"),
+            ("c", "center"), ("center", "c"), ("center", "a"),
         ]
 
     def test_hub_nodes_are_pruned_identically_on_both_backends(self, use, tmp_path):

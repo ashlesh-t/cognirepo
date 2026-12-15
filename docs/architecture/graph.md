@@ -67,13 +67,15 @@
 bounded breadth-first traversal on both graph backends — `data/graph/knowledge_graph.py`
 (networkx) and `data/graph/sqlite_graph.py` (SQLite) both call
 `data/graph/graph_utils.py::bounded_subgraph_bfs`. Candidates are ranked by hop
-distance, then total degree, then node id before `max_nodes` is applied, and nodes
-whose degree exceeds `hub_degree_limit` are skipped as connectivity noise. A
-truncated subgraph therefore keeps the same nodes on either backend (#467), and
-trimming the result from the end drops the farthest nodes first. Edges are ordered
-by how close their endpoints are to the start node (nearest endpoint first,
-direction-agnostic) before `max_edges` is applied, so the start node's own edges
-survive trimming whichever way they point.
+distance, then descending total degree (highest degree first), then node id before
+`max_nodes` is applied, and nodes whose degree exceeds `hub_degree_limit` are skipped
+as connectivity noise. Ranking the most connected candidates first means a cap
+retains well-connected neighbours instead of dropping them for low-degree leaves
+and test functions. A truncated subgraph therefore keeps the same nodes on either
+backend (#467), and trimming the result from the end drops the farthest nodes
+first. Edges are ordered by how close their endpoints are to the start node
+(nearest endpoint first, direction-agnostic) before `max_edges` is applied, so
+the start node's own edges survive trimming whichever way they point.
 
 ---
 

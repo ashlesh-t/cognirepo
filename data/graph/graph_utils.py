@@ -117,10 +117,13 @@ def bounded_subgraph_bfs(
 
     Both graph backends (networkx and SQLite) call this so a truncated
     ``subgraph_around`` keeps the *same* nodes on either backend. The rule is the
-    one from the issue: hop distance first, then total degree, then node id.
-    Hop distance is fixed per BFS level, so candidates are ranked by
-    ``(degree, node_id)`` before ``max_nodes`` is applied; the returned list is
-    sorted the same way and is therefore stable across runs and hash seeds.
+    one from the issue: hop distance first, then total degree (highest first),
+    then node id. Hop distance is fixed per BFS level, so candidates are ranked
+    by ``(-degree, node_id)`` before ``max_nodes`` is applied; the returned list
+    is sorted the same way and is therefore stable across runs and hash seeds.
+    Keeping the most connected candidates first means a cap retains
+    well-connected neighbours instead of dropping them for low-degree leaves
+    and test functions.
 
     ``adjacency`` maps each frontier node to its in- and out-neighbours in one
     batched call (the SQLite backend must not issue one query per node), and
@@ -131,7 +134,7 @@ def bounded_subgraph_bfs(
     the last reachable node is a complete result, not a truncation.
 
     Returns ``(ordered_nodes, truncated)``; ``ordered_nodes`` always starts with
-    ``start`` and is ordered by ``(hop, degree, node_id)``.
+    ``start`` and is ordered by ``(hop, -degree, node_id)``.
     """
     ordered: list[str] = [start]
     depths: dict[str, int] = {start: 0}
@@ -160,7 +163,7 @@ def bounded_subgraph_bfs(
                 n for n in candidates
                 if candidate_degrees.get(n, 0) <= hub_degree_limit
             ),
-            key=lambda n, cd=candidate_degrees: (cd.get(n, 0), n),
+            key=lambda n, cd=candidate_degrees: (-cd.get(n, 0), n),
         )
         next_frontier: list[str] = []
         for neighbour in ranked:
@@ -174,7 +177,7 @@ def bounded_subgraph_bfs(
         frontier = next_frontier
 
     ordered = sorted(
-        visited, key=lambda n: (depths[n], node_degrees.get(n, 0), n)
+        visited, key=lambda n: (depths[n], -node_degrees.get(n, 0), n)
     )
     return ordered, truncated
 

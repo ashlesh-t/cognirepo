@@ -1242,9 +1242,9 @@ class KnowledgeGraph:
         fan-out), which are connectivity noise rather than architecture.
 
         The traversal order is shared with SqliteGraph (#467): hop distance
-        first, then total degree, then node id. Before the fix each backend
-        kept whatever its own iteration order reached first, so the same
-        truncated query returned different nodes after ``graph migrate``.
+        first, then total degree (highest first), then node id. Before the fix
+        each backend kept whatever its own iteration order reached first, so
+        the same truncated query returned different nodes after ``graph migrate``.
         """
         if not self.G.has_node(node_id):
             return {"nodes": [], "edges": []}
