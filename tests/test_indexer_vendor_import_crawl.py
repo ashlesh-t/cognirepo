@@ -59,3 +59,13 @@ def test_resolve_import_to_file_respects_explicit_skip_dirs_override(tmp_path: P
     resolved = resolve("vendor.helper", "main.py", str(tmp_path), skip_dirs=frozenset())
     assert resolved is not None
     assert resolved.replace("\\", "/") == "vendor/helper.py"
+
+
+def test_index_file_skips_vendor_and_third_party_paths() -> None:
+    """Incremental and watcher indexing via `index_file` must skip vendor/_vendor/third_party."""
+    _import_resolve_fn()
+    from intelligence.indexer.ast_indexer import ASTIndexer
+
+    indexer = ASTIndexer.__new__(ASTIndexer)
+    for rel in ("vendor/lib.py", "_vendor/mod.py", "third_party/pkg.py"):
+        assert indexer.index_file(rel) == {}

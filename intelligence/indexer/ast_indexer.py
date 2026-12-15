@@ -2207,6 +2207,11 @@ class ASTIndexer:
         if not is_supported(Path(rel_path)):
             return {}
 
+        norm_rel = rel_path.replace("\\", "/")
+        if not _filter_skip_dirs({norm_rel}, _effective_skip_dirs()):
+            log.debug("[skip-dir] %s sits under a skipped directory", rel_path)
+            return {}
+
         self.graph.maybe_flush()  # no-op unless index_repo() started a journal
         self._ensure_faiss()
         if abs_path is None:

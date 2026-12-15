@@ -388,7 +388,7 @@ without a `.env`. The CLI/server resolve `.env` from the project directory upwar
 | `indexing.unskip_dirs` | list | `[]` | Default-skipped directory names to index anyway (e.g. `["gen"]`) |
 
 > **Note:** `staging/` is **not** skipped by default — in Kubernetes-style repos it holds
-> real first-party source. `vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
+> real first-party source. `vendor/`, `_vendor/`, `third_party/`, `node_modules/` etc. remain skipped.
 >
 > Skip-dirs apply to **git-tracked files too**: a committed `vendor/x.py` or `bin/tool.py` is
 > not indexed, same as in a non-git folder. To index a default-skipped directory on purpose,
