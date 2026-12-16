@@ -44,10 +44,15 @@ from intelligence.orchestrator.model_adapters.errors import ModelCallError
 
 logger = logging.getLogger(__name__)
 
-from core.config.paths import get_path
+from core.config.paths import get_cognirepo_dir, get_path
 
 def _config_file() -> str:
     return get_path("config.json")
+
+def _ast_index_file() -> str:
+    # Resolve through the store lookup so `ask` works from a subdirectory (COG-92).
+    # Not get_path(): that creates index/ as a side effect of a read-only probe.
+    return os.path.join(get_cognirepo_dir(), "index", "ast_index.json")
 
 def _error_log_dir() -> str:
     return get_path("errors")
@@ -505,13 +510,15 @@ def _call_adapter(
 
 # ── local resolver (FAST queries only) ───────────────────────────────────────
 
-def try_local_resolve(query: str, context_bundle) -> str | None:
+def try_local_resolve(query: str, context_bundle, *, top_k: int | None = None) -> str | None:
     """
     Attempt to answer a FAST-tier query directly from the local index,
     with no model API call.
 
     Returns a string answer if the query matches a known pattern and the
     index has data.  Returns None to signal fall-through to a model call.
+    The CLI supplies top_k to cap symbol locations and callers. Other queries
+    use their own output formats and limits.
 
     Patterns handled
     ----------------
@@ -531,12 +538,12 @@ def try_local_resolve(query: str, context_bundle) -> str | None:
     # "where is <symbol>" / "where can i find <symbol>"
     m = re.match(r"where (?:is|can i find)\s+(.+?)[\?\.]*$", q)
     if m:
-        return _lookup_symbol(m.group(1).strip(), context_bundle)
+        return _lookup_symbol(m.group(1).strip(), context_bundle, top_k=top_k)
 
     # "who calls <function>"
     m = re.match(r"who calls?\s+(.+?)[\?\.]*$", q)
     if m:
-        return _who_calls(m.group(1).strip(), context_bundle)
+        return _who_calls(m.group(1).strip(), context_bundle, top_k=top_k)
 
     # "list files" / "what files" / "show files"
     if re.search(r"\b(list files?|what files?|show files?)\b", q):
@@ -568,13 +575,20 @@ def try_local_resolve(query: str, context_bundle) -> str | None:
     return None
 
 
-def _lookup_symbol(symbol: str, _bundle) -> str | None:
+def _format_lookup_results(lines: list[str], total: int, top_k: int | None) -> str:
+    """Tell CLI users how to retrieve the remaining matches."""
+    if top_k is not None and total > top_k:
+        lines.append(f"(showing {top_k} of {total}; use --top-k {total} to see all)")
+    return "\n".join(lines)
+
+
+def _lookup_symbol(symbol: str, _bundle, *, top_k: int | None = None) -> str | None:
     """Reverse-index lookup for a symbol name."""
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
         from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
 
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        if not os.path.exists(_ast_index_file()):
             return None
 
         kg = KnowledgeGraph()
@@ -593,15 +607,15 @@ def _lookup_symbol(symbol: str, _bundle) -> str | None:
 
         if hits:
             lines = [f"`{symbol}` found at:"]
-            for h in hits:
+            for h in hits[:top_k]:
                 lines.append(f"  {h['file']}:{h['line']}")
-            return "\n".join(lines)
+            return _format_lookup_results(lines, len(hits), top_k)
         return f"`{symbol}` not found in index."
     except Exception:  # pylint: disable=broad-except
         return None
 
 
-def _who_calls(func_name: str, _bundle) -> str | None:
+def _who_calls(func_name: str, _bundle, *, top_k: int | None = None) -> str | None:
     """Return callers of a function from the call graph."""
     try:
         from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
@@ -628,10 +642,11 @@ def _who_calls(func_name: str, _bundle) -> str | None:
         if not callers:
             return f"No recorded callers for `{func_name}`."
         lines = [f"Callers of `{func_name}`:"]
-        for c in callers[:10]:
+        limit = 10 if top_k is None else top_k
+        for c in callers[:limit]:
             display = c.replace("symbol::", "").replace("function::", "")
             lines.append(f"  • {display}")
-        return "\n".join(lines)
+        return _format_lookup_results(lines, len(callers), top_k)
     except Exception:  # pylint: disable=broad-except
         return None
 
@@ -639,10 +654,11 @@ def _who_calls(func_name: str, _bundle) -> str | None:
 def _list_files() -> str | None:
     """Return indexed file list from the AST index."""
     try:
-        if not os.path.exists(".cognirepo/index/ast_index.json"):
+        index_file = _ast_index_file()
+        if not os.path.exists(index_file):
             return None
 
-        with open(".cognirepo/index/ast_index.json", encoding="utf-8") as f:
+        with open(index_file, encoding="utf-8") as f:
             data = json.load(f)
         files = sorted(data.get("files", {}).keys())
         if not files:

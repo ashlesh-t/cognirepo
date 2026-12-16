@@ -31,7 +31,7 @@ cognirepo init [OPTIONS]
 | `--no-index` | `False` | Skip the index-repo prompt (for scripting) |
 | `--daemon`, `-d` | `False` | Run file watcher as a background daemon |
 | `--non-interactive` | `False` | Use all defaults without prompting (for CI) |
-| `--no-graph` | `False` | Disable knowledge-graph building entirely. For repos over 10k files a lightweight graph (entry-point symbols only) is built automatically; this skips it |
+| `--no-graph` | `False` | Disable knowledge-graph building entirely. For repos over 10k files a lightweight graph (entry-point symbols only) is built automatically; this skips it. The choice is persisted as `indexing.graph_disabled`, so later `--files` / `--changed-only` runs and the watcher keep the AST index fresh without writing the graph; a full `init`/`index-repo` without `--no-graph` turns the graph back on. Also passed to the background Tier 2 pass |
 | `--parent-repo PATH` | — | Link this repo as a child of the given parent repo in the org graph (microservices; see below). PATH must exist, be a directory, and not be this repo itself; an unregistered parent is still accepted and registered automatically. |
 | `--no-link` | `False` | Skip org-graph linking (standalone repo, no parent) |
 | `--service-type TYPE` | — | Microservice type: `rest_api` \| `grpc` \| `worker` \| `frontend` \| `library` \| `other` |
@@ -54,9 +54,10 @@ cognirepo index-repo [PATH] [OPTIONS]
 | `--no-watch` | `False` | Do not start the file watcher after indexing |
 | `--daemon`, `-d` | `False` | Run the watcher as a background daemon: a fresh detached `watch --foreground` process (~100 MB), not a fork of this one, so it does not carry the indexing run's embedder/FAISS/AST heap |
 | `--no-embed` | `False` | Skip FAISS embedding (AST/symbol index + graph only). The post-commit hook passes it so a commit never loads the embedding model; vectors for those files catch up on the next full index |
-| `--files FILE…` | — | Re-index only these files (used by the post-commit hook). Persists the graph **and** the AST index, FAISS vectors and manifest, so `lookup_symbol` sees the change from any process (COGNIREPO-154). Same complete-graph guard as `--changed-only` |
-| `--changed-only` | `False` | Auto-detect changed files via git and reindex. Like `--files` it only updates an existing **complete** graph: if the graph is missing, quarantined or a fragment it exits `2` without saving and tells you to run a full `cognirepo index-repo .` once (COGNIREPO-122). File extensions come from `language_registry` (installed grammars). If git cannot list changes (not a repo, no commits, git missing) it exits `1` and indexes nothing (COGNIREPO-155) |
-| `--no-graph` | `False` | Disable knowledge-graph building entirely (for very large repos). Repos over 10k files get a lightweight graph by default |
+| `--files FILE…` | — | Re-index only these files (used by the post-commit hook). Persists the graph **and** the AST index, FAISS vectors and manifest, so `lookup_symbol` sees the change from any process (COGNIREPO-154). Same complete-graph guard as `--changed-only`. In a repo whose graph was disabled with `--no-graph` (`indexing.graph_disabled`) it updates the AST index, FAISS and manifest only and writes no graph files |
+| `--changed-only` | `False` | Auto-detect changed files via git and reindex. Like `--files` it only updates an existing **complete** graph: if the graph is missing, quarantined or a fragment it exits `2` without saving and tells you to run a full `cognirepo index-repo .` once (COGNIREPO-122). A deliberately graph-less repo (`indexing.graph_disabled`, set by `--no-graph`) is not "incomplete": the AST index still updates and no graph is written. File extensions come from `language_registry` (installed grammars). If git cannot list changes (not a repo, no commits, git missing) it exits `1` and indexes nothing (COGNIREPO-155) |
+| `--no-graph` | `False` | Disable knowledge-graph building entirely (for very large repos). Repos over 10k files get a lightweight graph by default. Persisted as `indexing.graph_disabled`; incremental runs and the watcher honour it, and the background Tier 2 pass is launched with the same flag. A full run without `--no-graph` clears it |
+| `--auto` | `False` | Internal: marks an unattended full run (the installed git hooks pass it when more than 1000 files changed) so it keeps a persisted `indexing.graph_disabled` choice instead of turning the graph back on. An explicit full run without `--no-graph` still enables the graph |
 | `--tier {1,2,all}` | auto | `1`: high-weight files only (fast bootstrap, the rest is queued); `2`: resume the queued background pass; `all`: full index regardless of size |
 | `--remove-lock LOCK_PATH` | — | Delete the file at `LOCK_PATH` after indexing (used by the background reindex to release its lock) |
 
@@ -256,13 +257,13 @@ cognirepo prune [OPTIONS]
 | `--dry-run` | `False` | Show what would be pruned without removing |
 | `--archive` | `False` | Archive pruned entries instead of deleting |
 | `--aggressive` | `False` | Use a lower threshold (0.05) |
-| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. `--aggressive` is the same as `--threshold 0.05` |
+| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.05` |
 | `--verbose` | `False` | List every memory considered (implied by `--dry-run`) |
 | `--json` | `False` | Print the summary as one JSON line (the last line of output); the console parses it. A dry run's summary includes a `preview` of what would be pruned |
 
 The memory store is read, scored and rewritten under one store lock, copying vectors from the existing FAISS index (no
 embedding model needed), so concurrent `store_memory` calls are not lost. It works with `storage.encrypt` on, and archives are
-encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy.
+encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
 
 ---
 
@@ -313,7 +314,7 @@ cognirepo ask "QUERY" [OPTIONS]
 |------|---------|-------------|
 | `QUERY` | — | Natural-language query. Without one it prints the usage and exits 2 |
 | `--verbose`, `-v` | `False` | Show the classifier tier and score |
-| `--top-k N` | `5` | Number of symbols to retrieve for context |
+| `--top-k N` | `5` | Maximum number of locations for `where is` or callers for `who calls` (positive integer). Truncated answers show the total and how to request all results. |
 
 What it can answer: `where is <symbol>`, `who calls <function>`, `list files`, `graph stats` / `how many nodes`,
 `recent history` / `what did I do`, and how-to questions about CogniRepo (the embedded docs index).

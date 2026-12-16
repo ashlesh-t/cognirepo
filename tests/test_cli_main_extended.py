@@ -291,7 +291,7 @@ class TestDirectIndexGraphSave:
         monkeypatch.setattr(emb_mod, "evict_model", lambda: calls.append("evict"))
 
         from interface.cli.main import _direct_index
-        _direct_index(str(tmp_path), embed=True, skip_graph=True)
+        _direct_index(str(tmp_path), embed=True, skip_graph=False)
 
         assert calls == ["evict", "save"]
 
@@ -307,7 +307,7 @@ class TestDirectIndexGraphSave:
         monkeypatch.setattr(emb_mod, "evict_model", lambda: calls.append("evict"))
 
         from interface.cli.main import _direct_index
-        _direct_index(str(tmp_path), embed=False, skip_graph=True)
+        _direct_index(str(tmp_path), embed=False, skip_graph=False)
 
         assert calls == ["save"]
 
@@ -334,7 +334,7 @@ class TestDirectIndexGraphSave:
         monkeypatch.setattr(cb_mod, "get_breaker", lambda: _FakeBreaker())
 
         from interface.cli.main import _direct_index
-        _direct_index(str(tmp_path), embed=False, skip_graph=True)
+        _direct_index(str(tmp_path), embed=False, skip_graph=False)
 
         assert len(attempts) == 2  # first trip, second succeeds
         # time.sleep is patched process-wide, so unrelated background threads (progress bars,
@@ -360,7 +360,7 @@ class TestDirectIndexGraphSave:
         monkeypatch.setattr(cb_mod, "get_breaker", lambda: _FakeBreaker())
 
         from interface.cli.main import _direct_index
-        _direct_index(str(tmp_path), embed=False, skip_graph=True)  # must not raise
+        _direct_index(str(tmp_path), embed=False, skip_graph=False)  # must not raise
 
         out = capsys.readouterr().out
         assert "Knowledge graph not saved" in out
@@ -376,7 +376,7 @@ class TestDirectIndexGraphSave:
 
         from interface.cli.main import _direct_index
         with pytest.raises(Exception):  # propagates out of _direct_index's caller's try/except
-            _direct_index(str(tmp_path), embed=False, skip_graph=True)
+            _direct_index(str(tmp_path), embed=False, skip_graph=False)
 
 
 # ── init: unwritable HOME (#332) ──────────────────────────────────────────────

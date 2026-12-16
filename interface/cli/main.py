@@ -165,6 +165,16 @@ def _direct_search(query):
     return search_docs(query)
 
 
+def _behaviour_tracking_on() -> bool:
+    """The repo's opt-in that gates every user-profile tool (mirrors mcp_server._behaviour_enabled)."""
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    try:
+        with open(os.path.join(get_cognirepo_dir(), "config.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("behaviour_tracking", False))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 def _cmd_verify_index(verbose: bool = False) -> int:
     """
     Verify AST index integrity against manifest.json.
@@ -2300,7 +2310,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         if result.get("status") in ("no_confident_match", "index_empty"):
             print("No local match found. Run `cognirepo index-repo .` first.", file=sys.stderr)
             sys.exit(1)
-        for s in result.get("sections", []):
+        for s in result.get("sections", [])[:top_k]:
             print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
         return
 
@@ -2318,7 +2328,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
     except Exception:  # pylint: disable=broad-except
         bundle = None
 
-    answer = try_local_resolve(query, bundle)
+    answer = try_local_resolve(query, bundle, top_k=top_k)
 
     if answer is not None:
         print(answer)
@@ -2664,9 +2674,20 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     """
     from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
+    from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
     kg = KnowledgeGraph()
     indexer = ASTIndexer(graph=kg)
-    _require_complete_base_graph(kg, indexer, mode)
+    graph_off = graph_disabled()
+    indexer._skip_graph = graph_off  # pylint: disable=protected-access
+    if graph_off:
+        # --no-graph left no base graph on purpose (COG-31): skip the complete-graph guard,
+        # still load the existing AST index so save() rewrites it whole, not just these files.
+        try:
+            indexer.load()
+        except Exception as exc:  # pylint: disable=broad-except
+            log.debug("index-repo %s: AST index not loadable: %s", mode, exc)
+    else:
+        _require_complete_base_graph(kg, indexer, mode)
     # Without this index_file() embeds inline and loads the model on every run.
     indexer._embed_enabled = embed  # pylint: disable=protected-access
     indexed = 0
@@ -2701,13 +2722,14 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
             log.debug("index-repo %s: compact_faiss skipped: %s", mode, exc)
     # Same post-batch bookkeeping as the watcher's flush (file_watcher.py).
     indexer._build_reverse_index()  # pylint: disable=protected-access
-    if touched:
+    if touched and not graph_off:
         indexer._resolve_call_stubs(names=touched)  # pylint: disable=protected-access
     indexer.index_data["total_symbols"] = sum(
         len(f.get("symbols", [])) for f in indexer.index_data["files"].values()
     )
     indexer.save()
-    kg.save()
+    if not graph_off:
+        kg.save()
     indexer.finish_tombstones()
     return indexed, failed
 
@@ -2750,8 +2772,12 @@ def _peak_rss_kb() -> int:
         return 0
 
 
-def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None):
-    """Index a repository directly. Exits with code 1 if *path* does not exist."""
+def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None, auto: bool = False):
+    """Index a repository directly. Exits with code 1 if *path* does not exist.
+
+    *auto* marks an unattended full run (the git hook's >1000-file path). Such a run
+    honours the persisted ``--no-graph`` choice instead of silently clearing it and
+    rebuilding the graph the user disabled (COG-31 / #452)."""
     # Raise CB limit before indexing so graph.pkl save doesn't OOM on large repos.
     # User env overrides still work (setdefault only writes when unset).
     os.environ.setdefault("COGNIREPO_CB_RSS_LIMIT_MB", "4000")
@@ -2770,6 +2796,12 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
 
     rss_before = _peak_rss_kb()
     t0 = time.time()
+    # COG-31 (#452): an automatic (hook) full run honours the persisted --no-graph choice
+    # instead of silently rebuilding the graph the user disabled. Must happen before the
+    # walk so the indexer never adds graph nodes.
+    from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+    if auto and skip_graph is None and graph_disabled():
+        skip_graph = True
     from data.graph.journal import JournalBusy  # pylint: disable=import-outside-toplevel
     try:
         summary = indexer.index_repo(abs_path, embed=embed, skip_graph=skip_graph, tier=tier)
@@ -2778,6 +2810,20 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         # interleave two indexers over the same stores — refuse instead.
         print(f"  ✗ {busy}", file=sys.stderr)
         sys.exit(1)
+    # COG-31 (#452): record whether this full run disabled the graph, so incremental runs
+    # (--files / --changed-only) and the watcher honour the choice instead of rejecting updates
+    # or saving a stray fragment. A later explicit full run without --no-graph turns it back on;
+    # an automatic (hook) run keeps the persisted choice instead of silently clearing it.
+    from core.config.graph_mode import set_graph_disabled  # pylint: disable=import-outside-toplevel
+    set_graph_disabled(skip_graph is True)
+    # COG-31 (#452): a full run that disables the graph must not leave a stale code graph on
+    # disk for tools to read. Drop the code nodes (keep non-code data) so queries see it absent.
+    if skip_graph is True:
+        try:
+            if kg.remove_code_nodes():
+                kg.save()
+        except Exception as _stale_exc:  # pylint: disable=broad-except
+            log.warning("index-repo: stale graph not invalidated: %s", _stale_exc)
     # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
     from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
     _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])
@@ -2814,7 +2860,11 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                     time.sleep(get_breaker().cooldown + 1)
         return False
 
-    if not _save_graph():
+    # --no-graph (#452/COG-31): with skip_graph=True nothing was ever added to the graph,
+    # so there is nothing to serialize — writing an empty graph.pkl would break the
+    # acceptance criterion "no graph.pkl / journal / stats is created".
+    _graph_committed = True if skip_graph is True else _save_graph()
+    if not _graph_committed:
         from data.graph import backend as _gb3  # pylint: disable=import-outside-toplevel
         if _gb3.resolve().backend == _gb3.SQLITE:
             print(
@@ -3015,7 +3065,8 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                     import subprocess as _sp2  # pylint: disable=import-outside-toplevel
                     _sp2.Popen(
                         [sys.executable, "-m", "interface.cli.main",
-                         "index-repo", abs_path, "--tier", "2", "--no-watch"],
+                         "index-repo", abs_path, "--tier", "2", "--no-watch"]
+                        + (["--no-graph"] if skip_graph is True else []),
                         stdout=_sp2.DEVNULL, stderr=_sp2.DEVNULL,
                         start_new_session=True,
                     )
@@ -3570,7 +3621,7 @@ def _hook_block(event: str = "post-commit") -> str:
         )
     run = (
         "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
-        "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
+        "        cognirepo index-repo . --no-watch --no-embed --auto 2>&1\n"
         "      else\n"
         "        cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
         "      fi\n"
@@ -3614,6 +3665,7 @@ def _cmd_repos(args) -> int:
         if not os.path.isdir(path):
             print(f"repos add: not a directory: {path}", file=sys.stderr)
             return 1
+        path = repo_registry.root_of(path)
         if not repo_registry.is_initialised(path):
             print(f"repos add: {path} has no CogniRepo store (run `cognirepo init` there first).", file=sys.stderr)
             return 1
@@ -4099,6 +4151,33 @@ def _cmd_delete(args) -> None:
 
 from core.config.lock import LockTimeout, busy_message  # noqa: E402  (module-level so main() can name them)
 
+#: These treat the current directory as the repo root: they must not resolve to a parent repo's store from a
+#: subdirectory (COG-92).
+_CWD_ONLY_COMMANDS = frozenset({"init", "setup", "index-repo", "watch", "insights", "ui", "daemon"})
+
+#: These do not move to the repo root. ``serve`` moves itself (it has ``--project-dir``), ``export-spec`` writes
+#: into the current directory (#304), ``delete`` removes ``./.cognirepo``, and ``org`` / ``repos`` take repo paths.
+_KEEP_CWD_COMMANDS = _CWD_ONLY_COMMANDS | {"serve", "export-spec", "delete", "org", "repos"}
+
+
+def _enter_repo_root(args) -> None:
+    """Run a command that found an enclosing repo's store from that repo's root, like git does (COG-92).
+
+    Finding the store is not enough: index keys and ``git status`` paths are relative to the directory that
+    holds it, so anything that walks, writes or names "the repo" through the cwd has to start there. A no-op
+    for a ``COGNIREPO_DIR`` / global store. Paths the user typed stay relative to where they typed them.
+    """
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    start = os.getcwd()
+    root = repo_root_for(start, get_cognirepo_dir())
+    if root == start:
+        return
+    if getattr(args, "scope", None):  # summarize --scope
+        args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
+    if args.command == "seed" and args.path != ".":
+        args.path = os.path.abspath(args.path)
+    os.chdir(root)
+
 #: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and
 #: no longer routes to a model (#269), so nothing uses their output; they are scheduled for removal.
 _MODEL_STACK_COMMANDS = frozenset({"models", "agents", "test-connection", "setup-env"})
@@ -4405,6 +4484,12 @@ def _main():
         ),
     )
     p_idx.add_argument(
+        "--auto",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
+    p_idx.add_argument(
         "--no-watch",
         action="store_true",
         default=False,
@@ -4526,7 +4611,8 @@ def _main():
     )
     p_ask.add_argument("query", nargs="?", help="Natural language query")
     p_ask.add_argument("--verbose", "-v", action="store_true", help="Show the classifier tier and score")
-    p_ask.add_argument("--top-k", type=int, default=5, help="Symbols to retrieve for context (default: 5)")
+    p_ask.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum number of symbol locations or callers to show (default: 5)")
 
     # sessions — list recent conversations
     p_sess = sub.add_parser("sessions", help="List recent conversation sessions")
@@ -4948,6 +5034,12 @@ def _main():
     if args.command in _MODEL_STACK_COMMANDS:
         print(_MODEL_STACK_DEPRECATION.format(cmd=args.command), file=sys.stderr)
 
+    # These treat the current directory as the repo root: they must not resolve to a parent repo's
+    # store from a subdirectory (COG-92). Every other command finds the repo's store like git does.
+    if args.command in _CWD_ONLY_COMMANDS:
+        from core.config.paths import set_upward_search  # pylint: disable=import-outside-toplevel
+        set_upward_search(False)
+
     # Before the init guard, so that it checks the store of the repo being indexed.
     _entered = (
         _enter_index_target(args) if args.command == "index-repo"
@@ -4984,6 +5076,9 @@ def _main():
                     file=sys.stderr,
                 )
                 sys.exit(1)
+
+    if args.command not in _KEEP_CWD_COMMANDS:
+        _enter_repo_root(args)
 
     # ── non-routable commands ──────────────────────────────────────────────
     if args.command == "setup":
@@ -5186,46 +5281,49 @@ def _main():
             _supported_exts = set(supported_extensions())  # COGNIREPO-154: one source of truth
             _remove_lock = getattr(args, "remove_lock", None)
             try:
-                # staged + unstaged changes relative to HEAD
-                _diff = _sp.check_output(
-                    ["git", "diff", "--name-only", "-z", "HEAD"],
-                    stderr=_sp.DEVNULL,
-                ).decode("utf-8", "surrogateescape").split("\0")
-                # untracked files (new files not yet committed)
-                _untracked = _sp.check_output(
-                    ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                    stderr=_sp.DEVNULL,
-                ).decode("utf-8", "surrogateescape").split("\0")
-            except (_sp.CalledProcessError, FileNotFoundError):
-                # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
-                print(
-                    "Error: index-repo --changed-only: cannot list changed files via git "
-                    "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
-                    "  Run `cognirepo index-repo .` for a full reindex.",
-                    file=sys.stderr,
-                )
+                try:
+                    # staged + unstaged changes relative to HEAD. --no-renames: with rename detection
+                    # (git's default) a `git mv` lists only the NEW path, so the old path's symbols
+                    # were never tombstoned (COG-34). Now it is one deletion plus one addition.
+                    _diff = _sp.check_output(
+                        ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                    # untracked files (new files not yet committed)
+                    _untracked = _sp.check_output(
+                        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                        stderr=_sp.DEVNULL,
+                    ).decode("utf-8", "surrogateescape").split("\0")
+                except (_sp.CalledProcessError, FileNotFoundError):
+                    # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
+                    print(
+                        "Error: index-repo --changed-only: cannot list changed files via git "
+                        "(not a git repo, no commits yet, or git missing). Nothing was indexed.\n"
+                        "  Run `cognirepo index-repo .` for a full reindex.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                _changed = [
+                    f for f in _diff + _untracked
+                    if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
+                ]
+                # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
+                _deleted = [
+                    f for f in _diff
+                    if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
+                ]
+                if _changed or _deleted:
+                    _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)
+                    print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
+                          + (" …" if len(_changed) > 5 else ""))
+                else:
+                    _failed = []
+                    print("No changed files detected.")
+                _rc = _report_incremental_failures(_failed)
+                if _rc == 0:    # a run that dropped files must not record this commit as fully indexed
+                    _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
+            finally:
                 _remove_lock_file(_remove_lock)
-                sys.exit(1)
-            _changed = [
-                f for f in _diff + _untracked
-                if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
-            ]
-            # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
-            _deleted = [
-                f for f in _diff
-                if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
-            ]
-            if _changed or _deleted:
-                _indexed, _failed = _incremental_index(_changed + _deleted, "--changed-only", embed=not args.no_embed)
-                print(f"Re-indexed {_indexed} changed file(s): {', '.join(_changed[:5])}"
-                      + (" …" if len(_changed) > 5 else ""))
-            else:
-                _failed = []
-                print("No changed files detected.")
-            _rc = _report_incremental_failures(_failed)
-            if _rc == 0:    # a run that dropped files must not record this commit as fully indexed
-                _write_last_indexed_sha(os.path.abspath(getattr(args, "path", ".")))
-            _remove_lock_file(_remove_lock)
             if _rc:
                 sys.exit(_rc)
             return
@@ -5244,31 +5342,30 @@ def _main():
                 _remove_lock_file(getattr(args, "remove_lock", None))
             return
         # ── full repo walk ────────────────────────────────────────────────────
+        # COG-134: the sentinel goes however the run ends, and before the watcher starts.
         try:
-            _skip_graph_arg = True if args.no_graph else None
-            _tier_arg = getattr(args, "tier", None)
-            if _tier_arg is not None:
-                _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
-            summary, kg, indexer = _direct_index(
-                args.path, embed=not args.no_embed,
-                skip_graph=_skip_graph_arg, tier=_tier_arg,
-            )
-        except Exception as exc:  # pylint: disable=broad-except
-            log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
-            print(
-                f"Error: indexing failed — {exc}\n"
-                f"Details logged to {log_path}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        _print_results(summary)
-        _cmd_coverage()
-        _remove_lock = getattr(args, "remove_lock", None)
-        if _remove_lock and os.path.exists(_remove_lock):
             try:
-                os.remove(_remove_lock)
-            except OSError:
-                pass
+                _skip_graph_arg = True if args.no_graph else None
+                _tier_arg = getattr(args, "tier", None)
+                if _tier_arg is not None:
+                    _tier_arg = int(_tier_arg) if _tier_arg.isdigit() else _tier_arg
+                summary, kg, indexer = _direct_index(
+                    args.path, embed=not args.no_embed,
+                    skip_graph=_skip_graph_arg, tier=_tier_arg,
+                    auto=getattr(args, "auto", False),
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
+                print(
+                    f"Error: indexing failed — {exc}\n"
+                    f"Details logged to {log_path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            _print_results(summary)
+            _cmd_coverage()
+        finally:
+            _remove_lock_file(getattr(args, "remove_lock", None))
         if not args.no_watch:
             _start_watcher(args.path, kg, indexer, daemon=args.daemon)
         return
@@ -5804,6 +5901,10 @@ def _main():
                 key, value = args.set
                 set_preference(key, value)
                 print(f"Set {key} = {value!r}  (stored in ~/.cognirepo/user/behaviour.json)")
+                if not _behaviour_tracking_on():
+                    print("note: behaviour_tracking is off for this repo, so agents will not see this "
+                          "preference (get_user_profile / get_agent_bootstrap) until you set "
+                          "\"behaviour_tracking\": true in .cognirepo/config.json", file=sys.stderr)
             elif args.behaviour:
                 summary = get_behaviour_summary()
                 if not summary:

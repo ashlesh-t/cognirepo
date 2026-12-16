@@ -219,6 +219,84 @@ class TestStaleSegmentRecovery:
         assert db.search(_vec(1, 0), top_k=1)[0]["text"] == "only"
 
 
+_BUSY = "Query error: Database error: error returned from database: (code: 5) database is locked"
+
+
+class TestBusyOpen:
+    """Opening while another process creates or writes the store can hit SQLITE_BUSY in chroma's system
+    start (CI #437 and development b3f88da, 4-6 concurrent openers). Chroma surfaces it either directly or
+    as an ``AttributeError`` from stopping the never-started system, with the busy error chained; and it
+    keeps the half-started system cached under the path. The open is retried; other errors still raise."""
+
+    def _flaky_open(self, monkeypatch, failures):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        real = ChromaDBAdapter._attempt_open
+        calls = []
+
+        def attempt(self, path, name):
+            calls.append(path)
+            if failures:
+                raise failures.pop(0)
+            return real(self, path, name)
+        monkeypatch.setattr(ChromaDBAdapter, "_attempt_open", attempt)
+        return calls
+
+    @staticmethod
+    def _chained_busy():
+        from chromadb.errors import InternalError
+        try:
+            try:
+                raise InternalError(_BUSY)
+            except InternalError:
+                raise AttributeError("'RustBindingsAPI' object has no attribute 'bindings'")  # pylint: disable=raise-missing-from
+        except AttributeError as exc:
+            return exc
+
+    def test_a_busy_open_of_an_existing_store_is_retried(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        ChromaDBAdapter(path=str(tmp_path / "chroma")).add(_vec(1, 0), "kept", 0.5)
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY), self._chained_busy(), InternalError(_BUSY)])
+        db = ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == 4 and db.search(_vec(1, 0), top_k=1)[0]["text"] == "kept"
+
+    def test_a_busy_first_time_creation_is_retried(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY)])
+        db = ChromaDBAdapter(path=str(tmp_path / "new"))
+        db.add(_vec(2, 0), "fresh", 0.5)
+        assert len(calls) == 2 and db.count() == 1
+
+    def test_busy_retries_are_bounded(self, tmp_path, monkeypatch):
+        from chromadb.errors import InternalError
+        from core.vector_db import chroma_adapter
+        monkeypatch.setattr(chroma_adapter.time, "sleep", lambda _s: None)
+        calls = self._flaky_open(monkeypatch, [InternalError(_BUSY)] * 50)
+        with pytest.raises(InternalError, match="database is locked"):
+            chroma_adapter.ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == chroma_adapter._BUSY_OPEN_TRIES
+
+    def test_other_open_errors_are_not_retried(self, tmp_path, monkeypatch):
+        from core.vector_db.chroma_adapter import ChromaDBAdapter
+        ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        calls = self._flaky_open(monkeypatch, [RuntimeError("disk I/O error")])
+        with pytest.raises(RuntimeError, match="disk I/O error"):
+            ChromaDBAdapter(path=str(tmp_path / "chroma"))
+        assert len(calls) == 1
+
+    def test_the_half_started_system_is_evicted_before_the_retry(self, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+        from core.vector_db.chroma_adapter import _evict_cached_system, _is_sqlite_busy
+        path = str(tmp_path / "chroma")
+        SharedSystemClient._identifier_to_system[path] = object()      # what a failed start leaves behind
+        SharedSystemClient._identifier_to_refcount[path] = 0
+        _evict_cached_system(path)
+        assert path not in SharedSystemClient._identifier_to_system
+        assert path not in SharedSystemClient._identifier_to_refcount
+        assert _is_sqlite_busy(self._chained_busy()) and not _is_sqlite_busy(RuntimeError("other"))
+
+
 class TestIdAllocation:
     def _db(self, tmp_path):
         from core.vector_db.chroma_adapter import ChromaDBAdapter
