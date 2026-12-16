@@ -106,3 +106,51 @@ def test_cmd_doctor_fails_and_suggests_fix_on_corrupt_faiss_index(
     assert "CORRUPT" in out
     assert "cognirepo doctor --fix" in out
     assert corrupt_index.exists()
+
+
+def test_cmd_doctor_detects_truncated_real_faiss_index(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Truncating a real faiss.IndexFlatL2(384) file must be caught by plain `cognirepo doctor`."""
+    import pytest
+
+    faiss = pytest.importorskip("faiss")
+    np = pytest.importorskip("numpy")
+    from interface.cli.main import _cmd_doctor
+
+    index_dir = tmp_path / ".cognirepo" / "index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    ast_json = index_dir / "ast_index.json"
+    ast_json.write_text(
+        json.dumps({"files": {"app.py": {"symbols": [{"name": "run"}]}}}),
+        encoding="utf-8",
+    )
+
+    real_idx = faiss.IndexFlatL2(384)
+    real_idx.add(np.zeros((2, 384), dtype="float32"))
+    idx_file = index_dir / "ast.index"
+    faiss.write_index(real_idx, str(idx_file))
+
+    raw = idx_file.read_bytes()
+    truncated = raw[: max(1, len(raw) // 2)]
+    idx_file.write_bytes(truncated)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    def _fake_get_path(rel: str) -> str:
+        return str(tmp_path / ".cognirepo" / rel) if rel else str(tmp_path / ".cognirepo")
+
+    with (
+        patch("interface.cli.main.get_path", side_effect=_fake_get_path),
+        patch("core.config.paths.get_path", side_effect=_fake_get_path),
+        patch("intelligence.indexer.ast_indexer.get_path", side_effect=_fake_get_path),
+    ):
+        exit_code = _cmd_doctor(verbose=False)
+
+    out = capsys.readouterr().out
+    assert exit_code != 0
+    assert "CORRUPT" in out
+    assert "cognirepo doctor --fix" in out
+    assert idx_file.read_bytes() == truncated

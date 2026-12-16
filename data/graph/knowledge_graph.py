@@ -996,6 +996,24 @@ class KnowledgeGraph:
                 self.remove_node(stub)
         return removed
 
+    def remove_code_nodes(self) -> int:
+        """Remove every code-derived node and its incident edges, keeping non-code data.
+
+        Code-derived means FILE / FUNCTION / CLASS / ENDPOINT nodes plus the ``symbol::``
+        CONCEPT stubs the indexer leaves behind. Non-code nodes (MEMORY, SESSION,
+        USER_ACTION, ERROR, QUERY and general CONCEPT nodes) are preserved. Used when a
+        full run disables the graph so a stale code graph is not served to queries
+        (COG-31 / #452). Returns the number of removed nodes."""
+        code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
+        doomed = [
+            nid for nid, attrs in self.nodes_with_data()
+            if attrs.get("type") in code_types or nid.startswith("symbol::")
+        ]
+        for nid in doomed:
+            if self.node_exists(nid):
+                self.remove_node(nid)
+        return len(doomed)
+
     def _is_stub(self, node_id: str) -> bool:
         """True for an unresolved ``symbol::<name>`` CONCEPT stub."""
         return (

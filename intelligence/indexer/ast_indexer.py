@@ -149,7 +149,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     # staging/ holds real first-party source (k8s.io/apiserver etc.). Repos that
     # use staging/ as a build artifact dir can re-add it via config.json:
     #   {"indexing": {"skip_dirs": ["staging"]}}
-    "vendor", "third_party", "_output", "_artifacts",
+    "vendor", "_vendor", "third_party", "_output", "_artifacts",
     # Swift / iOS (CocoaPods, SwiftPM, Carthage, Xcode build output)
     "Pods", ".build", "Carthage", "DerivedData",
     # Bazel
@@ -1087,22 +1087,29 @@ def _resolve_import_to_file(
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
+    skip_dirs: "frozenset[str] | None" = None,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
-    Returns a repo-relative path string, or None if not resolvable locally.
+    Returns a repo-relative path string, or None if not resolvable locally or
+    if the resolved path sits under a skipped dependency directory (e.g.
+    ``vendor/``, ``_vendor/``, ``third_party/``).
     """
     # Strip leading dots from relative imports
     module_clean = module.lstrip(".")
     if not module_clean:
         return None
 
+    active_skip = _effective_skip_dirs(git_tracked=True) if skip_dirs is None else skip_dirs
     parts = module_clean.split(".")
     candidates = [
         os.path.join(*parts) + ".py",
         os.path.join(*parts, "__init__.py"),
     ]
     for candidate in candidates:
+        norm_candidate = candidate.replace("\\", "/")
+        if not _filter_skip_dirs({norm_candidate}, active_skip):
+            continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
             if tracked_files is None or candidate in tracked_files:
@@ -2052,7 +2059,9 @@ class ASTIndexer:
             print(
                 "  ℹ  Large repo: FAISS embedding deferred to Tier 2 background. "
                 "Symbol lookup (AST index) works immediately. "
-                "Run 'cognirepo index-repo . --tier 2' to add semantic embeddings."
+                "Run 'cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
+                + "' to add semantic embeddings."
             )
         self._embed_enabled = _effective_embed  # pylint: disable=attribute-defined-outside-init
 
@@ -2175,6 +2184,7 @@ class ASTIndexer:
                 f"  ℹ  Tier 1 complete ({total_files} files, {total_symbols} symbols). "
                 f"Tier 2: {len(_tier2_pending)} low-weight files queued for background indexing. "
                 "Run: cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
             )
         if _similarity_edges:
             print(f"  SIMILAR_TO edges: {_similarity_edges}")
@@ -2217,6 +2227,11 @@ class ASTIndexer:
         if not is_supported(Path(rel_path)):
             return {}
 
+        norm_rel = rel_path.replace("\\", "/")
+        if not _filter_skip_dirs({norm_rel}, _effective_skip_dirs(git_tracked=True)):
+            log.debug("[skip-dir] %s sits under a skipped directory", rel_path)
+            return {}
+
         self.graph.maybe_flush()  # no-op unless index_repo() started a journal
         self._ensure_faiss()
         if abs_path is None:
@@ -2239,8 +2254,9 @@ class ASTIndexer:
 
         raw_symbols = self._parse_file(abs_path, ext)
 
-        # remove stale graph nodes so deleted/renamed symbols don't linger
-        if existing:
+        # remove stale graph nodes so deleted/renamed symbols don't linger. Not when the graph
+        # is disabled (--no-graph): nothing should be written to it, not even removals.
+        if existing and not getattr(self, "_skip_graph", False):
             self.graph.remove_file_nodes(rel_path)
 
         # remove old FAISS entries for this file
@@ -2390,66 +2406,74 @@ class ASTIndexer:
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        # call-graph edges — bidirectional, with semantic purpose labels
-        for sym in raw_symbols:
-            caller_node = node_id_from_symbol_record(sym, rel_path)
-            caller_doc = sym.get("docstring", "") or ""
-            for callee_name in sym.get("calls", []):
-                callee_node = f"symbol::{callee_name}"
-                purpose = _extract_call_purpose(callee_name, caller_doc)
-                self.graph.add_node(callee_node, NodeType.CONCEPT)
-                self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
-                self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
+        # --no-graph (#452/COG-31): the per-file call/inheritance/import edge passes below
+        # are unconditional writes into the graph; skip them entirely when the graph is off.
+        if not getattr(self, "_skip_graph", False):
+            # call-graph edges — bidirectional, with semantic purpose labels
+            for sym in raw_symbols:
+                caller_node = node_id_from_symbol_record(sym, rel_path)
+                caller_doc = sym.get("docstring", "") or ""
+                for callee_name in sym.get("calls", []):
+                    callee_node = f"symbol::{callee_name}"
+                    purpose = _extract_call_purpose(callee_name, caller_doc)
+                    self.graph.add_node(callee_node, NodeType.CONCEPT)
+                    self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
+                    self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
 
-        # inheritance edges — CLASS → base class
-        for sym in raw_symbols:
-            if sym["type"] == "CLASS":
-                sym_node = node_id_from_symbol_record(sym, rel_path)
-                for base_name in sym.get("bases", []):
-                    if base_name in ("object", "ABC", "Enum", "IntEnum"):
-                        continue  # skip stdlib noise
-                    base_node = f"symbol::{base_name}"
-                    self.graph.add_node(base_node, NodeType.CONCEPT)
-                    self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
+            # inheritance edges — CLASS → base class
+            for sym in raw_symbols:
+                if sym["type"] == "CLASS":
+                    sym_node = node_id_from_symbol_record(sym, rel_path)
+                    for base_name in sym.get("bases", []):
+                        if base_name in ("object", "ABC", "Enum", "IntEnum"):
+                            continue  # skip stdlib noise
+                        base_node = f"symbol::{base_name}"
+                        self.graph.add_node(base_node, NodeType.CONCEPT)
+                        self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
 
-        # import edges — current file → imported local file
-        if ext == ".py":
-            try:
-                _src_bytes = Path(abs_path).read_bytes()
-                _tree_for_imports = ast.parse(
-                    _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
-                )
-                _imports = _extract_imports_py(_tree_for_imports)
-                _repo_root = self.index_data.get("repo_root") or os.getcwd()
-                file_node = make_node_id("FILE", rel_path)
-                for imp in _imports:
-                    _target = _resolve_import_to_file(
-                        imp["module"], rel_path, _repo_root
+            # import edges — current file → imported local file
+            if ext == ".py":
+                try:
+                    _src_bytes = Path(abs_path).read_bytes()
+                    _tree_for_imports = ast.parse(
+                        _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
                     )
-                    if _target:
-                        target_node = make_node_id("FILE", _target)
-                        self.graph.add_node(target_node, NodeType.FILE)
-                        self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except (SyntaxError, OSError):
-                pass  # best-effort
-        elif ext == ".go":
-            try:
-                _go_lang = _get_language(ext)
-                if _go_lang is not None:
-                    from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
-                    _go_source = Path(abs_path).read_bytes()
-                    _go_tree = _Parser(_go_lang).parse(_go_source)
-                    _imports = _extract_imports_go(_go_tree, _go_source)
+                    _imports = _extract_imports_py(_tree_for_imports)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
                     for imp in _imports:
-                        _target = _resolve_go_import_to_file(imp["module"], _repo_root)
-                        if _target and _target != rel_path:
+                        _target = _resolve_import_to_file(
+                            imp["module"], rel_path, _repo_root
+                        )
+                        if _target:
                             target_node = make_node_id("FILE", _target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except OSError:
-                pass  # best-effort
+                except (SyntaxError, OSError):
+                    pass  # best-effort
+            elif ext == ".go":
+                try:
+                    _go_lang = _get_language(ext)
+                    if _go_lang is not None:
+                        from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
+                        _go_source = Path(abs_path).read_bytes()
+                        _go_tree = _Parser(_go_lang).parse(_go_source)
+                        _imports = _extract_imports_go(_go_tree, _go_source)
+                        _repo_root = self.index_data.get("repo_root") or os.getcwd()
+                        file_node = make_node_id("FILE", rel_path)
+                        _active_skip = _effective_skip_dirs(git_tracked=True)
+                        for imp in _imports:
+                            _target = _resolve_go_import_to_file(imp["module"], _repo_root)
+                            if (
+                                _target
+                                and _target != rel_path
+                                and _filter_skip_dirs({_target.replace("\\", "/")}, _active_skip)
+                            ):
+                                target_node = make_node_id("FILE", _target)
+                                self.graph.add_node(target_node, NodeType.FILE)
+                                self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
+                except OSError:
+                    pass  # best-effort
 
         file_record = {
             "indexed_at": _now(),
@@ -2516,6 +2540,8 @@ class ASTIndexer:
         """
         from data.graph.knowledge_graph import EdgeType, NodeType  # pylint: disable=import-outside-toplevel
 
+        if getattr(self, "_skip_graph", False):
+            return
         if self.graph.node_count() == 0:
             return
 
@@ -3153,7 +3179,8 @@ class ASTIndexer:
                 self.faiss_index.remove_ids(np.array(sorted(ids), dtype=np.int64))
             except Exception as exc:  # pylint: disable=broad-except
                 log.warning("FAISS remove_ids failed for %s: %s", rel_path, exc)
-        self.graph.remove_file_nodes(rel_path)
+        if not getattr(self, "_skip_graph", False):
+            self.graph.remove_file_nodes(rel_path)
         self.index_data.get("files", {}).pop(rel_path, None)
         self.note_file_removed(rel_path)
         return names

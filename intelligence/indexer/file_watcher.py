@@ -293,6 +293,20 @@ class RepoFileHandler(FileSystemEventHandler):
                 holder.graph = fresh
         log.info("graph backend changed; the watcher now uses %s", type(fresh).__name__)
 
+    def _graph_disabled(self) -> bool:
+        """True when this repo's persisted --no-graph choice is on (COG-31 / #452)."""
+        from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+        return graph_disabled(get_cognirepo_dir_for_repo(self.repo_root))
+
+    def _sync_graph_mode(self) -> bool:
+        """Apply the repo's persisted --no-graph choice to the indexer; returns whether it is on.
+
+        A graph-less repo still indexes the AST and saves it — it just never touches the graph.
+        """
+        disabled = self._graph_disabled()
+        self.indexer._skip_graph = disabled  # pylint: disable=protected-access
+        return disabled
+
     def _process_batch(self, pending: dict[str, str]) -> None:
         """Index, remove and persist one batch (the old flush body). Callers hold self._flush_lock."""
         self._follow_backend()
@@ -408,6 +422,11 @@ class RepoFileHandler(FileSystemEventHandler):
         loaded is missing/quarantined/a fragment, skip the graph save (warn once) until a
         full `index-repo` provides a complete base.
         """
+        if self._graph_disabled():
+            # --no-graph repo (COG-31): no graph by design, so there is nothing to save and no
+            # incomplete base to warn about. graph_skipped stays None (not an error state).
+            self._graph_skipped = None
+            return
         ok, reason = self.graph.incremental_base_status(
             len(getattr(self.indexer, "index_data", {}).get("files", {}))
         )
@@ -502,6 +521,7 @@ class RepoFileHandler(FileSystemEventHandler):
         by this mutation, for scoped call-stub resolution in flush()).
         """
         rel_path = os.path.relpath(abs_path, self.repo_root)
+        self._sync_graph_mode()
         old_names = {
             s["name"] for s in
             self.indexer.index_data.get("files", {}).get(rel_path, {}).get("symbols", [])
@@ -513,7 +533,8 @@ class RepoFileHandler(FileSystemEventHandler):
         # so a renamed-away symbol's vector is not left live/searchable — only the
         # ast_metadata.json record lingers as dead until compact_faiss() reclaims
         # it (see _maybe_compact_faiss()).
-        self.graph.remove_file_nodes(rel_path)
+        if not getattr(self.indexer, "_skip_graph", False):
+            self.graph.remove_file_nodes(rel_path)
         file_record = self.indexer.index_file(rel_path, abs_path)
         new_names = {s["name"] for s in (file_record or {}).get("symbols", [])}
         self.behaviour.record_file_edit(rel_path, self.session_id)
@@ -527,6 +548,7 @@ class RepoFileHandler(FileSystemEventHandler):
         defined in the file — for scoped call-stub resolution in flush()).
         """
         rel_path = os.path.relpath(abs_path, self.repo_root)
+        self._sync_graph_mode()
         old_names = self.indexer.remove_file(rel_path)   # shared with index-repo --files (#169)
         return rel_path, old_names
 

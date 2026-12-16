@@ -802,8 +802,8 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
 
     # Probe the active reader path first (handles generation dirs such as index/ast.gen/gen-N/)
     try:
-        from intelligence.indexer.ast_indexer import _ast_faiss_file  # pylint: disable=import-outside-toplevel
-        _active_ast_idx = _ast_faiss_file()
+        from intelligence.indexer.ast_indexer import _group_paths  # pylint: disable=import-outside-toplevel
+        _active_ast_idx = _group_paths()[1]
         if os.path.exists(_active_ast_idx):
             _norm = os.path.realpath(_active_ast_idx)
             _seen_idx.add(_norm)
@@ -2354,7 +2354,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
         if result.get("status") in ("no_confident_match", "index_empty"):
             print("No local match found. Run `cognirepo index-repo .` first.", file=sys.stderr)
             sys.exit(1)
-        for s in result.get("sections", []):
+        for s in result.get("sections", [])[:top_k]:
             print(f"[{s.get('source', '')}]\n{s.get('content', '')}\n")
         return
 
@@ -2372,7 +2372,7 @@ def _cmd_ask_local(query: str, verbose: bool = False, top_k: int = 5) -> None:
     except Exception:  # pylint: disable=broad-except
         bundle = None
 
-    answer = try_local_resolve(query, bundle)
+    answer = try_local_resolve(query, bundle, top_k=top_k)
 
     if answer is not None:
         print(answer)
@@ -2743,9 +2743,20 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     """
     from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
     from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
+    from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
     kg = KnowledgeGraph()
     indexer = ASTIndexer(graph=kg)
-    _require_complete_base_graph(kg, indexer, mode)
+    graph_off = graph_disabled()
+    indexer._skip_graph = graph_off  # pylint: disable=protected-access
+    if graph_off:
+        # --no-graph left no base graph on purpose (COG-31): skip the complete-graph guard,
+        # still load the existing AST index so save() rewrites it whole, not just these files.
+        try:
+            indexer.load()
+        except Exception as exc:  # pylint: disable=broad-except
+            log.debug("index-repo %s: AST index not loadable: %s", mode, exc)
+    else:
+        _require_complete_base_graph(kg, indexer, mode)
     # Without this index_file() embeds inline and loads the model on every run.
     indexer._embed_enabled = embed  # pylint: disable=protected-access
     indexed = 0
@@ -2780,13 +2791,14 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
             log.debug("index-repo %s: compact_faiss skipped: %s", mode, exc)
     # Same post-batch bookkeeping as the watcher's flush (file_watcher.py).
     indexer._build_reverse_index()  # pylint: disable=protected-access
-    if touched:
+    if touched and not graph_off:
         indexer._resolve_call_stubs(names=touched)  # pylint: disable=protected-access
     indexer.index_data["total_symbols"] = sum(
         len(f.get("symbols", [])) for f in indexer.index_data["files"].values()
     )
     indexer.save()
-    kg.save()
+    if not graph_off:
+        kg.save()
     indexer.finish_tombstones()
     return indexed, failed
 
@@ -2829,8 +2841,12 @@ def _peak_rss_kb() -> int:
         return 0
 
 
-def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None):
-    """Index a repository directly. Exits with code 1 if *path* does not exist."""
+def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier: "int | str | None" = None, auto: bool = False):
+    """Index a repository directly. Exits with code 1 if *path* does not exist.
+
+    *auto* marks an unattended full run (the git hook's >1000-file path). Such a run
+    honours the persisted ``--no-graph`` choice instead of silently clearing it and
+    rebuilding the graph the user disabled (COG-31 / #452)."""
     # Raise CB limit before indexing so graph.pkl save doesn't OOM on large repos.
     # User env overrides still work (setdefault only writes when unset).
     os.environ.setdefault("COGNIREPO_CB_RSS_LIMIT_MB", "4000")
@@ -2849,6 +2865,12 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
 
     rss_before = _peak_rss_kb()
     t0 = time.time()
+    # COG-31 (#452): an automatic (hook) full run honours the persisted --no-graph choice
+    # instead of silently rebuilding the graph the user disabled. Must happen before the
+    # walk so the indexer never adds graph nodes.
+    from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
+    if auto and skip_graph is None and graph_disabled():
+        skip_graph = True
     from data.graph.journal import JournalBusy  # pylint: disable=import-outside-toplevel
     try:
         summary = indexer.index_repo(abs_path, embed=embed, skip_graph=skip_graph, tier=tier)
@@ -2857,6 +2879,20 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
         # interleave two indexers over the same stores — refuse instead.
         print(f"  ✗ {busy}", file=sys.stderr)
         sys.exit(1)
+    # COG-31 (#452): record whether this full run disabled the graph, so incremental runs
+    # (--files / --changed-only) and the watcher honour the choice instead of rejecting updates
+    # or saving a stray fragment. A later explicit full run without --no-graph turns it back on;
+    # an automatic (hook) run keeps the persisted choice instead of silently clearing it.
+    from core.config.graph_mode import set_graph_disabled  # pylint: disable=import-outside-toplevel
+    set_graph_disabled(skip_graph is True)
+    # COG-31 (#452): a full run that disables the graph must not leave a stale code graph on
+    # disk for tools to read. Drop the code nodes (keep non-code data) so queries see it absent.
+    if skip_graph is True:
+        try:
+            if kg.remove_code_nodes():
+                kg.save()
+        except Exception as _stale_exc:  # pylint: disable=broad-except
+            log.warning("index-repo: stale graph not invalidated: %s", _stale_exc)
     # A full walk rebuilt the index from disk: deletions it already dropped need no tombstone (#169).
     from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
     _tomb.clear([p for p in _tomb.load() if p not in indexer.index_data.get("files", {})])
@@ -2893,7 +2929,11 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                     time.sleep(get_breaker().cooldown + 1)
         return False
 
-    if not _save_graph():
+    # --no-graph (#452/COG-31): with skip_graph=True nothing was ever added to the graph,
+    # so there is nothing to serialize — writing an empty graph.pkl would break the
+    # acceptance criterion "no graph.pkl / journal / stats is created".
+    _graph_committed = True if skip_graph is True else _save_graph()
+    if not _graph_committed:
         from data.graph import backend as _gb3  # pylint: disable=import-outside-toplevel
         if _gb3.resolve().backend == _gb3.SQLITE:
             print(
@@ -3094,7 +3134,8 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
                     import subprocess as _sp2  # pylint: disable=import-outside-toplevel
                     _sp2.Popen(
                         [sys.executable, "-m", "interface.cli.main",
-                         "index-repo", abs_path, "--tier", "2", "--no-watch"],
+                         "index-repo", abs_path, "--tier", "2", "--no-watch"]
+                        + (["--no-graph"] if skip_graph is True else []),
                         stdout=_sp2.DEVNULL, stderr=_sp2.DEVNULL,
                         start_new_session=True,
                     )
@@ -3649,7 +3690,7 @@ def _hook_block(event: str = "post-commit") -> str:
         )
     run = (
         "if [ \"$(echo \"$changed\" | wc -w | tr -d ' ')\" -gt " + str(_HOOK_FULL_REINDEX_FILES) + " ]; then\n"
-        "        cognirepo index-repo . --no-watch --no-embed 2>&1\n"
+        "        cognirepo index-repo . --no-watch --no-embed --auto 2>&1\n"
         "      else\n"
         "        cognirepo index-repo --files $changed --no-watch --no-embed 2>&1\n"
         "      fi\n"
@@ -4512,6 +4553,12 @@ def _main():
         ),
     )
     p_idx.add_argument(
+        "--auto",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
+    p_idx.add_argument(
         "--no-watch",
         action="store_true",
         default=False,
@@ -4633,7 +4680,8 @@ def _main():
     )
     p_ask.add_argument("query", nargs="?", help="Natural language query")
     p_ask.add_argument("--verbose", "-v", action="store_true", help="Show the classifier tier and score")
-    p_ask.add_argument("--top-k", type=int, default=5, help="Symbols to retrieve for context (default: 5)")
+    p_ask.add_argument("--top-k", type=_positive_int, default=5,
+                       help="Maximum number of symbol locations or callers to show (default: 5)")
 
     # sessions — list recent conversations
     p_sess = sub.add_parser("sessions", help="List recent conversation sessions")
@@ -5373,6 +5421,7 @@ def _main():
                 summary, kg, indexer = _direct_index(
                     args.path, embed=not args.no_embed,
                     skip_graph=_skip_graph_arg, tier=_tier_arg,
+                    auto=getattr(args, "auto", False),
                 )
             except Exception as exc:  # pylint: disable=broad-except
                 log_path = _log_error_to_file(exc, context=f"index-repo {args.path}")
