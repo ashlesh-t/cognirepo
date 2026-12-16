@@ -1276,19 +1276,27 @@ def init_project(
     # Free large in-memory objects before graph serialization to reduce RSS peak.
     indexer.free_large_objects()
 
-    try:
-        kg.save()
-    except Exception as _kg_exc:  # pylint: disable=broad-except
-        _exc_name = type(_kg_exc).__name__
-        if "CircuitOpen" in _exc_name or "CircuitBreaker" in _exc_name:
-            print(
-                f"  ⚠  Knowledge graph not saved (memory limit hit). "
-                "AST index and embeddings are intact — cognirepo will still work. "
-                "Use --no-graph to disable graph, or set "
-                "COGNIREPO_CB_RSS_LIMIT_MB=4000 to raise the limit."
-            )
-        else:
-            raise
+    # --no-graph (#452/COG-31): nothing was added to the graph, so skip serialization
+    # entirely — the acceptance criterion requires no graph.pkl/journal/stats files.
+    if not no_graph:
+        try:
+            kg.save()
+        except Exception as _kg_exc:  # pylint: disable=broad-except
+            _exc_name = type(_kg_exc).__name__
+            if "CircuitOpen" in _exc_name or "CircuitBreaker" in _exc_name:
+                print(
+                    f"  ⚠  Knowledge graph not saved (memory limit hit). "
+                    "AST index and embeddings are intact — cognirepo will still work. "
+                    "Use --no-graph to disable graph, or set "
+                    "COGNIREPO_CB_RSS_LIMIT_MB=4000 to raise the limit."
+                )
+            else:
+                raise
+
+    # COG-31 (#452): remember the choice so incremental runs and the watcher keep the AST
+    # index fresh without quietly rebuilding the graph the user turned off.
+    from core.config.graph_mode import set_graph_disabled  # pylint: disable=import-outside-toplevel
+    set_graph_disabled(no_graph)
 
     # ── auto-launch Tier 2 background pass if pending queue was written ──────
     try:
@@ -1312,7 +1320,8 @@ def init_project(
                 # run different code than the one the user is working from.
                 _cogcmd = [sys.executable, "-m", "interface.cli.main"]
                 _sp.Popen(
-                    [*_cogcmd, "index-repo", cwd, "--tier", "2", "--no-watch"],
+                    [*_cogcmd, "index-repo", cwd, "--tier", "2", "--no-watch"]
+                    + (["--no-graph"] if no_graph else []),
                     stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
                     start_new_session=True,
                 )
