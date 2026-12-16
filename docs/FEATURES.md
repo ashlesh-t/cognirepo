@@ -86,7 +86,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | `get_neighbours(node, edge_types, direction)` | ✅ | Inbound/outbound filter |
 | `hop_distance(src, dst)` | ✅ | BFS shortest path length |
 | `shortest_path(src, dst)` | ✅ | Returns node list |
-| `subgraph_around(node, radius)` | ✅ | BFS to radius; returns dict of nodes+edges |
+| `subgraph_around(node, radius)` | ✅ | Bounded BFS to radius; returns dict of nodes+edges; deterministic across the networkx and SQLite backends (#467) |
 | `stats()` | ✅ | Count by node type + total edges |
 | Behaviour tracking | ✅ | `data/graph/behaviour_tracker.py` — access frequency per node |
 | Entity extraction from text | ✅ | `data/graph/graph_utils.py::extract_entities_from_text()` |
