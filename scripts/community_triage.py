@@ -379,7 +379,8 @@ def _assigned_by_bot_at(repo: str, number: int, login: str) -> dt.datetime | Non
     if not mine:
         return None
     last = max(mine, key=lambda e: e["created_at"])
-    return _parse_time(last["created_at"]) if _is_bot(last.get("actor") or {}) else None
+    # On an "assigned" event GitHub puts the assignee in `actor`; whoever assigned is in `assigner`.
+    return _parse_time(last["created_at"]) if _is_bot(last.get("assigner") or {}) else None
 
 
 def run_expire(repo: str, now: dt.datetime | None = None) -> list[str]:

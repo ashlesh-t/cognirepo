@@ -51,6 +51,7 @@ from core.config.safe_read import (
 )
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
+from data.graph.graph_utils import bounded_subgraph_bfs
 
 # Python builtins + common dunder names that must never dominate the concept
 # space.  Exported so mcp_server.py can reuse the same set.
@@ -996,6 +997,24 @@ class KnowledgeGraph:
                 self.remove_node(stub)
         return removed
 
+    def remove_code_nodes(self) -> int:
+        """Remove every code-derived node and its incident edges, keeping non-code data.
+
+        Code-derived means FILE / FUNCTION / CLASS / ENDPOINT nodes plus the ``symbol::``
+        CONCEPT stubs the indexer leaves behind. Non-code nodes (MEMORY, SESSION,
+        USER_ACTION, ERROR, QUERY and general CONCEPT nodes) are preserved. Used when a
+        full run disables the graph so a stale code graph is not served to queries
+        (COG-31 / #452). Returns the number of removed nodes."""
+        code_types = {NodeType.FILE, NodeType.FUNCTION, NodeType.CLASS, NodeType.ENDPOINT}
+        doomed = [
+            nid for nid, attrs in self.nodes_with_data()
+            if attrs.get("type") in code_types or nid.startswith("symbol::")
+        ]
+        for nid in doomed:
+            if self.node_exists(nid):
+                self.remove_node(nid)
+        return len(doomed)
+
     def _is_stub(self, node_id: str) -> bool:
         """True for an unresolved ``symbol::<name>`` CONCEPT stub."""
         return (
@@ -1239,42 +1258,29 @@ class KnowledgeGraph:
         breaker limit. The bounded BFS stops at max_nodes and skips hub
         nodes whose degree exceeds hub_degree_limit (e.g. errnoErr/uintptr
         fan-out), which are connectivity noise rather than architecture.
+
+        The traversal order is shared with SqliteGraph (#467): hop distance
+        first, then total degree (highest first), then node id. Before the fix
+        each backend kept whatever its own iteration order reached first, so
+        the same truncated query returned different nodes after ``graph migrate``.
         """
         if not self.G.has_node(node_id):
             return {"nodes": [], "edges": []}
 
-        # ``order`` keeps the breadth-first visit order (start node first,
-        # then depth 1, then depth 2, ...); ``visited`` is only for membership.
-        # Building the result from ``order`` instead of iterating the set keeps
-        # the output the same on every run (set order follows string hashing,
-        # which changes with PYTHONHASHSEED), and means callers that trim the
-        # lists from the end drop the farthest nodes and edges first (#404).
-        visited: set[str] = {node_id}
-        order: list[str] = [node_id]
-        frontier: list[str] = [node_id]
-        truncated = False
-        for _ in range(max(radius, 0)):
-            if truncated or not frontier:
-                break
-            next_frontier: list[str] = []
-            for n in frontier:
-                for nb in nx.all_neighbors(self.G, n):
-                    if nb in visited:
-                        continue
-                    if self.G.degree(nb) > hub_degree_limit:
-                        continue  # hub node — skip, never expand
-                    visited.add(nb)
-                    order.append(nb)
-                    next_frontier.append(nb)
-                    if len(visited) >= max_nodes:
-                        truncated = True
-                        break
-                if truncated:
-                    break
-            frontier = next_frontier
+        ordered, truncated = bounded_subgraph_bfs(
+            node_id,
+            radius=radius,
+            max_nodes=max_nodes,
+            hub_degree_limit=hub_degree_limit,
+            adjacency=lambda nodes: {
+                n: tuple(nx.all_neighbors(self.G, n)) for n in nodes
+            },
+            degrees=lambda nodes: {n: self.G.degree(n) for n in nodes},
+        )
+        rank = {n: i for i, n in enumerate(ordered)}
 
         nodes = []
-        for n in order:
+        for n in ordered:
             d = self.G.nodes[n]
             # Skip builtin names — they add noise, not signal, to neighbourhoods
             bare = n.split("::")[-1]
@@ -1284,15 +1290,19 @@ class KnowledgeGraph:
             entry["node_id"] = n
             nodes.append(entry)
 
-        # Collect every edge between visited nodes, then order them by how
-        # close their endpoints are to the start node before applying
-        # max_edges, so the start node's own edges are kept first.
-        pos = {n: i for i, n in enumerate(order)}
+        # Direction-agnostic, as in #404: an edge sorts by how close its
+        # endpoints are to the start node, so the start node's own edges are
+        # kept first whichever way they point. (min, max, u, v) is a strict
+        # total order — ranks are unique — so the result never depends on the
+        # query order (#467).
         candidates = [
-            (u, v, d) for u, v, d in self.G.edges(order, data=True) if v in visited
+            (u, v, d)
+            for u, v, d in self.G.edges(ordered, data=True)
+            if v in rank
         ]
         candidates.sort(
-            key=lambda e: (min(pos[e[0]], pos[e[1]]), max(pos[e[0]], pos[e[1]]))
+            key=lambda e: (min(rank[e[0]], rank[e[1]]),
+                           max(rank[e[0]], rank[e[1]]), e[0], e[1])
         )
         edges = []
         for u, v, d in candidates:

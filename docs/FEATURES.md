@@ -86,7 +86,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | `get_neighbours(node, edge_types, direction)` | ✅ | Inbound/outbound filter |
 | `hop_distance(src, dst)` | ✅ | BFS shortest path length |
 | `shortest_path(src, dst)` | ✅ | Returns node list |
-| `subgraph_around(node, radius)` | ✅ | BFS to radius; returns dict of nodes+edges |
+| `subgraph_around(node, radius)` | ✅ | Bounded BFS to radius; returns dict of nodes+edges; deterministic across the networkx and SQLite backends (#467) |
 | `stats()` | ✅ | Count by node type + total edges |
 | Behaviour tracking | ✅ | `data/graph/behaviour_tracker.py` — access frequency per node |
 | Entity extraction from text | ✅ | `data/graph/graph_utils.py::extract_entities_from_text()` |
@@ -317,7 +317,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 
 ## 15. Test Coverage
 
-184 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
+191 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
 for the current test-function count). This table is representative, not exhaustive — see
 `tests/` for the full list. This count is checked by `tests/test_docs_sync.py`, which fails if it drifts
 more than 5 files from the real glob count (a small tolerance, so concurrent PRs that each add
