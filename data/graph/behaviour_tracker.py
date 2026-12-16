@@ -284,7 +284,7 @@ class BehaviourTracker:
         try:
             raw = open(path, "rb").read()
             try:
-                from core.security.storage import get_storage_config  # pylint: disable=import-outside-toplevel
+                from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
                 encrypt, project_id = get_storage_config()
                 if encrypt:
                     from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
@@ -444,7 +444,7 @@ class BehaviourTracker:
             # compact: indent=2 alone added ~30% to a file that is rewritten whole on every save
             raw = json.dumps(self.data, separators=(",", ":")).encode()
             try:
-                from core.security.storage import get_storage_config  # pylint: disable=import-outside-toplevel
+                from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
                 encrypt, project_id = get_storage_config()
                 if encrypt:
                     from core.security.encryption import get_or_create_key, encrypt_bytes  # pylint: disable=import-outside-toplevel
