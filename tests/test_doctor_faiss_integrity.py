@@ -154,3 +154,56 @@ def test_cmd_doctor_detects_truncated_real_faiss_index(
     assert "CORRUPT" in out
     assert "cognirepo doctor --fix" in out
     assert idx_file.read_bytes() == truncated
+
+
+def test_cmd_doctor_suggests_index_repo_for_corrupt_generation_faiss_index(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A corrupt FAISS index under ast.gen/ must suggest `cognirepo index-repo .` instead of looping on `--fix`."""
+    from interface.cli.main import _cmd_doctor
+
+    index_dir = tmp_path / ".cognirepo" / "index"
+    gen_dir = index_dir / "ast.gen" / "gen-0001"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    ast_json = index_dir / "ast_index.json"
+    ast_json.write_text(
+        json.dumps({"files": {"app.py": {"symbols": [{"name": "run"}]}}}),
+        encoding="utf-8",
+    )
+    corrupt_gen_index = gen_dir / "ast.index"
+    corrupt_gen_index.write_bytes(b"corrupt-gen-bytes" * 8)
+
+    fake_faiss = types.SimpleNamespace(
+        __version__="1.8.0",
+        read_index=MagicMock(side_effect=RuntimeError("corrupt gen index header")),
+    )
+    monkeypatch.setitem(sys.modules, "faiss", fake_faiss)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    def _fake_get_path(rel: str) -> str:
+        return str(tmp_path / ".cognirepo" / rel) if rel else str(tmp_path / ".cognirepo")
+
+    fake_ast_indexer = types.SimpleNamespace(
+        _group_paths=lambda: (
+            str(ast_json),
+            str(corrupt_gen_index),
+            str(gen_dir / "ast_metadata.json"),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "intelligence.indexer.ast_indexer", fake_ast_indexer)
+
+    with (
+        patch("interface.cli.main.get_path", side_effect=_fake_get_path),
+        patch("core.config.paths.get_path", side_effect=_fake_get_path),
+    ):
+        exit_code = _cmd_doctor(verbose=False)
+
+    out = capsys.readouterr().out
+    assert exit_code != 0
+    assert "CORRUPT" in out
+    assert "cognirepo index-repo ." in out
+    assert "cognirepo doctor --fix" not in out
+    assert corrupt_gen_index.exists()

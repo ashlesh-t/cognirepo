@@ -831,9 +831,15 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     for _idx_path, _exp_dim, _is_ast in _faiss_candidates:
         _ok_idx, _idx_detail = _probe_faiss_index(_idx_path, expected_dim=_exp_dim)
         if not _ok_idx:
+            _is_gen_path = "ast.gen" in os.path.normpath(_idx_path).split(os.sep)
+            _fix_hint = (
+                "Run: cognirepo index-repo ."
+                if _is_gen_path
+                else "Run: cognirepo doctor --fix"
+            )
             _fail(
                 f"FAISS index ({os.path.basename(_idx_path)}) — {_idx_detail}",
-                "Run: cognirepo doctor --fix",
+                _fix_hint,
             )
             issues += 1
             if _is_ast:
