@@ -50,6 +50,7 @@ _SKIP_FILE_SUBSTRINGS = {
 # Path fragments that identify boilerplate directories to skip
 _SKIP_PATH_FRAGMENTS = {".github", ".gitlab", ".bitbucket"}
 _CONTEXT_LINES = 2  # lines before and after the matching line
+_DOC_EXTENSIONS = (".md", ".rst", ".txt")
 
 # Semantic doc hits below this score are treated as no-match filler and dropped.
 _MIN_DOC_SCORE = 0.05
@@ -139,7 +140,7 @@ def search_docs(query: str) -> list[dict]:
             _src = _h.get("source", "")
             _text = _h.get("text", "")
             # Only include doc-level hits (source tag set by DocIngester)
-            if _src not in ("init_doc", "doc") and not (_src and _src.endswith((".md", ".rst"))):
+            if _src not in ("init_doc", "doc") and not (_src and _src.lower().endswith(_DOC_EXTENSIONS)):
                 continue
             if not _text or _should_skip_file(_src):
                 continue
@@ -179,7 +180,7 @@ def search_docs(query: str) -> list[dict]:
             for token in query.lower().split():
                 for entry in rev.get(token, []):
                     file_path = entry[0] if isinstance(entry, list) else entry
-                    if file_path.endswith(".md") and not _should_skip_file(file_path):
+                    if file_path.lower().endswith(_DOC_EXTENSIONS) and not _should_skip_file(file_path):
                         candidate_paths.add(file_path)
         except (json.JSONDecodeError, OSError, IndexError):
             pass
@@ -191,7 +192,7 @@ def search_docs(query: str) -> list[dict]:
             dirnames[:] = [d for d in dirnames if d == _COGNIREPO_ALLOWED_SUBDIR]
             continue
         for fname in files:
-            if not fname.endswith(".md"):
+            if not fname.lower().endswith(_DOC_EXTENSIONS):
                 continue
             path = os.path.join(root, fname)
             if _should_skip_file(path):
@@ -205,10 +206,38 @@ def search_docs(query: str) -> list[dict]:
             except OSError:
                 pass
 
-    # ── extract snippets from every string-match candidate ────────────────────
+    # ── extract snippets from every string-match candidate & rank by relevance ─
+    q_lower = query.lower()
+    file_relevance: dict[str, tuple[int, int]] = {}
+    text_results: list[dict] = []
     for path in sorted(candidate_paths):
-        results.extend(_extract_snippets(path, query))
+        snippets = _extract_snippets(path, query)
+        if not snippets:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                content = fh.read()
+        except OSError:
+            content = ""
+        total_occurrences = content.lower().count(q_lower) if q_lower else len(snippets)
+        heading_hits = sum(
+            1
+            for line in content.splitlines()
+            if line.lstrip().startswith("#") and q_lower in line.lower()
+        )
+        file_relevance[path] = (total_occurrences, heading_hits)
+        text_results.extend(snippets)
 
-    # Sort: semantic results first (have score), then string matches by path+line
+    # Sort: semantic results first (by descending score), then text matches by
+    # file relevance (total occurrences, heading hits) with path+line tie-break.
     results.sort(key=lambda r: (-r.get("score", 0.0), r["path"], r["line"]))
+    text_results.sort(
+        key=lambda r: (
+            -file_relevance.get(r["path"], (0, 0))[0],
+            -file_relevance.get(r["path"], (0, 0))[1],
+            r["path"],
+            r["line"],
+        )
+    )
+    results.extend(text_results)
     return results
