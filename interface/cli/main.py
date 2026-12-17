@@ -4297,8 +4297,13 @@ def main():
             _stream.reconfigure(errors="replace")
         except (AttributeError, ValueError, OSError):
             pass
+    from data.memory.embeddings import EmbeddingModelUnavailable
     try:
         _main()
+    except EmbeddingModelUnavailable as exc:
+        # no cached model and no network: one actionable line instead of fastembed's traceback (#500)
+        print(f"cognirepo: {exc}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted, closing gracefully.")
         # 130 = 128 + SIGINT, what a shell reports for an interrupted command. Exit 0 told `cmd && next` and CI

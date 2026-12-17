@@ -23,6 +23,20 @@ _ENCODE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _EMBED_TIMEOUT_SEC = float(os.environ.get("COGNIREPO_EMBED_TIMEOUT_SEC", "30"))
 
 MODEL = None
+EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+class EmbeddingModelUnavailable(RuntimeError):
+    """The embedding model is not cached and could not be downloaded (e.g. offline, #500)."""
+
+
+def embedding_cache_dir() -> str:
+    """Directory fastembed caches models in: ``FASTEMBED_CACHE_PATH``, else ``<tmp>/fastembed_cache``.
+
+    Mirrors ``fastembed.common.utils.define_cache_dir`` without creating the directory.
+    """
+    import tempfile  # pylint: disable=import-outside-toplevel
+    return os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(tempfile.gettempdir(), "fastembed_cache")
 
 
 def disable_onnx_telemetry() -> bool:
@@ -63,7 +77,16 @@ def get_model():
                 "  Do NOT pip install into system Python on Arch Linux / Debian 12+ / Ubuntu 24.04+."
             ) from exc
         disable_onnx_telemetry()
-        MODEL = TextEmbedding("sentence-transformers/all-MiniLM-L6-v2")
+        try:
+            MODEL = TextEmbedding(EMBED_MODEL_NAME)
+        except Exception as exc:  # pylint: disable=broad-except
+            # fastembed raises a bare ValueError ("Could not load model ... from any source") after a long
+            # traceback when the model is not cached and cannot be downloaded. Name the model and the fix (#500).
+            raise EmbeddingModelUnavailable(
+                f"the embedding model {EMBED_MODEL_NAME} is not in the cache at {embedding_cache_dir()} and "
+                "could not be downloaded. Connect to the network once so it can be downloaded, or set "
+                "FASTEMBED_CACHE_PATH to a directory that already holds it."
+            ) from exc
 
     return MODEL
 
