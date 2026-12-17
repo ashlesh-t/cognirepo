@@ -61,6 +61,7 @@ _CS_SRC = """\
                 Decode(token);
                 cache?.Foo(token);
                 helper.Inner?.Baz();
+                cache?.Get<int>();
                 return Helper.IsValid<string>(token);
             }
 
@@ -107,8 +108,8 @@ class TestCSharpIndexing:
         syms = _symbols(fresh_indexer, tmp_path, monkeypatch)
         verify = next(s for s in syms if s["name"] == "Verify" and s["start_line"] == 10)
         assert {"Check", "Decode", "IsValid"} <= set(verify["calls"])
-        # null-conditional calls: `a?.Foo()` / `b.Bar?.Baz()`
-        assert {"Foo", "Baz"} <= set(verify["calls"])
+        # null-conditional calls: `a?.Foo()` / `b.Bar?.Baz()` / `a?.Get<T>()`
+        assert {"Foo", "Baz", "Get"} <= set(verify["calls"])
         assert "Add" in _by_name(syms, "Total", "FUNCTION")["calls"]
 
     def test_base_list_extracted(self, fresh_indexer, tmp_path, monkeypatch):
