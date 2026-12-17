@@ -213,7 +213,15 @@ def _load_weights() -> dict[str, float]:
     try:
         with open(_config_file(), encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError are both ValueErrors (#498).
+        log.warning(
+            "%s could not be read (%s); using default retrieval weights. "
+            "Fix or delete the file and run `cognirepo init` to recreate it.",
+            _config_file(), type(exc).__name__,
+        )
+        return dict(DEFAULT_WEIGHTS)
+    except OSError:
         return dict(DEFAULT_WEIGHTS)
 
     if not isinstance(cfg, dict) or "retrieval_weights" not in cfg:

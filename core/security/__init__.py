@@ -42,7 +42,7 @@ def get_project_id() -> str:
                 "project_id",
                 os.path.basename(os.path.abspath(os.getcwd())),
             )
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError covers JSONDecodeError and UnicodeDecodeError
         return os.path.basename(os.path.abspath(os.getcwd()))
 
 
@@ -61,5 +61,5 @@ def get_storage_config() -> tuple[bool, str]:
             os.path.basename(os.path.abspath(os.getcwd())),
         )
         return encrypt, project_id
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError covers JSONDecodeError and UnicodeDecodeError
         return False, ""

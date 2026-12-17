@@ -104,14 +104,25 @@ def _default_limit_mb() -> float:
         except ValueError:
             pass
     # Try config.json
+    from core.config.paths import get_path
+    cfg_path = get_path("config.json")
     try:
-        from core.config.paths import get_path
-        with open(get_path("config.json"), encoding="utf-8") as f:
+        with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
         limit = cfg.get("circuit_breaker", {}).get("rss_limit_mb")
         if limit:
             return float(limit)
-    except (OSError, json.JSONDecodeError, KeyError):
+    except FileNotFoundError:
+        pass
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError are both ValueErrors: a corrupt config.json
+        # must not crash every command that embeds text (#498). Fall back to the default cap.
+        logger.warning(
+            "%s could not be read (%s); using the default memory limit. "
+            "Fix or delete the file and run `cognirepo init` to recreate it.",
+            cfg_path, type(exc).__name__,
+        )
+    except (OSError, AttributeError, KeyError, TypeError):
         pass
     return min(_total_ram_mb() * 0.80, _DEFAULT_RSS_CAP_MB)
 
