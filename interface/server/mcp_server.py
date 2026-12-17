@@ -1627,10 +1627,19 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                     })
         possible_callers: list[dict] = []
         stub = g.node_attrs(callee_node) if _real_callee is None else {}
-        if stub.get("ambiguous"):
+        ambiguous = stub.get("ambiguous", False)
+        candidate_files = stub.get("candidates", [])
+        if result and _real_callee is None and not ambiguous:
+            # Incremental indexing can create a call stub without resolving its name.
+            if idx is None:
+                idx = _get_indexer()
+            definitions = idx.index_data.get("reverse_index", {}).get(function_name, [])
+            candidate_files = [file for file, _ in definitions if file not in _gone]
+            ambiguous = len(candidate_files) > 1
+        if ambiguous:
             # Stub edges match the name only. Edges to a concrete definition can stay confirmed.
             stub_callers, result = result, []
-            for cand_file in stub.get("candidates", [])[:3]:
+            for cand_file in candidate_files[:3]:
                 real_node = f"{cand_file}::{function_name}"
                 result.extend(_collect_callers(real_node, "graph_resolved_ambiguous"))
             resolved_ids = {caller["caller"] for caller in result}
