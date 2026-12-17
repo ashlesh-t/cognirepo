@@ -153,7 +153,8 @@ class OrgGraph:
         except Exception as exc:  # pylint: disable=broad-except
             logger.debug("OrgGraph: orgs.json migration skipped: %s", exc)
 
-    def save(self) -> None:
+    def save(self, removed: list[tuple[str, str]] | None = None) -> None:
+        """Persist the graph. ``removed`` edges stay removed despite the merge with disk."""
         import networkx as nx  # pylint: disable=import-outside-toplevel
         path = _graph_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -179,6 +180,7 @@ class OrgGraph:
                         self.G = nx.compose(disk_graph, self.G)
                     except Exception:  # pylint: disable=broad-except
                         pass  # disk state unreadable — our in-memory state wins
+                self.G.remove_edges_from(removed or [])
                 raw = pickle.dumps(self.G, protocol=pickle.HIGHEST_PROTOCOL)
                 if org_key is not None:
                     from core.security.encryption import encrypt_bytes  # pylint: disable=import-outside-toplevel
