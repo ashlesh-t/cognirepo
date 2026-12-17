@@ -29,8 +29,17 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _run_cli(monkeypatch, *argv):
     from interface.cli import main as cli
+    old_cognirepo_dir = os.environ.get("COGNIREPO_DIR")
     monkeypatch.setattr(sys, "argv", ["cognirepo", *argv])
-    cli._main()
+    try:
+        cli._main()
+    finally:
+        # _enter_index_target absolutises COGNIREPO_DIR when given a non-cwd path;
+        # restore it so subprocess-based tests later in this worker don't inherit this temp store.
+        if old_cognirepo_dir is None:
+            os.environ.pop("COGNIREPO_DIR", None)
+        else:
+            os.environ["COGNIREPO_DIR"] = old_cognirepo_dir
 
 
 def _git(*args, cwd=None):
