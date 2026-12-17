@@ -27,7 +27,14 @@ EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 class EmbeddingModelUnavailable(RuntimeError):
-    """The embedding model is not cached and could not be downloaded (e.g. offline, #500)."""
+    """The embedding model could not be loaded: not cached and not downloadable (offline, #500), or cached but
+    unreadable. The message is one line and carries the underlying error."""
+
+
+def _one_line(exc: BaseException) -> str:
+    """``Type: first line of the message`` for a one-line CLI error."""
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text.splitlines()[0]}" if text else type(exc).__name__
 
 
 def embedding_cache_dir() -> str:
@@ -111,11 +118,20 @@ def get_model():
             MODEL = TextEmbedding(EMBED_MODEL_NAME)
         except Exception as exc:  # pylint: disable=broad-except
             # fastembed raises a bare ValueError ("Could not load model ... from any source") after a long
-            # traceback when the model is not cached and cannot be downloaded. Name the model and the fix (#500).
+            # traceback when the model is not cached and cannot be downloaded (#500). Other failures (a damaged
+            # or unreadable cached model, an onnxruntime error) must not be reported as a missing download, so
+            # check the disk and always keep the real cause on the same line.
+            cache = embedding_cache_dir()
+            if find_cached_model(cache):
+                hint = (f"The model is in the cache at {cache} but could not be loaded; the cached files may be "
+                        "damaged or unreadable. Check them, or remove that copy and run the command again while "
+                        "online so it is downloaded again.")
+            else:
+                hint = (f"It is not in the cache at {cache}, so it most likely could not be downloaded. Connect to the network "
+                        "once so it can be downloaded, or set FASTEMBED_CACHE_PATH to a directory that already "
+                        "holds it.")
             raise EmbeddingModelUnavailable(
-                f"the embedding model {EMBED_MODEL_NAME} is not in the cache at {embedding_cache_dir()} and "
-                "could not be downloaded. Connect to the network once so it can be downloaded, or set "
-                "FASTEMBED_CACHE_PATH to a directory that already holds it."
+                f"could not load the embedding model {EMBED_MODEL_NAME} ({_one_line(exc)}). {hint}"
             ) from exc
 
     return MODEL
