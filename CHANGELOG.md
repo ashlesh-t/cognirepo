@@ -80,6 +80,7 @@ _On `main`, not yet published: `pip install cognirepo` still gives 2.5.0._
 - **The Security workflow passes on `main` again.** pip-audit failed on four `orjson` advisories (PYSEC-2026-4403 to -4406) published on 2026-12-10. No fixed `orjson` release exists (3.13.0, the newest, is affected). `orjson` is only a transitive dependency of `chromadb`, which imports it solely in its HTTP server and client; CogniRepo uses the embedded client and never imports `orjson`. The ignores and their reasoning are the ones already on `development`.
 
 ### Added
+- **`cognirepo doctor` reports whether the embedding model is cached (#501).** It used to check only that `fastembed` imports. It now looks for the model file in fastembed's cache and prints the cache path: `✓` when it is there, a warning (not an error) with the `FASTEMBED_CACHE_PATH` hint when it is not. The check reads the disk only and never downloads the model.
 - **OpenAI-compatible gateway provider (`gateway`).** One URL and one key in front of many models (LiteLLM, OpenRouter,
   aicredits.in, a localhost proxy) can now be used next to the vendor keys. Set `COGNIREPO_GATEWAY_BASE_URL` and
   `COGNIREPO_GATEWAY_API_KEY` (optionally `COGNIREPO_GATEWAY_PREFER`, e.g. `anthropic/`, or the same under `"gateway"` in

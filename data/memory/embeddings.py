@@ -39,6 +39,36 @@ def embedding_cache_dir() -> str:
     return os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(tempfile.gettempdir(), "fastembed_cache")
 
 
+def find_cached_model(cache_dir: str | None = None) -> str | None:
+    """Path of the cached embedding model file, or None if it is not in the cache (#501).
+
+    Looks only at the disk, never downloads: in the Hugging Face layout fastembed uses
+    (``models--<org>--<repo>/snapshots/<rev>/<model_file>``) and in its older tarball layout
+    (``fast-<name>/<model_file>``). The HF repo and file name come from fastembed's own model
+    list when fastembed is importable.
+    """
+    import glob  # pylint: disable=import-outside-toplevel
+    cache = cache_dir or embedding_cache_dir()
+    hf_repo, model_file = "Qdrant/all-MiniLM-L6-v2-onnx", "model.onnx"
+    try:
+        from fastembed import TextEmbedding  # pylint: disable=import-outside-toplevel
+        for desc in TextEmbedding.list_supported_models():
+            if desc.get("model") == EMBED_MODEL_NAME:
+                hf_repo = (desc.get("sources") or {}).get("hf") or hf_repo
+                model_file = desc.get("model_file") or model_file
+                break
+    except Exception:  # pylint: disable=broad-except
+        pass
+    candidates = sorted(glob.glob(os.path.join(
+        glob.escape(cache), "models--" + hf_repo.replace("/", "--"), "snapshots", "*", model_file,
+    )))
+    candidates.append(os.path.join(cache, "fast-" + EMBED_MODEL_NAME.split("/")[-1], model_file))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def disable_onnx_telemetry() -> bool:
     """Switch off onnxruntime's telemetry client (#354); True if the switch was available and called.
 
