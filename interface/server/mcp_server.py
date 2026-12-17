@@ -1509,19 +1509,26 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Every caller of a function (call graph, then dynamic-dispatch grep fallback).
+    Return graph callers of a function and separate possible callers from a text scan.
     Expensive on large graphs.
     """
+    max_callers = 50
     with _repo_ctx(repo_path) as (repo_root, g, _idx):
         if g is None:
             if _graph_is_empty():
                 logger.info("who_calls: graph empty, returning empty dict")
-                return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
+                return {
+                    "local_callers": [], "cross_repo_callers": [], "possible_callers": [],
+                    "truncated": False,
+                }
             g = _get_graph()
         else:
             if g.node_count() == 0:
                 logger.info("who_calls: graph empty for repo_path, returning empty dict")
-                return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
+                return {
+                    "local_callers": [], "cross_repo_callers": [], "possible_callers": [],
+                    "truncated": False,
+                }
 
         from data.graph.knowledge_graph import EdgeType  # pylint: disable=import-outside-toplevel
 
@@ -1540,11 +1547,11 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 _real_callee = _candidates[0]
             else:
                 fallback = _who_calls_dynamic_fallback(function_name, repo_root)
-                _auto_store_hook("who_calls", fallback)
                 return {
-                    "local_callers": fallback[:50],
+                    "local_callers": [],
                     "cross_repo_callers": [],
-                    "truncated": len(fallback) > 50,
+                    "possible_callers": fallback[:max_callers],
+                    "truncated": len(fallback) > max_callers,
                 }
 
         from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
@@ -1593,11 +1600,11 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                         "line": node_data.get("line", -1),
                         "source": "graph_legacy",
                     })
+        possible_callers: list[dict] = []
+        coverage_note: str | None = None
         if not result:
-            fallback = _who_calls_dynamic_fallback(function_name, repo_root)
-            if fallback:
-                result = fallback
-            else:
+            possible_callers = _who_calls_dynamic_fallback(function_name, repo_root)
+            if not possible_callers:
                 # Check if stub exists but is unresolved (function defined but never called)
                 _stub_data = g.node_attrs(callee_node)
                 _note = (
@@ -1613,32 +1620,25 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 return {
                     "local_callers": [],
                     "cross_repo_callers": [],
+                    "possible_callers": [],
                     "truncated": False,
                     "note": _note,
                     "found_via": "stub_unresolved" if _stub_data.get("unresolved") else "not_found",
                 }
-
-        # ── coverage honesty ──────────────────────────────────────────────
-        # Static call graphs miss interface/dynamic dispatch (observed on
-        # moby: who_calls("NewDaemon") returned only the test-harness caller
-        # and missed cmd/dockerd). When the graph yields very few callers,
-        # augment with the grep fallback and say so, instead of presenting
-        # a possibly-incomplete list with full confidence.
-        coverage_note: str | None = None
-        if 0 < len(result) <= 2:
+        elif len(result) <= 2:
+            # With sparse graph results, a text scan can suggest dynamic dispatch sites.
+            seen_locations = {(caller.get("file"), caller.get("line")) for caller in result}
             try:
-                _extra = _who_calls_dynamic_fallback(function_name, repo_root)
-                _seen = {(c.get("file"), c.get("line")) for c in result}
-                for _c in _extra:
-                    _key = (_c.get("file"), _c.get("line"))
-                    if _key not in _seen:
-                        _seen.add(_key)
-                        result.append(_c)
+                for candidate in _who_calls_dynamic_fallback(function_name, repo_root):
+                    location = (candidate.get("file"), candidate.get("line"))
+                    if location not in seen_locations:
+                        seen_locations.add(location)
+                        possible_callers.append(candidate)
             except Exception:  # pylint: disable=broad-except
                 pass
             coverage_note = (
-                "Static call graph returned few callers; results were augmented "
-                "with a text-scan fallback (see found_via tags). Dynamic/interface "
+                "Static call graph returned few callers. Text-scan matches appear in "
+                "possible_callers. Dynamic/interface "
                 "dispatch call sites may still be missing — verify critical callers."
             )
 
@@ -1679,11 +1679,11 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
 
         _auto_store_hook("who_calls", result)
 
-    _MAX_CALLERS = 50
     final = {
-        "local_callers": result[:_MAX_CALLERS],
-        "cross_repo_callers": cross_repo_callers[:_MAX_CALLERS],
-        "truncated": len(result) > _MAX_CALLERS or len(cross_repo_callers) > _MAX_CALLERS,
+        "local_callers": result[:max_callers],
+        "cross_repo_callers": cross_repo_callers[:max_callers],
+        "possible_callers": possible_callers[:max_callers],
+        "truncated": max(len(result), len(cross_repo_callers), len(possible_callers)) > max_callers,
     }
     if coverage_note:
         final["coverage_note"] = coverage_note

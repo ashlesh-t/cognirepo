@@ -881,7 +881,7 @@
     "type": "function",
     "function": {
       "name": "who_calls",
-      "description": "Every caller of a function (call graph, then dynamic-dispatch grep fallback). Expensive on large graphs.",
+      "description": "Return graph callers of a function and separate possible callers from a text scan. Expensive on large graphs.",
       "parameters": {
         "properties": {
           "function_name": {

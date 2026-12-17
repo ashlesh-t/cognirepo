@@ -105,9 +105,12 @@ symbol exists. When `repo_path` is passed, the command in the hint is `cognirepo
 
 **Signature:** `who_calls(function_name: str, repo_path: str = None) → dict`
 
-Return all callers of a function in the knowledge graph. Use before refactoring.
+Return graph callers of a function and possible callers from a text scan. Use before refactoring.
 
-It searches the call graph (AST-indexed edges) first. If that is empty it falls back to a string-literal grep for dynamic dispatch (APScheduler `add_job`, Django signals, Flask routes, Celery tasks, ...); those hits are labelled `found_via=dynamic_dispatch_fallback`. Skip it if you already know the callers: it is expensive on large graphs.
+`local_callers` contains the callers resolved by the call graph. When the graph finds at most
+two local callers, the tool can scan source text for dynamic dispatch and same-name Go or JVM
+method calls. Those matches appear in `possible_callers` and should be verified before acting
+on them. Locations already in `local_callers` are excluded from the text-scan results.
 
 **Input:**
 ```json
@@ -122,11 +125,23 @@ It searches the call graph (AST-indexed edges) first. If that is empty it falls 
     { "caller": "api/routes/graph.py::symbol_lookup", "file": "api/routes/graph.py", "line": 15, "source": "graph" }
   ],
   "cross_repo_callers": [],
+  "possible_callers": [
+    {
+      "caller": "dynamic_dispatch_fallback::jobs/scheduler.py:41",
+      "file": "jobs/scheduler.py",
+      "line": 41,
+      "code_snippet": "register('cache_get')",
+      "found_via": "dynamic_dispatch_fallback"
+    }
+  ],
   "truncated": false,
-  "coverage_note": "Static call graph returned few callers; results were augmented with a text-scan fallback (see found_via tags). Dynamic/interface dispatch call sites may still be missing — verify critical callers."
+  "coverage_note": "Static call graph returned few callers. Text-scan matches appear in possible_callers. Dynamic/interface dispatch call sites may still be missing — verify critical callers."
 }
 ```
-When the static call graph returns 1–2 callers, `who_calls` augments `local_callers` with grep-fallback entries and includes `coverage_note`. Fallback entries carry `caller`, `file`, `line`, `code_snippet`, and `found_via` (`"dynamic_dispatch_fallback"` | `"go_receiver_fallback"` | `"jvm_method_fallback"`) instead of `source`.
+
+Each possible caller includes `found_via` with one of `dynamic_dispatch_fallback`,
+`go_receiver_fallback`, or `jvm_method_fallback`. Each caller list is capped at 50 entries,
+and `truncated` is true when any list exceeds that cap.
 
 ---
 
