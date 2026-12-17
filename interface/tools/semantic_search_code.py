@@ -77,51 +77,65 @@ def semantic_search_code(
         return []
 
     query_vec = encode_with_timeout(query).astype("float32")
-
-    # Over-fetch to allow for language filtering
-    fetch_k = top_k * 5 if language else top_k * 2
-    fetch_k = min(fetch_k, indexer.faiss_index.ntotal)
-
-    distances, ids = indexer.faiss_index.search(
-        np.array([query_vec], dtype="float32"), fetch_k
-    )
+    query_batch = np.array([query_vec], dtype="float32")
 
     ext_filter = _lang_extensions(language)
-    results: list[dict] = []
     gone = tombstones.hidden()
+    ntotal = indexer.faiss_index.ntotal
 
-    for dist, fid in zip(distances[0], ids[0]):
-        if fid < 0 or fid >= len(indexer.faiss_meta):
-            continue
-        meta = indexer.faiss_meta[fid]
+    # Over-fetch to allow for language filtering, tombstones, and duplicates;
+    # widen fetch_k if duplicates/filters prevent reaching top_k distinct hits.
+    fetch_k = min(top_k * 5 if language else top_k * 2, ntotal)
+    results: list[dict] = []
 
-        # all entries in the AST FAISS are symbols — but check tag for safety
-        if meta.get("source", "symbol") != "symbol":
-            continue
+    while True:
+        distances, ids = indexer.faiss_index.search(query_batch, fetch_k)
+        results = []
+        seen: set[tuple[str, str, int]] = set()
 
-        file_path = meta.get("file", "")
-        if file_path in gone:
-            continue            # deleted, not yet purged (COGNIREPO-169)
-        if ext_filter is not None:
-            ext = Path(file_path).suffix.lower()
-            if ext not in ext_filter:
+        for dist, fid in zip(distances[0], ids[0]):
+            if fid < 0 or fid >= len(indexer.faiss_meta):
+                continue
+            meta = indexer.faiss_meta[fid]
+
+            # all entries in the AST FAISS are symbols — but check tag for safety
+            if meta.get("source", "symbol") != "symbol":
                 continue
 
-        score = max(0.0, 1.0 - float(dist) / 2.0)
-        file_lang = meta.get("language") or Path(file_path).suffix.lstrip(".")
+            file_path = meta.get("file", "")
+            if file_path in gone:
+                continue            # deleted, not yet purged (COGNIREPO-169)
+            if ext_filter is not None:
+                ext = Path(file_path).suffix.lower()
+                if ext not in ext_filter:
+                    continue
 
-        results.append({
-            "name": meta.get("name", ""),
-            "type": meta.get("type", ""),
-            "file": file_path,
-            "line": meta.get("start_line", -1),
-            "score": round(score, 4),
-            "language": file_lang,
-            "docstring": meta.get("docstring", ""),
-        })
+            sym_name = meta.get("name", "")
+            sym_line = meta.get("start_line", -1)
+            dedup_key = (file_path, sym_name, sym_line)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
 
-        if len(results) == top_k:
+            score = max(0.0, 1.0 - float(dist) / 2.0)
+            file_lang = meta.get("language") or Path(file_path).suffix.lstrip(".")
+
+            results.append({
+                "name": sym_name,
+                "type": meta.get("type", ""),
+                "file": file_path,
+                "line": sym_line,
+                "score": round(score, 4),
+                "language": file_lang,
+                "docstring": meta.get("docstring", ""),
+            })
+
+            if len(results) == top_k:
+                break
+
+        if len(results) >= top_k or fetch_k >= ntotal:
             break
+        fetch_k = min(fetch_k * 2, ntotal)
 
     # sort by score descending (already approximately sorted by FAISS, but re-sort after filter)
     results.sort(key=lambda r: r["score"], reverse=True)
