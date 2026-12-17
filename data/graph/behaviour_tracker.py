@@ -278,25 +278,32 @@ class BehaviourTracker:
     # ── persistence ───────────────────────────────────────────────────────────
 
     def _read_raw(self, path: str) -> dict | None:
-        """Read+decrypt behaviour.json from disk without touching self.data."""
+        """Read+decrypt behaviour.json from disk without touching self.data.
+
+        Raises StoreUnreadableError if the file is ciphertext that cannot be decrypted.
+        """
+        from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
         if not os.path.exists(path):
             return None
         try:
-            raw = open(path, "rb").read()
-            try:
-                from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
-                encrypt, project_id = get_storage_config()
-                if encrypt:
-                    from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
-                    raw = decrypt_bytes(raw, get_or_create_key(project_id))
-            except Exception:  # pylint: disable=broad-except
-                pass  # encryption not configured — treat as plaintext
-            return json.loads(raw)
-        except (json.JSONDecodeError, OSError, ValueError):
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            return json.loads(decode_store(raw, path))
+        except StoreUnreadableError:
+            raise
+        except (OSError, ValueError):
             return None  # start fresh
 
     def _load(self) -> None:
-        disk = self._read_raw(_behaviour_file())
+        from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+        self._locked = False
+        try:
+            disk = self._read_raw(_behaviour_file())
+        except StoreUnreadableError as exc:
+            self._locked = True
+            disk = None
+            log.warning("behaviour.json is locked, it will not be overwritten: %s", exc)
         if disk is not None:
             self.data = disk
             self.prune()      # an old oversized file shrinks as soon as it is read
@@ -436,22 +443,23 @@ class BehaviourTracker:
         path = _behaviour_file()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _behaviour_lock():
-            disk = self._read_raw(path)
+            from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+            if getattr(self, "_locked", False):
+                return
+            try:
+                disk = self._read_raw(path)
+            except StoreUnreadableError as exc:
+                log.warning("behaviour.json is locked, not saving: %s", exc)
+                return
             if disk is not None:
                 self._merge_from_disk(disk)
             self.prune()      # after the merge: a stale writer must not bring pruned entries back
             self.data["updated_at"] = _now()
             # compact: indent=2 alone added ~30% to a file that is rewritten whole on every save
             raw = json.dumps(self.data, separators=(",", ":")).encode()
-            try:
-                from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
-                encrypt, project_id = get_storage_config()
-                if encrypt:
-                    from core.security.encryption import get_or_create_key, encrypt_bytes  # pylint: disable=import-outside-toplevel
-                    raw = encrypt_bytes(raw, get_or_create_key(project_id))
-            except Exception:  # pylint: disable=broad-except
-                pass  # best-effort encryption
-            atomic_write(path, raw)
+            from core.security.store_crypto import encode_store  # pylint: disable=import-outside-toplevel
+            # raises if encryption is on but fails: never fall back to plaintext
+            atomic_write(path, encode_store(raw))
 
     # ── query tracking ────────────────────────────────────────────────────────
 
