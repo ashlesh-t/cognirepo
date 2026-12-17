@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from typing import Optional
 
@@ -43,6 +44,19 @@ def chroma_lock_path(store_path: str) -> str:
     quarantined/renamed and is the same file for the factory and the adapter (COGNIREPO-142).
     """
     return os.path.join(os.path.dirname(os.path.abspath(store_path)), "chroma.lock")
+
+
+def chroma_marker_path(store_path: str) -> str:
+    """Sibling marker recording that vectors were previously written to ``store_path`` (COG-108).
+
+    Lives next to ``chroma.lock`` so it survives ``vector_db/chroma`` being renamed or lost.
+    """
+    return os.path.join(os.path.dirname(os.path.abspath(store_path)), ".chroma_had_memories")
+
+
+def chroma_had_prior_memories(store_path: str) -> bool:
+    """Return True if memories/vectors were previously stored in ``store_path``."""
+    return os.path.exists(chroma_marker_path(store_path))
 
 
 _COUNTER_FILE = ".next_id"
@@ -132,7 +146,9 @@ class ChromaDBAdapter(VectorStorageAdapter):
 
         self._path = path
         self._lock_path = chroma_lock_path(path)
+        self._marker_path = chroma_marker_path(path)
         self._counter_path = os.path.join(path, _COUNTER_FILE)
+        self.store_was_missing = False
         self._client, self._col = self._open_store(path, collection_name)
         #: id the NEXT add would use *in this process's view* — after an add it is last_id + 1, so
         #: callers (mcp_server) can read ``str(db._next_id - 1)`` as the id they just stored.
@@ -158,8 +174,17 @@ class ChromaDBAdapter(VectorStorageAdapter):
         transient: the open is retried under the store lock with a short backoff, after dropping the
         half-started system chroma cached for the path.
         """
-        os.makedirs(path, exist_ok=True)
         db_exists = os.path.exists(os.path.join(path, "chroma.sqlite3"))
+        if not db_exists and chroma_had_prior_memories(path):
+            self.store_was_missing = True
+            msg = (
+                f"Warning: ChromaDB semantic store at {path} was missing and is being "
+                "recreated empty, although memories were previously stored here. "
+                "Restore vector_db/chroma from backup or re-seed with 'cognirepo seed'."
+            )
+            log.warning(msg)
+            print(msg, file=sys.stderr)
+        os.makedirs(path, exist_ok=True)
         if db_exists:
             try:
                 return self._attempt_open(path, name)
@@ -277,6 +302,14 @@ class ChromaDBAdapter(VectorStorageAdapter):
                 "behaviour_score": behaviour_score,
             }],
         )
+        self._mark_had_memories()
+
+    def _mark_had_memories(self) -> None:
+        if not os.path.exists(self._marker_path):
+            try:
+                atomic_write(self._marker_path, "1\n", fsync=False)
+            except OSError:
+                pass
 
     def add_batch(
         self,
@@ -303,6 +336,7 @@ class ChromaDBAdapter(VectorStorageAdapter):
                 "behaviour_score": 0.0,
             })
         self._col.add(ids=ids, embeddings=embeddings, documents=documents, metadatas=metadatas)
+        self._mark_had_memories()
         return len(entries)
 
     def update_behaviour_score(self, row_id: int, new_score: float) -> bool:
