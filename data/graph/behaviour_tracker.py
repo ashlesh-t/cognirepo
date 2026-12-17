@@ -445,12 +445,11 @@ class BehaviourTracker:
         with _behaviour_lock():
             from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
             if getattr(self, "_locked", False):
-                return
+                raise StoreUnreadableError(path, "encrypted and cannot be decrypted", locked=True)
             try:
                 disk = self._read_raw(path)
-            except StoreUnreadableError as exc:
-                log.warning("behaviour.json is locked, not saving: %s", exc)
-                return
+            except StoreUnreadableError:
+                raise
             if disk is not None:
                 self._merge_from_disk(disk)
             self.prune()      # after the merge: a stale writer must not bring pruned entries back

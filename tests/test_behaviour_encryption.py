@@ -5,6 +5,7 @@ from cryptography.fernet import Fernet
 
 import core.security
 import core.security.encryption
+from core.config.safe_read import StoreUnreadableError
 from data.graph import behaviour_tracker
 
 
@@ -57,7 +58,8 @@ def test_locked_file_is_not_overwritten(store, monkeypatch):
     _save_marker()
     before = store.read_bytes()
     monkeypatch.setattr(core.security.encryption, "get_or_create_key", _no_key)
-    _tracker().save()
+    with pytest.raises(StoreUnreadableError):
+        _tracker().save()
     assert store.read_bytes() == before
 
 
