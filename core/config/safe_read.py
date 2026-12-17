@@ -36,8 +36,17 @@ logger = logging.getLogger(__name__)
 _FERNET_PREFIX = b"gAAAAA"  # every Fernet token starts with version byte 0x80, base64'd
 
 __all__ = [
-    "StoreUnreadableError", "looks_encrypted", "read_retry", "quarantine_if_stably_corrupt",
+    "StoreUnreadableError", "ConfigUnreadableError", "CONFIG_RECOVERY_HINT", "ensure_config_readable",
+    "looks_encrypted", "read_retry", "quarantine_if_stably_corrupt",
 ]
+
+#: What to tell a user whose ``config.json`` cannot be read (#498). Never "delete it": ``cognirepo init``
+#: writes a new ``project_id``, and the encryption key of existing memories is looked up by the old one.
+CONFIG_RECOVERY_HINT = (
+    "Repair it or restore it from a backup. If it has to be recreated with `cognirepo init`, back it up "
+    "first and keep its project_id and storage settings: encrypted memories can only be read with the "
+    "original project_id"
+)
 
 
 class StoreUnreadableError(RuntimeError):
@@ -53,6 +62,45 @@ class StoreUnreadableError(RuntimeError):
             "it is left untouched; a writer quarantines it only if it stays unreadable"
         )
         super().__init__(f"{path} is unreadable ({reason}); {hint}.")
+
+
+class ConfigUnreadableError(StoreUnreadableError):
+    """``config.json`` exists but cannot be parsed; it has NOT been modified (#498).
+
+    Raised by writers that depend on its storage settings (backend, encryption): writing with defaults
+    could put data in the wrong backend or in plaintext.
+    """
+
+    def __init__(self, path: str, reason: str) -> None:  # pylint: disable=super-init-not-called
+        self.path = path
+        self.reason = reason
+        self.locked = False
+        RuntimeError.__init__(  # pylint: disable=non-parent-init-called
+            self,
+            f"{path} could not be read ({reason}), so the storage backend and encryption settings are "
+            f"unknown. {CONFIG_RECOVERY_HINT}.",
+        )
+
+
+def ensure_config_readable(path: str) -> None:
+    """Raise :class:`ConfigUnreadableError` if *path* exists but is not a readable JSON object.
+
+    A missing file is fine (callers use their defaults, as before). Read-only: nothing is written.
+    """
+    import json  # pylint: disable=import-outside-toplevel
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ConfigUnreadableError(path, type(exc).__name__) from exc
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError
+        raise ConfigUnreadableError(path, type(exc).__name__) from exc
+    if not isinstance(cfg, dict):
+        raise ConfigUnreadableError(path, "not a JSON object")
 
 
 def looks_encrypted(raw: bytes) -> bool:

@@ -304,6 +304,7 @@ freshness.
 | `index_age_minutes` | Age of `ast_index.json` on disk. |
 | `index_stale` | True when the index is older than 60 min, no watcher is live, and git HEAD has moved past the last indexed SHA. |
 | `watcher_alive` | True when a watcher process (either the `cognirepo watch` daemon or the in-process auto-watcher `serve` starts) has refreshed its heartbeat within the last 120 s. |
+| `index_error` | Present only when `ast_index.json` exists but cannot be read (for example it holds non-UTF-8 bytes). Names the file and says to run `cognirepo index-repo .`; the freshness fields are then `null` and the file is left untouched. The graph counts are still reported. |
 
 Before COGNIREPO-D14, `last_indexed` only advanced on a full `index_repo()`
 run, so a repo kept current by the watcher reported a hours-old

@@ -667,14 +667,11 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
     elif node.type == "invocation_expression":  # C#: Foo() / obj.Foo() / Foo<T>()
         fn = node.child_by_field_name("function")
         if fn is not None and fn.type == "conditional_access_expression":
-            # Old grammar shape: the invocation wraps the conditional access.
-            # `a?.Foo()` / `b.Bar?.Baz()` — the callee is the trailing member_binding_expression.
+            # grammar <0.25: `a?.Foo()` — the callee is the trailing member_binding_expression
             binding = fn.named_children[-1] if fn.named_children else None
-            fn = (binding.child_by_field_name("name")
-                  if binding is not None and binding.type == "member_binding_expression" else None)
+            fn = binding if binding is not None and binding.type == "member_binding_expression" else None
+        # grammar >=0.25 nests the invocation inside the conditional access, so `.Foo` is the callee itself
         if fn is not None and fn.type == "member_binding_expression":
-            # New grammar shape (tree-sitter-c-sharp >= 0.25): the invocation is the child
-            # of conditional_access_expression and calls member_binding_expression directly.
             fn = fn.child_by_field_name("name")
         if fn is not None and fn.type == "member_access_expression":
             fn = fn.child_by_field_name("name")

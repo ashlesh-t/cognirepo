@@ -1154,6 +1154,19 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         import fastembed as _fe  # pylint: disable=import-outside-toplevel
         _fe_ver = getattr(_fe, "__version__", "unknown")
         _ok(f"fastembed — v{_fe_ver} importable")
+        # Check 13b (#501): is the model itself cached? Looks at the disk only, never downloads.
+        from data.memory.embeddings import (  # pylint: disable=import-outside-toplevel
+            EMBED_MODEL_NAME, embedding_cache_dir, find_cached_model,
+        )
+        _model_path = find_cached_model()
+        if _model_path:
+            _ok(f"Embedding model — {EMBED_MODEL_NAME} cached in {embedding_cache_dir()}")
+        else:
+            _warn(
+                f"Embedding model — {EMBED_MODEL_NAME} not cached in {embedding_cache_dir()}",
+                "It is downloaded (~90 MB) on first use. Offline, set FASTEMBED_CACHE_PATH "
+                "to a directory that already holds it.",
+            )
     except ImportError:
         _fail(
             "fastembed — not installed",
@@ -4353,8 +4366,13 @@ def main():
             _stream.reconfigure(errors="replace")
         except (AttributeError, ValueError, OSError):
             pass
+    from data.memory.embeddings import EmbeddingModelUnavailable
     try:
         _main()
+    except EmbeddingModelUnavailable as exc:
+        # no cached model and no network: one actionable line instead of fastembed's traceback (#500)
+        print(f"cognirepo: {exc}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted, closing gracefully.")
         # 130 = 128 + SIGINT, what a shell reports for an interrupted command. Exit 0 told `cmd && next` and CI

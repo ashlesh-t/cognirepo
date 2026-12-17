@@ -44,6 +44,7 @@ from data.memory.episodic_memory import get_history
 from core.vector_db.local_vector_db import LocalVectorDB
 
 from core.config.paths import get_path
+from core.config.safe_read import CONFIG_RECOVERY_HINT
 
 log = logging.getLogger(__name__)
 
@@ -213,7 +214,15 @@ def _load_weights() -> dict[str, float]:
     try:
         with open(_config_file(), encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError are both ValueErrors (#498).
+        log.warning(
+            "%s could not be read (%s); using default retrieval weights. "
+            "%s.",
+            _config_file(), type(exc).__name__, CONFIG_RECOVERY_HINT,
+        )
+        return dict(DEFAULT_WEIGHTS)
+    except OSError:
         return dict(DEFAULT_WEIGHTS)
 
     if not isinstance(cfg, dict) or "retrieval_weights" not in cfg:

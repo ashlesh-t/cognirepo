@@ -154,6 +154,8 @@ cognirepo doctor [OPTIONS]
 
 **Exit code:** `0` healthy, `1` warnings only, `2` any error. A clean `pip install cognirepo`, `init` and `index-repo` exits `0`. Two things never count: no agent MCP config in the repo (shown as `○ AI tools`, since CogniRepo works from the CLI without one) and a missing tree-sitter grammar for a language the repo has no files in. A missing grammar for a language the repo *does* have is one warning (exit `1`) naming those languages, with `pip install 'cognirepo[languages]'`; `-v` also lists the grammars that are absent but unused.
 
+`doctor` also reports whether the **embedding model** (`sentence-transformers/all-MiniLM-L6-v2`) is in fastembed's cache, with the cache path (`FASTEMBED_CACHE_PATH`, else `<tmp>/fastembed_cache`). It only looks at the disk and never downloads the model. A missing model is a warning (exit `1`), not an error: it is downloaded on first use, which `index-repo` does unless `--no-embed` is given.
+
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
