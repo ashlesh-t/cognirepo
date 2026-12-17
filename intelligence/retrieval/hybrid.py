@@ -44,6 +44,7 @@ from data.memory.episodic_memory import get_history
 from core.vector_db.local_vector_db import LocalVectorDB
 
 from core.config.paths import get_path
+from core.config.safe_read import CONFIG_RECOVERY_HINT
 
 log = logging.getLogger(__name__)
 
@@ -217,8 +218,8 @@ def _load_weights() -> dict[str, float]:
         # JSONDecodeError and UnicodeDecodeError are both ValueErrors (#498).
         log.warning(
             "%s could not be read (%s); using default retrieval weights. "
-            "Fix or delete the file and run `cognirepo init` to recreate it.",
-            _config_file(), type(exc).__name__,
+            "%s.",
+            _config_file(), type(exc).__name__, CONFIG_RECOVERY_HINT,
         )
         return dict(DEFAULT_WEIGHTS)
     except OSError:

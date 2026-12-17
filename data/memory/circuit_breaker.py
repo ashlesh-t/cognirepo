@@ -45,6 +45,7 @@ import threading
 import time
 from enum import Enum
 from typing import Callable, TypeVar
+from core.config.safe_read import CONFIG_RECOVERY_HINT
 
 logger = logging.getLogger(__name__)
 
@@ -119,8 +120,8 @@ def _default_limit_mb() -> float:
         # must not crash every command that embeds text (#498). Fall back to the default cap.
         logger.warning(
             "%s could not be read (%s); using the default memory limit. "
-            "Fix or delete the file and run `cognirepo init` to recreate it.",
-            cfg_path, type(exc).__name__,
+            "%s.",
+            cfg_path, type(exc).__name__, CONFIG_RECOVERY_HINT,
         )
     except (OSError, AttributeError, KeyError, TypeError):
         pass
