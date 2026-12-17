@@ -1884,9 +1884,24 @@ def graph_stats(repo_path: str | None = None) -> dict:
         watcher_alive = _watcher_alive()
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         ast_index_path = get_path("index/ast_index.json")
+        index_error = None
+        _idx = None
         if os.path.exists(ast_index_path):
-            with open(ast_index_path, encoding="utf-8") as f:
-                _idx = json.load(f)
+            try:
+                with open(ast_index_path, encoding="utf-8") as f:
+                    _idx = json.load(f)
+                if not isinstance(_idx, dict):
+                    raise ValueError("not a JSON object")
+            except (OSError, ValueError) as exc:
+                # #499: unreadable bytes raise UnicodeDecodeError (a ValueError). Report it and keep
+                # the rest of the stats; never touch the file (a reader must not mutate a store).
+                index_error = (
+                    f"{ast_index_path} could not be read ({type(exc).__name__}); "
+                    "run `cognirepo index-repo .` to rebuild it."
+                )
+                logger.warning("%s", index_error)
+                _idx = None
+        if _idx is not None:
             # `indexed_at` is now stamped by every ASTIndexer.save(), so it
             # tracks the same event as index_age_minutes (the file mtime).
             # Before COGNIREPO-D14 it only moved on a full index_repo(), so
@@ -1931,6 +1946,7 @@ def graph_stats(repo_path: str | None = None) -> dict:
         "stale_reindexing_triggered": stale_reindexing_triggered,
         "watcher_alive": watcher_alive,
         "integrity": integrity,
+        **({"index_error": index_error} if index_error else {}),
     }
 
 
