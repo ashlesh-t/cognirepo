@@ -27,6 +27,16 @@ import types
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _model_cached(monkeypatch, tmp_path):
+    """Doctor's model-cache check (#501) looks at the real fastembed cache; without this stub these
+    tests would warn (and exit 1) on a fresh clone or offline machine with no cached model. The
+    check itself is covered in test_doctor_model_cache.py."""
+    from data.memory import embeddings
+    fake_model = str(tmp_path / "fastembed_cache" / "model.onnx")
+    monkeypatch.setattr(embeddings, "find_cached_model", lambda cache_dir=None: fake_model)
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _run_doctor(
