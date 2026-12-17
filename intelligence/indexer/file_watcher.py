@@ -619,7 +619,11 @@ class RepoFileHandler(FileSystemEventHandler):
             self._maybe_compact_faiss()
             self.indexer.save()
             self._save_graph()
-            self.behaviour.save()
+            from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+            try:
+                self.behaviour.save()
+            except StoreUnreadableError as exc:
+                print(f"[watcher] behaviour data not saved: {exc}", file=sys.stderr)
 
             try:
                 from intelligence.retrieval.hybrid import invalidate_hybrid_cache  # pylint: disable=import-outside-toplevel
