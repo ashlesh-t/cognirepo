@@ -1133,6 +1133,7 @@ def link_repos(
         "child_of": "CHILD_OF",
     }
     kind = kind_map.get(relationship.lower(), "DISCOVERED")
+    invalidate_org_graph()  # a cached graph would restore edges removed by another process
     og = get_org_graph()
     og.link_repos(src_repo, dst_repo, kind=kind, note=note)
     # Store microservice metadata on the destination node (must be after link_repos adds the node)

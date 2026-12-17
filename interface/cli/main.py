@@ -5752,13 +5752,14 @@ def _main():
             a, b = os.path.abspath(args.repo_a), os.path.abspath(args.repo_b)
             edges = [
                 (u, v) for u, v in ((a, b), (b, a))
-                if og.G.has_edge(u, v) and args.edge_type in (None, og.G[u][v].get("kind"))
+                if og.G.has_edge(u, v) and og.G[u][v].get("kind") != "CHILD_OF"
+                and args.edge_type in (None, og.G[u][v].get("kind"))
             ]
             if not edges:
                 kind = f" of type {args.edge_type}" if args.edge_type else ""
                 print(f"Error: no edge{kind} between {a} and {b}.", file=sys.stderr)
                 sys.exit(1)
-            og.unlink(a, b, kind=args.edge_type)
+            og.G.remove_edges_from(edges)
             og.save(removed=edges)
             print(f"Unlinked {os.path.basename(a)} and {os.path.basename(b)}")
         elif args.org_command == "rewire":

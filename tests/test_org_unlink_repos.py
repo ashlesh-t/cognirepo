@@ -49,3 +49,42 @@ def test_other_type_is_not_removed(tmp_path, linked):
     assert "no edge of type CALLS_API" in res.stderr
     res = _run(tmp_path, None, "org", "unlink-repos", str(a), str(b), "--type", "IMPORTS")
     assert res.returncode == 0, res.stderr
+
+
+def test_parent_child_link_is_kept(tmp_path):
+    hub, svc = tmp_path / "hub", tmp_path / "svc"
+    hub.mkdir()
+    svc.mkdir()
+    res = _run(tmp_path, hub, "init", "--no-index", "--non-interactive")
+    assert res.returncode == 0, res.stderr
+    res = _run(tmp_path, svc, "init", "--no-index", "--non-interactive", "--parent-repo", str(hub))
+    assert res.returncode == 0, res.stderr
+    res = _run(tmp_path, None, "org", "unlink-repos", str(hub), str(svc))
+    assert res.returncode != 0
+    assert "no edge" in res.stderr
+
+
+def test_mcp_link_repos_does_not_restore_removed_edge(tmp_path, monkeypatch):
+    from data.graph import org_graph
+    from interface.server import mcp_server
+
+    monkeypatch.setenv("COGNIREPO_ORG_GRAPH", str(tmp_path / "org_graph.pkl"))
+    monkeypatch.setattr(mcp_server, "_resolve_allowed_repo_path", lambda p: (p, None))
+    a, b, c, d = (str(tmp_path / name) for name in "abcd")
+
+    first = org_graph.OrgGraph()
+    first.link(a, b)
+    first.save()
+    org_graph.invalidate_org_graph()
+    assert org_graph.get_org_graph().G.has_edge(a, b)  # now cached, as in a running server
+
+    other = org_graph.OrgGraph()
+    other.unlink(a, b)
+    other.save(removed=[(a, b), (b, a)])
+
+    mcp_server.link_repos(c, d)
+
+    final = org_graph.OrgGraph()
+    assert final.G.has_edge(c, d)
+    assert not final.G.has_edge(a, b)
+    org_graph.invalidate_org_graph()
