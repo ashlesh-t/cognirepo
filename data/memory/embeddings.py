@@ -27,7 +27,14 @@ EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 class EmbeddingModelUnavailable(RuntimeError):
-    """The embedding model is not cached and could not be downloaded (e.g. offline, #500)."""
+    """The embedding model could not be loaded: not cached and not downloadable (offline, #500), or cached but
+    unreadable. The message is one line and carries the underlying error."""
+
+
+def _one_line(exc: BaseException) -> str:
+    """``Type: first line of the message`` for a one-line CLI error."""
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text.splitlines()[0]}" if text else type(exc).__name__
 
 
 def embedding_cache_dir() -> str:
@@ -37,6 +44,36 @@ def embedding_cache_dir() -> str:
     """
     import tempfile  # pylint: disable=import-outside-toplevel
     return os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(tempfile.gettempdir(), "fastembed_cache")
+
+
+def find_cached_model(cache_dir: str | None = None) -> str | None:
+    """Path of the cached embedding model file, or None if it is not in the cache (#501).
+
+    Looks only at the disk, never downloads: in the Hugging Face layout fastembed uses
+    (``models--<org>--<repo>/snapshots/<rev>/<model_file>``) and in its older tarball layout
+    (``fast-<name>/<model_file>``). The HF repo and file name come from fastembed's own model
+    list when fastembed is importable.
+    """
+    import glob  # pylint: disable=import-outside-toplevel
+    cache = cache_dir or embedding_cache_dir()
+    hf_repo, model_file = "Qdrant/all-MiniLM-L6-v2-onnx", "model.onnx"
+    try:
+        from fastembed import TextEmbedding  # pylint: disable=import-outside-toplevel
+        for desc in TextEmbedding.list_supported_models():
+            if desc.get("model") == EMBED_MODEL_NAME:
+                hf_repo = (desc.get("sources") or {}).get("hf") or hf_repo
+                model_file = desc.get("model_file") or model_file
+                break
+    except Exception:  # pylint: disable=broad-except
+        pass
+    candidates = sorted(glob.glob(os.path.join(
+        glob.escape(cache), "models--" + hf_repo.replace("/", "--"), "snapshots", "*", model_file,
+    )))
+    candidates.append(os.path.join(cache, "fast-" + EMBED_MODEL_NAME.split("/")[-1], model_file))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def disable_onnx_telemetry() -> bool:
@@ -81,11 +118,20 @@ def get_model():
             MODEL = TextEmbedding(EMBED_MODEL_NAME)
         except Exception as exc:  # pylint: disable=broad-except
             # fastembed raises a bare ValueError ("Could not load model ... from any source") after a long
-            # traceback when the model is not cached and cannot be downloaded. Name the model and the fix (#500).
+            # traceback when the model is not cached and cannot be downloaded (#500). Other failures (a damaged
+            # or unreadable cached model, an onnxruntime error) must not be reported as a missing download, so
+            # check the disk and always keep the real cause on the same line.
+            cache = embedding_cache_dir()
+            if find_cached_model(cache):
+                hint = (f"The model is in the cache at {cache} but could not be loaded; the cached files may be "
+                        "damaged or unreadable. Check them, or remove that copy and run the command again while "
+                        "online so it is downloaded again.")
+            else:
+                hint = (f"It is not in the cache at {cache}, so it most likely could not be downloaded. Connect to the network "
+                        "once so it can be downloaded, or set FASTEMBED_CACHE_PATH to a directory that already "
+                        "holds it.")
             raise EmbeddingModelUnavailable(
-                f"the embedding model {EMBED_MODEL_NAME} is not in the cache at {embedding_cache_dir()} and "
-                "could not be downloaded. Connect to the network once so it can be downloaded, or set "
-                "FASTEMBED_CACHE_PATH to a directory that already holds it."
+                f"could not load the embedding model {EMBED_MODEL_NAME} ({_one_line(exc)}). {hint}"
             ) from exc
 
     return MODEL

@@ -7,7 +7,8 @@
 """
 #500 — with no cached embedding model and no network, commands that need embeddings printed
 fastembed's long traceback. ``get_model()`` now raises ``EmbeddingModelUnavailable`` naming the
-model and the fix, and the CLI prints that one line and exits 1. Commands that do not embed
+model, the underlying error and the fix, and the CLI prints that one line and exits 1. A model that
+is cached but fails to load is not reported as a missing download. Commands that do not embed
 (``lookup-symbol``) are unaffected.
 """
 from __future__ import annotations
@@ -63,7 +64,62 @@ def test_get_model_names_model_and_fix(model_unavailable):
     assert model_unavailable in msg
     assert "FASTEMBED_CACHE_PATH" in msg
     assert "network" in msg
+    assert "not in the cache" in msg
+    # the real cause stays visible on the same line (review on #509)
+    assert "ValueError: Could not load model sentence-transformers/all-MiniLM-L6-v2 from any source." in msg
+    assert "\n" not in msg
     assert info.value.__cause__ is _FASTEMBED_ERROR
+
+
+def _cache_with_model(root):
+    """A cache dir holding a (fake) model file in fastembed's Hugging Face layout."""
+    model = root / "models--Qdrant--all-MiniLM-L6-v2-onnx" / "snapshots" / "abc123" / "model.onnx"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"not really onnx")
+    return model
+
+
+@pytest.mark.parametrize("error", [
+    OSError(13, "Permission denied"),
+    RuntimeError("[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model failed\nsecond line"),
+])
+def test_cached_model_that_fails_to_load_is_not_called_missing(monkeypatch, tmp_path, error):
+    """A cached but damaged or unreadable model must not be reported as a missing download."""
+    from data.memory import embeddings
+    from data.memory.embeddings import EmbeddingModelUnavailable, get_model
+
+    def _boom(*_a, **_kw):
+        raise error
+
+    cache = tmp_path / "cache"
+    _cache_with_model(cache)
+    monkeypatch.setattr(embeddings, "MODEL", None)
+    monkeypatch.setattr("fastembed.TextEmbedding", _boom)
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(cache))
+    with pytest.raises(EmbeddingModelUnavailable) as info:
+        get_model()
+    msg = str(info.value)
+    assert "not in the cache" not in msg
+    assert "could not be downloaded" not in msg
+    assert str(cache) in msg
+    assert type(error).__name__ + ":" in msg
+    assert str(error).splitlines()[0] in msg
+    assert "second line" not in msg
+    assert "\n" not in msg
+    assert info.value.__cause__ is error
+
+
+def test_uncached_os_error_keeps_its_cause(model_unavailable, monkeypatch):
+    """An OSError with an empty cache (e.g. unwritable cache dir) still shows the OSError."""
+    from data.memory.embeddings import EmbeddingModelUnavailable, get_model
+
+    def _boom(*_a, **_kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("fastembed.TextEmbedding", _boom)
+    with pytest.raises(EmbeddingModelUnavailable) as info:
+        get_model()
+    assert "OSError: [Errno 28] No space left on device" in str(info.value)
 
 
 def test_cache_dir_defaults_to_fastembed_tmp(monkeypatch):
@@ -82,8 +138,10 @@ def test_cli_prints_one_line_and_exits_1(isolated_cognirepo, model_unavailable, 
     code, _out, err = _run_main(*args)
     assert code == 1
     assert "Traceback" not in err
-    assert "cognirepo: the embedding model sentence-transformers/all-MiniLM-L6-v2" in err
+    assert "cognirepo: could not load the embedding model sentence-transformers/all-MiniLM-L6-v2" in err
     assert "FASTEMBED_CACHE_PATH" in err
+    assert "ValueError: Could not load model" in err
+    assert len(err.strip().splitlines()) == 1
 
 
 def test_lookup_symbol_does_not_need_the_model(isolated_cognirepo, model_unavailable):
