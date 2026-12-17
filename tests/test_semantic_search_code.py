@@ -164,6 +164,55 @@ class TestSemanticSearchCode:
         # episodic entries must be filtered out
         assert all(r.get("type") != "EP" for r in result)
 
+    def test_deduplicates_identical_file_symbol_line_and_fills_top_k(self):
+        """Duplicate (file, symbol, line) entries collapse to one and still fill top_k."""
+        from interface.tools.semantic_search_code import semantic_search_code
+
+        # Five duplicates of auth.py:verify_token:10 followed by two distinct symbols
+        # (exceeds the initial top_k * 2 = 4 fetch window for top_k=2).
+        meta = [
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 10, "docstring": "", "source": "symbol"},
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 10, "docstring": "", "source": "symbol"},
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 10, "docstring": "", "source": "symbol"},
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 10, "docstring": "", "source": "symbol"},
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 10, "docstring": "", "source": "symbol"},
+            {"name": "hash_password", "type": "FUNCTION", "file": "auth.py", "start_line": 30, "docstring": "", "source": "symbol"},
+            {"name": "verify_token", "type": "FUNCTION", "file": "auth.py", "start_line": 80, "docstring": "", "source": "symbol"},
+        ]
+
+        class _FakeFaissIndex:
+            def __init__(self, n: int):
+                self.ntotal = n
+
+            def search(self, _query, k: int):
+                n = min(k, self.ntotal)
+                dists = np.array([[0.1 * (i + 1) for i in range(n)]], dtype="float32")
+                ids = np.array([[i for i in range(n)]], dtype="int64")
+                return dists, ids
+
+        indexer = MagicMock()
+        indexer.faiss_index = _FakeFaissIndex(len(meta))
+        indexer.faiss_meta = meta
+
+        with patch("interface.tools.semantic_search_code.ASTIndexer", return_value=indexer):
+            with patch("interface.tools.semantic_search_code.KnowledgeGraph"):
+                with patch("interface.tools.semantic_search_code.tombstones.hidden", return_value=set()):
+                    with patch(
+                        "interface.tools.semantic_search_code.encode_with_timeout",
+                        return_value=np.zeros(384, dtype="float32"),
+                    ):
+                        results = semantic_search_code("verify token", top_k=3)
+
+        assert len(results) == 3
+        keys = [(r["file"], r["name"], r["line"]) for r in results]
+        assert keys == [
+            ("auth.py", "verify_token", 10),
+            ("auth.py", "hash_password", 30),
+            ("auth.py", "verify_token", 80),
+        ]
+        # Highest score (lowest distance 0.1) is kept for the deduplicated entry
+        assert results[0]["score"] == round(1.0 - 0.1 / 2.0, 4)
+
     def test_retrieve_memory_unaffected(self):
         """retrieve_memory() must still return mixed results (backward compat)."""
         from core.vector_db.local_vector_db import LocalVectorDB
