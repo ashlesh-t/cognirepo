@@ -1506,14 +1506,46 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
     return results
 
 
+def _exclude_indexed_callers(matches: list[dict], callers: list[dict], indexer) -> list[dict]:
+    """Drop text matches within a caller already represented by the graph."""
+    from data.graph.graph_utils import node_id_from_symbol_record  # pylint: disable=import-outside-toplevel
+
+    match_files = {match["file"] for match in matches}
+    if not any(caller["file"] in match_files for caller in callers):
+        return matches
+    try:
+        indexed_files = (indexer if indexer is not None else _get_indexer()).index_data.get("files", {})
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.debug("who_calls: caller ranges unavailable: %s", exc)
+        indexed_files = {}
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for caller in callers:
+        file_path, start = caller["file"], caller["line"]
+        if file_path not in match_files:
+            continue
+        symbols = indexed_files.get(file_path, {}).get("symbols", [])
+        end = next(
+            (symbol.get("end_line", start) for symbol in symbols
+             if symbol.get("start_line") == start
+             and node_id_from_symbol_record(symbol, file_path) == caller["caller"]),
+            start,
+        )
+        ranges.setdefault(file_path, []).append((start, end))
+    return [
+        match for match in matches
+        if not any(start <= match["line"] <= end for start, end in ranges.get(match["file"], []))
+    ]
+
+
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Return graph callers of a function and separate possible callers from a text scan.
+    Return graph callers and `possible_callers` from ambiguous names or text scans.
     Expensive on large graphs.
     """
     max_callers = 50
-    with _repo_ctx(repo_path) as (repo_root, g, _idx):
+    possible_caller_note = "Review possible_callers before treating the function as unused."
+    with _repo_ctx(repo_path) as (repo_root, g, idx):
         if g is None:
             if _graph_is_empty():
                 logger.info("who_calls: graph empty, returning empty dict")
@@ -1547,12 +1579,15 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 _real_callee = _candidates[0]
             else:
                 fallback = _who_calls_dynamic_fallback(function_name, repo_root)
-                return {
+                response = {
                     "local_callers": [],
                     "cross_repo_callers": [],
                     "possible_callers": fallback[:max_callers],
                     "truncated": len(fallback) > max_callers,
                 }
+                if fallback:
+                    response["coverage_note"] = possible_caller_note
+                return response
 
         from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
         _gone = _tomb.hidden()      # deleted, not yet purged (COGNIREPO-169)
@@ -1573,23 +1608,13 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                     })
             return callers
 
-        result: list[dict] = []
         _search_node = _real_callee or callee_node
         result = _collect_callers(_search_node, "graph")
 
-        if not result and _real_callee is None:
-            # Check if stub is tagged as resolved/ambiguous and search real nodes too
-            stub_data = g.node_attrs(callee_node)
-            if stub_data.get("ambiguous") and stub_data.get("candidates"):
-                for cand_file in stub_data["candidates"][:3]:
-                    real_node = f"{cand_file}::{function_name}"
-                    result.extend(_collect_callers(real_node, "graph_resolved_ambiguous"))
-
         if not result:
             # Legacy direction: predecessors with CALLED_BY
-            _search_node2 = _real_callee or callee_node
-            for caller in g.predecessors(_search_node2):
-                edge_data = g.edge_data(caller, _search_node2) or {}
+            for caller in g.predecessors(_search_node):
+                edge_data = g.edge_data(caller, _search_node) or {}
                 if edge_data.get("rel") == EdgeType.CALLED_BY:
                     node_data = g.node_attrs(caller)
                     if node_data.get("file", "") in _gone:
@@ -1601,46 +1626,43 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                         "source": "graph_legacy",
                     })
         possible_callers: list[dict] = []
-        coverage_note: str | None = None
-        if not result:
-            possible_callers = _who_calls_dynamic_fallback(function_name, repo_root)
-            if not possible_callers:
-                # Check if stub exists but is unresolved (function defined but never called)
-                _stub_data = g.node_attrs(callee_node)
-                _note = (
-                    f"No callers found for '{function_name}' in graph or via grep fallback. "
-                    "For Go receiver methods, ensure the repo is indexed: "
-                    "cognirepo index-repo . — then retry."
-                )
-                if _stub_data.get("unresolved"):
-                    _note = (
-                        f"'{function_name}' is called in some files but the definition "
-                        "was not found in the index. Re-run 'cognirepo index-repo .' to resolve."
-                    )
-                return {
-                    "local_callers": [],
-                    "cross_repo_callers": [],
-                    "possible_callers": [],
-                    "truncated": False,
-                    "note": _note,
-                    "found_via": "stub_unresolved" if _stub_data.get("unresolved") else "not_found",
-                }
-        elif len(result) <= 2:
-            # With sparse graph results, a text scan can suggest dynamic dispatch sites.
-            seen_locations = {(caller.get("file"), caller.get("line")) for caller in result}
-            try:
-                for candidate in _who_calls_dynamic_fallback(function_name, repo_root):
-                    location = (candidate.get("file"), candidate.get("line"))
-                    if location not in seen_locations:
-                        seen_locations.add(location)
-                        possible_callers.append(candidate)
-            except Exception:  # pylint: disable=broad-except
-                pass
-            coverage_note = (
-                "Static call graph returned few callers. Text-scan matches appear in "
-                "possible_callers. Dynamic/interface "
-                "dispatch call sites may still be missing — verify critical callers."
+        stub = g.node_attrs(callee_node) if _real_callee is None else {}
+        if stub.get("ambiguous"):
+            # Stub edges match the name only. Edges to a concrete definition can stay confirmed.
+            stub_callers, result = result, []
+            for cand_file in stub.get("candidates", [])[:3]:
+                real_node = f"{cand_file}::{function_name}"
+                result.extend(_collect_callers(real_node, "graph_resolved_ambiguous"))
+            resolved_ids = {caller["caller"] for caller in result}
+            for caller in stub_callers:
+                if caller["caller"] not in resolved_ids:
+                    caller.pop("source")
+                    caller["found_via"] = "ambiguous_name"
+                    possible_callers.append(caller)
+
+        if len(result) <= 2:
+            fallback = _who_calls_dynamic_fallback(function_name, repo_root)
+            possible_callers.extend(_exclude_indexed_callers(fallback, result + possible_callers, idx))
+
+        if not result and not possible_callers:
+            note = (
+                f"No callers found for '{function_name}' in graph or via grep fallback. "
+                "For Go receiver methods, ensure the repo is indexed: "
+                "cognirepo index-repo . — then retry."
             )
+            if stub.get("unresolved"):
+                note = (
+                    f"'{function_name}' is called in some files but the definition "
+                    "was not found in the index. Re-run 'cognirepo index-repo .' to resolve."
+                )
+            return {
+                "local_callers": [],
+                "cross_repo_callers": [],
+                "possible_callers": [],
+                "truncated": False,
+                "note": note,
+                "found_via": "stub_unresolved" if stub.get("unresolved") else "not_found",
+            }
 
         # Cross-repo: check dependent services for callers of this function
         cross_repo_callers: list[dict] = []
@@ -1685,8 +1707,13 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         "possible_callers": possible_callers[:max_callers],
         "truncated": max(len(result), len(cross_repo_callers), len(possible_callers)) > max_callers,
     }
-    if coverage_note:
-        final["coverage_note"] = coverage_note
+    if possible_callers:
+        final["coverage_note"] = possible_caller_note
+    elif 0 < len(result) <= 2:
+        final["coverage_note"] = (
+            "Static call graph returned few callers. Dynamic/interface dispatch call sites "
+            "may still be missing — verify critical callers."
+        )
     _behaviour_record_query(function_name, final)
     return final
 

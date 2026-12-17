@@ -105,12 +105,14 @@ symbol exists. When `repo_path` is passed, the command in the hint is `cognirepo
 
 **Signature:** `who_calls(function_name: str, repo_path: str = None) → dict`
 
-Return graph callers of a function and possible callers from a text scan. Use before refactoring.
+Return graph callers of a function and possible callers from ambiguous names or text scans.
+Use before refactoring.
 
-`local_callers` contains the callers resolved by the call graph. When the graph finds at most
-two local callers, the tool can scan source text for dynamic dispatch and same-name Go or JVM
-method calls. Those matches appear in `possible_callers` and should be verified before acting
-on them. Locations already in `local_callers` are excluded from the text-scan results.
+`local_callers` contains graph callers. An edge attached to a name with multiple definitions
+goes in `possible_callers` with `found_via: "ambiguous_name"` unless it also has a resolved
+edge. With at most two local callers, the tool can also scan source text for dynamic dispatch
+and same-name Go or JVM method calls. Text matches inside an indexed caller's line range are
+omitted when that caller is already represented in either list.
 
 **Input:**
 ```json
@@ -135,13 +137,14 @@ on them. Locations already in `local_callers` are excluded from the text-scan re
     }
   ],
   "truncated": false,
-  "coverage_note": "Static call graph returned few callers. Text-scan matches appear in possible_callers. Dynamic/interface dispatch call sites may still be missing — verify critical callers."
+  "coverage_note": "Review possible_callers before treating the function as unused."
 }
 ```
 
-Each possible caller includes `found_via` with one of `dynamic_dispatch_fallback`,
-`go_receiver_fallback`, or `jvm_method_fallback`. Each caller list is capped at 50 entries,
-and `truncated` is true when any list exceeds that cap.
+Text-scan entries include `code_snippet` and a `found_via` value of
+`dynamic_dispatch_fallback`, `go_receiver_fallback`, or `jvm_method_fallback`.
+Whenever `possible_callers` has entries, `coverage_note` prompts the client to review them.
+Each caller list is capped at 50 entries, and `truncated` is true when any list exceeds that cap.
 
 ---
 
