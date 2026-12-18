@@ -1007,7 +1007,7 @@ def cross_repo_search(query: str, scope: str = "project", top_k: int = 5) -> dic
 
 @mcp.tool()
 def list_org_context() -> dict:
-    """Show org, project and sibling repos of the current repo."""
+    """Show org, project and sibling repos of the current repo. Call first for cross-repo questions."""
     from intelligence.retrieval.cross_repo import CrossRepoRouter  # pylint: disable=import-outside-toplevel
     from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
     router = CrossRepoRouter()
@@ -2050,7 +2050,7 @@ def check_precedent(instruction: str, repo_path: str | None = None) -> dict:
 
 @mcp.tool()
 def architecture_overview(scope: str = "root", repo_path: str | None = None) -> str | dict:
-    """Retrieve pre-computed architectural summaries."""
+    """Retrieve pre-computed architectural summaries. scope: 'root', a directory or a file path."""
     scope = (scope or "").strip() or "root"
     with _repo_ctx(repo_path):
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel

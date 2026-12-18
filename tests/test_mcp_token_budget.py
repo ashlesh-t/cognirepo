@@ -8,15 +8,15 @@
 
 Counts tokens per registered MCP tool as compact JSON
 {name, description, inputSchema} with tiktoken cl100k_base and asserts the
-budget targets (4,000 total, no single tool over 400). Marked xfail until the
-trim groups land; the final sub-issue of #382 removes the marker.
+budget targets (4,000 total, no single tool over 400). Every trim group has landed, so
+a new or longer tool description that breaks the budget now fails here: shorten the docstring
+and move the detail to docs/MCP_TOOLS.md.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 
-import pytest
 import tiktoken
 
 from interface.server import mcp_server
@@ -52,13 +52,11 @@ class TestMcpTokenBudget:
                 print(f"{count:5d}  {name}")
             print(f"total: {total}")
 
-    @pytest.mark.xfail(strict=False, reason="budget not met yet, see #382")
     def test_total_tokens_at_most_4000(self):
         rows = _tool_token_rows()
         total = sum(count for _, count in rows)
         assert total <= 4000
 
-    @pytest.mark.xfail(strict=False, reason="budget not met yet, see #382")
     def test_no_tool_over_400_tokens(self):
         rows = _tool_token_rows()
         over = [(name, count) for name, count in rows if count > 400]

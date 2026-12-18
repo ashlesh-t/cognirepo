@@ -5,7 +5,7 @@
   "tools": [
     {
       "name": "architecture_overview",
-      "description": "Retrieve pre-computed architectural summaries.",
+      "description": "Retrieve pre-computed architectural summaries. scope: 'root', a directory or a file path.",
       "parameters": {
         "properties": {
           "scope": {
@@ -415,7 +415,7 @@
     },
     {
       "name": "list_org_context",
-      "description": "Show org, project and sibling repos of the current repo.",
+      "description": "Show org, project and sibling repos of the current repo. Call first for cross-repo questions.",
       "parameters": {
         "properties": {},
         "type": "object",
