@@ -19,6 +19,8 @@ import json
 import os
 import sys
 
+import pytest
+
 
 class TestMCPToolFunctions:
     def test_store_memory_tool(self):
@@ -113,6 +115,7 @@ class TestNewMCPTools:
             assert isinstance(result, dict), f"Expected dict, got {type(result)}"
             assert "local_callers" in result
             assert "cross_repo_callers" in result
+            assert "possible_callers" in result
             assert "truncated" in result
             assert isinstance(result["local_callers"], list)
             assert isinstance(result["cross_repo_callers"], list)
@@ -128,6 +131,7 @@ class TestNewMCPTools:
         assert "local_callers" in result
         assert result["local_callers"] == []
         assert result["cross_repo_callers"] == []
+        assert result["possible_callers"] == []
         assert result["truncated"] is False
 
     def test_who_calls_entries_have_required_fields(self):
@@ -771,8 +775,7 @@ class TestContextPackRepoPaths:
 # ── T5.2 who_calls extended coverage ──────────────────────────────────────────
 
 class TestWhoCallsAllPaths:
-    def test_who_calls_with_dynamic_fallback_still_returns_dict(self, isolated_cognirepo, tmp_path, monkeypatch):
-        """Even when grep fallback fires, who_calls must return dict not list."""
+    def test_who_calls_without_graph_symbol_reports_possible_callers(self):
         from unittest.mock import patch
         from interface.server.mcp_server import who_calls
 
@@ -787,14 +790,13 @@ class TestWhoCallsAllPaths:
             mock_g.return_value.G.number_of_nodes.return_value = 5
             result = who_calls("my_fn")
 
-        assert isinstance(result, dict), f"Expected dict, got {type(result)}: {result}"
-        assert "local_callers" in result
-        assert "cross_repo_callers" in result
-        assert "truncated" in result
-        assert len(result["local_callers"]) == 1
+        assert result["local_callers"] == []
+        assert result["cross_repo_callers"] == []
+        assert result["possible_callers"] == fake_fallback
+        assert result["truncated"] is False
+        assert "possible_callers" in result["coverage_note"]
 
-    def test_who_calls_truncated_flag_set_above_50(self, isolated_cognirepo, monkeypatch):
-        """When fallback returns >50 callers, truncated must be True."""
+    def test_who_calls_caps_possible_callers_at_50(self):
         from unittest.mock import patch
         from interface.server.mcp_server import who_calls
 
@@ -811,7 +813,79 @@ class TestWhoCallsAllPaths:
             result = who_calls("big_fn")
 
         assert result["truncated"] is True
-        assert len(result["local_callers"]) == 50
+        assert result["local_callers"] == []
+        assert result["possible_callers"] == big_fallback[:50]
+
+    @staticmethod
+    def _index_java_callers(tmp_path, monkeypatch):
+        pytest.importorskip("tree_sitter_java")
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+
+        monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+        indexer = ASTIndexer(KnowledgeGraph())
+        indexer.index_repo(str(tmp_path), embed=False)
+        return indexer.graph
+
+    def test_who_calls_separates_ambiguous_graph_callers(self, tmp_path, monkeypatch):
+        from interface.server import mcp_server
+
+        (tmp_path / "Target.java").write_text(
+            "class Target { void runTask() {} }\n", encoding="utf-8"
+        )
+        (tmp_path / "Unrelated.java").write_text(
+            "class Unrelated {\n"
+            "    void runTask() {}\n"
+            "    void run() {\n"
+            "        this.runTask();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        graph = self._index_java_callers(tmp_path, monkeypatch)
+        assert graph.node_attrs("symbol::runTask")["ambiguous"] is True
+
+        result = mcp_server.who_calls("runTask")
+
+        assert result["local_callers"] == []
+        assert result["possible_callers"] == [{
+            "caller": "Unrelated.java::run",
+            "file": "Unrelated.java",
+            "line": 3,
+            "found_via": "ambiguous_name",
+        }]
+        assert "possible_callers" in result["coverage_note"]
+
+    @pytest.mark.parametrize("has_graph_caller", [False, True])
+    def test_who_calls_uses_multiline_caller_ranges(self, tmp_path, monkeypatch, has_graph_caller):
+        from interface.server import mcp_server
+
+        (tmp_path / "Target.java").write_text(
+            "class Target { void runTask() {} }\n", encoding="utf-8"
+        )
+        call = "        target.runTask();\n" if has_graph_caller else "\n"
+        (tmp_path / "Caller.java").write_text(
+            "class Caller {\n"
+            "    void run(Target target) {\n"
+            f"{call}"
+            "    }\n"
+            "    void other() {\n"
+            "        // other.runTask();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self._index_java_callers(tmp_path, monkeypatch)
+
+        result = mcp_server.who_calls("runTask")
+
+        expected_callers = [("Caller.java", 2)] if has_graph_caller else []
+        assert [(match["file"], match["line"]) for match in result["local_callers"]] == expected_callers
+        assert [(match["file"], match["line"], match["found_via"]) for match in result["possible_callers"]] == [
+            ("Caller.java", 6, "jvm_method_fallback"),
+        ]
+        assert result["truncated"] is False
+        assert "possible_callers" in result["coverage_note"]
 
 
 # ── folded from a standalone file to keep the FEATURES.md test-file count stable ──

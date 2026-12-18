@@ -11,7 +11,10 @@ Provides helpers for encryption-at-rest and credential management.
 Encryption is opt-in via  storage.encrypt: true  in .cognirepo/config.json.
 """
 import json
+import logging
 import os
+
+from core.config.safe_read import CONFIG_RECOVERY_HINT
 
 
 def _config_path() -> str:
@@ -42,7 +45,7 @@ def get_project_id() -> str:
                 "project_id",
                 os.path.basename(os.path.abspath(os.getcwd())),
             )
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError covers JSONDecodeError and UnicodeDecodeError
         return os.path.basename(os.path.abspath(os.getcwd()))
 
 
@@ -61,5 +64,13 @@ def get_storage_config() -> tuple[bool, str]:
             os.path.basename(os.path.abspath(os.getcwd())),
         )
         return encrypt, project_id
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except FileNotFoundError:
+        return False, ""
+    except (OSError, ValueError, AttributeError) as exc:  # ValueError: JSONDecodeError, UnicodeDecodeError
+        # Readers fall back to "not encrypted"; say so, since an encrypted repo then cannot be read (#498).
+        # Writers (store_memory) refuse earlier via ensure_config_readable.
+        logging.getLogger(__name__).warning(
+            "%s could not be read (%s); its storage settings (encrypt, project_id) are ignored. %s.",
+            config_path, type(exc).__name__, CONFIG_RECOVERY_HINT,
+        )
         return False, ""

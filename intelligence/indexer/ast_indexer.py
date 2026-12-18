@@ -315,6 +315,7 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
+    "rust": frozenset({"trait_item", "enum_item", "union_item"}),
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
     "kotlin": frozenset({"object_declaration", "companion_object"}),
