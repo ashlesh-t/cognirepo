@@ -77,16 +77,16 @@ def test_dependency_edges_are_not_children(org):
 @pytest.mark.parametrize("kind", ["CALLS_API", "IMPORTS", "DISCOVERED"])
 @pytest.mark.parametrize("service_is_src", [True, False], ids=["service-to-parent", "parent-to-service"])
 def test_service_linked_to_its_parent_is_still_a_child(org, kind, service_is_src):
-    """The graph holds one edge per direction, so another link between a service
-    and its parent overwrites the CHILD_OF pair; the node's parent attribute
-    still names the parent."""
+    """Another link between a service and its parent sits next to the CHILD_OF pair
+    instead of replacing it (#360)."""
     graph, hub, services = org
     linked = services[0]
     if service_is_src:
         graph.link_repos(linked, hub, kind)
     else:
         graph.link_repos(hub, linked, kind)
-    assert graph.G[hub][linked]["kind"] == kind  # the CHILD_OF edge really is gone
+    kinds = {d["kind"] for d in graph.G[hub][linked].values()}
+    assert kinds == {"CHILD_OF", kind}  # both edges are there
 
     assert graph.get_children(hub) == sorted(services)
     assert graph.get_children(linked) == []
@@ -152,3 +152,71 @@ def test_list_org_context_from_the_parent_lists_every_child(org, monkeypatch):
 
     assert sorted(entry["path"] for entry in result["child_repos"]) == sorted(services)
     assert sorted(entry["name"] for entry in result["child_repos"]) == sorted(SERVICES)
+
+
+# ── edge kinds coexist between the same two repos (#360) ──────────────────────
+
+def test_two_kinds_between_the_same_repos_both_survive(org):
+    graph, _hub, services = org
+    a, b = services[0], services[1]
+    graph.link_repos(a, b, "IMPORTS")
+    graph.link_repos(a, b, "CALLS_API")
+
+    forward = [e for e in graph.to_dict()["edges"] if (e["src"], e["dst"]) == (a, b)]
+    assert sorted(e["kind"] for e in forward) == ["CALLS_API", "IMPORTS"]
+    assert sorted(d["kind"] for d in graph.get_dependencies(a, depth=1) if d["repo"] == b) == [
+        "CALLS_API", "IMPORTS",
+    ]
+    assert sorted(d["kind"] for d in graph.get_dependents(b, depth=1) if d["repo"] == a) == [
+        "CALLS_API", "IMPORTS",
+    ]
+
+
+def test_unlink_with_a_kind_removes_only_that_kind(org):
+    graph, _hub, services = org
+    a, b = services[0], services[1]
+    graph.link_repos(a, b, "IMPORTS")
+    graph.link_repos(a, b, "CALLS_API")
+
+    graph.unlink(a, b, kind="IMPORTS")
+
+    assert {d["kind"] for d in graph.G[a][b].values()} == {"CALLS_API"}
+    assert {d["kind"] for d in graph.G[b][a].values()} == {"CALLS_API"}
+
+
+def test_forward_edge_data_keeps_the_endpoint_when_a_child_of_edge_shares_the_pair(org):
+    graph, hub, services = org
+    graph.link(services[0], hub, kind="CALLS_API", endpoint_pattern="/users/{id}")
+
+    assert graph.get_forward_edge_data(services[0], hub)["endpoint_pattern"] == "/users/{id}"
+
+
+def test_graph_written_before_the_fix_keeps_its_edges(tmp_path, monkeypatch, isolated_cognirepo):  # pylint: disable=unused-argument
+    """An org_graph.pkl holding a plain DiGraph (one edge per pair) loads, keeps every edge
+    and its attributes, and accepts a second kind between the same pair."""
+    import data.graph.org_graph as og_module
+
+    a, b = (os.path.realpath(tmp_path / n) for n in ("a", "b"))
+    old = nx.DiGraph()
+    for node in (a, b):
+        old.add_node(node, node_type="REPO", name=os.path.basename(node))
+    old.add_edge(a, b, kind="IMPORTS", direction="forward", auto=False, note="kept")
+    old.add_edge(b, a, kind="IMPORTS", direction="reverse", auto=False)
+    path = tmp_path / "old_org_graph.pkl"
+    path.write_bytes(pickle.dumps(old, protocol=pickle.HIGHEST_PROTOCOL))
+    monkeypatch.setenv("COGNIREPO_ORG_GRAPH", str(path))
+    og_module.invalidate_org_graph()
+    try:
+        graph = og_module.get_org_graph()
+        assert isinstance(graph.G, nx.MultiDiGraph)
+        assert [(d["repo"], d["kind"], d.get("note")) for d in graph.get_dependencies(a)] == [(b, "IMPORTS", "kept")]
+        assert [d["repo"] for d in graph.get_dependents(b)] == [a]
+
+        graph.link_repos(a, b, "CALLS_API")
+        graph.save()
+        og_module.invalidate_org_graph()
+
+        again = og_module.get_org_graph()
+        assert sorted(d["kind"] for d in again.get_dependencies(a)) == ["CALLS_API", "IMPORTS"]
+    finally:
+        og_module.invalidate_org_graph()

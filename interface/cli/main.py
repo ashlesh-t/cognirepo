@@ -1343,8 +1343,8 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         if _children3:
             _calls_api_edges = sum(
                 1 for _c in _children3
-                for _nb in _og3.G.successors(_c)
-                if _og3.G[_c][_nb].get("kind") == "CALLS_API"
+                for _, _nb, _ed in _og3.G.out_edges(_c, data=True)
+                if _ed.get("kind") == "CALLS_API"
             )
             if _calls_api_edges == 0:
                 _warn(
@@ -5768,16 +5768,12 @@ def _main():
             invalidate_org_graph()
             og = get_org_graph()
             a, b = os.path.abspath(args.repo_a), os.path.abspath(args.repo_b)
-            edges = [
-                (u, v) for u, v in ((a, b), (b, a))
-                if og.G.has_edge(u, v) and og.G[u][v].get("kind") != "CHILD_OF"
-                and args.edge_type in (None, og.G[u][v].get("kind"))
-            ]
+            edges = og.find_edges(a, b, kind=args.edge_type)
             if not edges:
                 kind = f" of type {args.edge_type}" if args.edge_type else ""
                 print(f"Error: no edge{kind} between {a} and {b}.", file=sys.stderr)
                 sys.exit(1)
-            og.G.remove_edges_from(edges)
+            og.remove_edges(edges)
             og.save(removed=edges)
             print(f"Unlinked {os.path.basename(a)} and {os.path.basename(b)}")
         elif args.org_command == "rewire":
