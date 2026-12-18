@@ -81,12 +81,24 @@ class OrgGraph:
 
     def __init__(self) -> None:
         self.G: nx.DiGraph = nx.DiGraph()
+        self._stamp: tuple | None = None
         self._load()
 
     # ── persistence ───────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _disk_stamp() -> tuple | None:
+        """Fingerprint of the graph file, so a cached copy can tell when another process changed it."""
+        path = _graph_path()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return (path, None)
+        return (path, st.st_mtime_ns, st.st_size, st.st_ino)
+
     def _load(self) -> None:
         path = _graph_path()
+        self._stamp = self._disk_stamp()  # taken before reading: a newer write is then seen next time
         if not os.path.exists(path):
             self._migrate_from_orgs_json()
             return
@@ -153,7 +165,8 @@ class OrgGraph:
         except Exception as exc:  # pylint: disable=broad-except
             logger.debug("OrgGraph: orgs.json migration skipped: %s", exc)
 
-    def save(self) -> None:
+    def save(self, removed: list[tuple[str, str]] | None = None) -> None:
+        """Persist the graph. ``removed`` edges stay removed despite the merge with disk."""
         import networkx as nx  # pylint: disable=import-outside-toplevel
         path = _graph_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -179,11 +192,13 @@ class OrgGraph:
                         self.G = nx.compose(disk_graph, self.G)
                     except Exception:  # pylint: disable=broad-except
                         pass  # disk state unreadable — our in-memory state wins
+                self.G.remove_edges_from(removed or [])
                 raw = pickle.dumps(self.G, protocol=pickle.HIGHEST_PROTOCOL)
                 if org_key is not None:
                     from core.security.encryption import encrypt_bytes  # pylint: disable=import-outside-toplevel
                     raw = encrypt_bytes(raw, org_key)
                 atomic_write(path, raw)
+                self._stamp = self._disk_stamp()
         except StoreBusy:
             raise   # StoreBusy is an OSError (TimeoutError): without this it was logged and swallowed,
                     # so link_repos() looked successful while the edge was dropped
@@ -473,7 +488,8 @@ _ORG_GRAPH: OrgGraph | None = None
 
 def get_org_graph() -> OrgGraph:
     global _ORG_GRAPH  # pylint: disable=global-statement
-    if _ORG_GRAPH is None:
+    if _ORG_GRAPH is None or _ORG_GRAPH._stamp != OrgGraph._disk_stamp():  # pylint: disable=protected-access
+        # first use, or another process (the CLI, another agent) changed the file since we loaded it
         _ORG_GRAPH = OrgGraph()
     return _ORG_GRAPH
 

@@ -3615,6 +3615,7 @@ def _print_help() -> None:
     _row("setup-env",         "(deprecated) Interactive wizard to set and verify API keys")
     _row("org",               "Manage local repository organizations (cross-repo context)")
     _row("org link-repos",   "Declare dependency edge between two repos in org graph")
+    _row("org unlink-repos", "Remove a dependency edge between two repos")
     _row("org graph",        "Print org-level bidirectional dependency graph")
     _row("list",              "List / inspect / stop running watcher daemons")
     _row("install-hooks",      "Install git hooks (commit/checkout/merge/rebase) for incremental reindex")
@@ -4889,6 +4890,18 @@ def _main():
         help="Edge kind (default: IMPORTS)",
     )
 
+    p_org_unlink_repos = org_sub.add_parser(
+        "unlink-repos",
+        help="Remove a dependency edge between two repos in the org graph",
+    )
+    p_org_unlink_repos.add_argument("repo_a", help="Source repo path")
+    p_org_unlink_repos.add_argument("repo_b", help="Destination repo path")
+    p_org_unlink_repos.add_argument(
+        "--type", dest="edge_type", default=None,
+        choices=["IMPORTS", "CALLS_API", "SHARES_SCHEMA"],
+        help="Only remove this edge kind (default: any)",
+    )
+
     p_org_graph = org_sub.add_parser("graph", help="Print the org dependency graph")
     p_org_graph.add_argument("--json", action="store_true", help="Output as JSON")
 
@@ -5750,6 +5763,23 @@ def _main():
                 f"→ {os.path.basename(os.path.abspath(args.repo_b))} "
                 f"[{args.edge_type}]"
             )
+        elif args.org_command == "unlink-repos":
+            from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            invalidate_org_graph()
+            og = get_org_graph()
+            a, b = os.path.abspath(args.repo_a), os.path.abspath(args.repo_b)
+            edges = [
+                (u, v) for u, v in ((a, b), (b, a))
+                if og.G.has_edge(u, v) and og.G[u][v].get("kind") != "CHILD_OF"
+                and args.edge_type in (None, og.G[u][v].get("kind"))
+            ]
+            if not edges:
+                kind = f" of type {args.edge_type}" if args.edge_type else ""
+                print(f"Error: no edge{kind} between {a} and {b}.", file=sys.stderr)
+                sys.exit(1)
+            og.G.remove_edges_from(edges)
+            og.save(removed=edges)
+            print(f"Unlinked {os.path.basename(a)} and {os.path.basename(b)}")
         elif args.org_command == "rewire":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
             from intelligence.indexer.http_call_scanner import wire_cross_service_edges  # pylint: disable=import-outside-toplevel
