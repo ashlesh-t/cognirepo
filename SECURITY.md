@@ -85,7 +85,7 @@ When `storage.encrypt: true` in `config.json`:
 |---|---|
 | Knowledge graph (`graph/graph.pkl`) and its journal | ✓ |
 | Knowledge graph, opt-in SQLite backend (`graph/graph.sqlite`) | ✗ — `storage.encrypt: true` keeps the encrypted pickle backend instead; `doctor` says so (#186) |
-| Behaviour model (`graph/behaviour.json`) | ✓ |
+| Behaviour model (`graph/behaviour.json`, `graph/behaviour_summary.json`, `graph/behaviour_hook_queue.jsonl`) | ✓ |
 | Org graph (`~/.cognirepo/org_graph.pkl`) | ✓ |
 | Episodic log (`episodic/`) | ✓ |
 | Memory **text** of the local FAISS backend (`memory/semantic_metadata.json` and `vector_db/semantic.gen/gen-*/semantic_metadata.json`, `vector_backend: "faiss"` only; under the default `chroma` backend, memory text is stored in `vector_db/chroma/` and is **not** encrypted) | ✓ |
