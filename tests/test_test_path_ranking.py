@@ -9,7 +9,7 @@ from intelligence.retrieval.ranking import (
     downweight_test_score,
     is_test_path,
     query_mentions_tests,
-    test_path_weight,
+    weight_for_path,
 )
 
 
@@ -35,9 +35,9 @@ def test_query_mentions_tests():
 
 
 def test_weight_only_for_test_paths_on_non_test_queries():
-    assert test_path_weight("tests/test_auth.py", "auth flow") < 1.0
-    assert test_path_weight("tests/test_auth.py", "auth tests") == 1.0
-    assert test_path_weight("src/auth.py", "auth flow") == 1.0
+    assert weight_for_path("tests/test_auth.py", "auth flow") < 1.0
+    assert weight_for_path("tests/test_auth.py", "auth tests") == 1.0
+    assert weight_for_path("src/auth.py", "auth flow") == 1.0
 
 
 def test_implementation_ranks_first_over_its_test():
