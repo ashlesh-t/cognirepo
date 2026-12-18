@@ -32,6 +32,7 @@ worth reporting.
 | `index-repo --no-embed`, whole repo | **~125 MB peak** | Parse + graph only. |
 | `index-repo` / `init` with embeddings, 10k-symbol repo (celery) | **~0.7 GB peak** (was **5.5-5.7 GB** before #98 was fixed: the embedding batch was 256) | Texts are embedded in batches of `embedding.batch_size` (default 16); the batch size, not the model, sets the peak. `scripts/measure_embed_memory.py` measures your own repo. The code also evicts the model before saving the graph and checks the circuit breaker before each batch. |
 | `.cognirepo/` after a full index of this repo | **~7 MB** (`index/` 4.7 MB, `graph/` 2.4 MB) without embeddings | Add `vector_db/` (Chroma) if you store semantic memory and embed. |
+| `graph/behaviour_summary.json`, `graph/behaviour_hook_queue.jsonl` | **small** | Written by the `UserPromptSubmit` hook (#384): the interaction style and framing hint, and the prompts not yet folded into `behaviour.json` (the queue is emptied by the next tracker save). Both are 0600 and follow `storage.encrypt`. |
 | `graph/behaviour.json` | **bounded, a few MB** | Capped since #118: 2,000 queries, 50 sessions × 200 files, 30 co-edit partners per file. It was 77 MB before. |
 
 At most **one watcher per repo** runs, whatever the number of sessions (#138); more than one cognirepo
