@@ -330,8 +330,9 @@ to `.cognirepo/hook.last`; `cognirepo doctor` warns when the last run failed or 
 outdated or a hook is missing — re-run `install-hooks` after upgrading. Files *deleted* by a commit or a
 branch switch are hidden from retrieval at once and purged after `indexing.delete_grace_secs` (default 60).
 
-**3. On demand.** `cognirepo index-repo .` (full) or `cognirepo index-repo --changed-only` (files git
-reports as changed; needs an existing complete index).
+**3. On demand.** `cognirepo index-repo .` (full) or `cognirepo index-repo --changed-only` (uncommitted
+changes **plus** the files of commits made since the commit recorded by the last successful index — so it also
+works right after `git commit`, when the working tree is clean; needs an existing complete index).
 
 ---
 

@@ -29,13 +29,22 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _run_cli(monkeypatch, *argv):
     from interface.cli import main as cli
+    old_cognirepo_dir = os.environ.get("COGNIREPO_DIR")
     monkeypatch.setattr(sys, "argv", ["cognirepo", *argv])
-    cli._main()
+    try:
+        cli._main()
+    finally:
+        # _enter_index_target absolutises COGNIREPO_DIR when given a non-cwd path;
+        # restore it so subprocess-based tests later in this worker don't inherit this temp store.
+        if old_cognirepo_dir is None:
+            os.environ.pop("COGNIREPO_DIR", None)
+        else:
+            os.environ["COGNIREPO_DIR"] = old_cognirepo_dir
 
 
-def _git(*args):
+def _git(*args, cwd=None):
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, cwd=cwd)
 
 
 @pytest.fixture()
@@ -63,7 +72,7 @@ def indexed_repo(isolated_cognirepo, tmp_path, no_model):
     return tmp_path
 
 
-def _fresh_process_lookup(tmp_path, name: str) -> list:
+def _fresh_process_lookup(tmp_path, name: str, *, store=None, cwd=None) -> list:
     """lookup_symbol against what is on disk, from a separate interpreter."""
     code = (
         "import json, sys\n"
@@ -72,9 +81,9 @@ def _fresh_process_lookup(tmp_path, name: str) -> list:
         "idx = ASTIndexer(graph=KnowledgeGraph()); idx.load()\n"
         f"print(json.dumps(idx.lookup_symbol({name!r})))\n"
     )
-    env = {**os.environ, "COGNIREPO_DIR": str(tmp_path / ".cognirepo"),
+    env = {**os.environ, "COGNIREPO_DIR": str(store or (tmp_path / ".cognirepo")),
            "PYTHONPATH": _REPO_ROOT}
-    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+    out = subprocess.run([sys.executable, "-c", code], cwd=cwd or tmp_path, env=env,
                          check=True, capture_output=True, text=True).stdout
     return json.loads(out.strip().splitlines()[-1])
 
@@ -215,6 +224,237 @@ class TestChangedOnly:
         _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
         out = capsys.readouterr().out
         assert "Re-indexed 1 changed file(s): fresh.py" in out
+
+    def test_commit_after_last_index_is_picked_up(self, indexed_repo, monkeypatch):
+        """COG-156: right after `git commit` the working tree is clean — the committed file must
+        still be indexed, diffed against the commit the index was last built from."""
+        self._git_repo(indexed_repo)
+        baseline = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=indexed_repo, text=True,
+        ).strip()
+        manifest_path = indexed_repo / ".cognirepo" / "index" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["git_commit"] = baseline
+        manifest_path.write_text(json.dumps(manifest))
+        from interface.cli.main import _write_last_indexed_sha
+        _write_last_indexed_sha(str(indexed_repo))
+
+        (indexed_repo / "n.py").write_text("def new_fn():\n    return 1\n")
+        _git("add", "n.py")
+        _git("commit", "-qm", "add n.py")
+        assert subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], text=True).strip() == ""
+
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(indexed_repo, "new_fn")
+        assert [loc["file"] for loc in locs] == ["n.py"]
+
+    def test_clean_tree_without_recorded_commit_uses_last_commit(self, indexed_repo, monkeypatch):
+        """Fallback for a store with no usable recorded commit: `HEAD~1..HEAD`."""
+        self._git_repo(indexed_repo)
+        (indexed_repo / "n.py").write_text("def from_head():\n    return 1\n")
+        _git("add", "n.py")
+        _git("commit", "-qm", "add n.py")
+        assert subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], text=True).strip() == ""
+
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(indexed_repo, "from_head")
+        assert [loc["file"] for loc in locs] == ["n.py"]
+
+    def _record_index_commit(self, repo):
+        """Pin both index records (last_indexed.json and manifest.json) to current HEAD."""
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+        ).strip()
+        manifest_path = repo / ".cognirepo" / "index" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["git_commit"] = head
+        manifest_path.write_text(json.dumps(manifest))
+        from interface.cli.main import _write_last_indexed_sha
+        _write_last_indexed_sha(str(repo))
+        return head
+
+    def test_clean_tree_at_recorded_commit_is_noop(self, indexed_repo, monkeypatch, capsys):
+        """COG-156: an index already at HEAD must make a clean run a no-op, not re-index HEAD~1."""
+        self._git_repo(indexed_repo)
+        self._record_index_commit(indexed_repo)
+        (indexed_repo / "n.py").write_text("def once():\n    return 1\n")
+        _git("add", "n.py")
+        _git("commit", "-qm", "add n.py")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert "Re-indexed 1 changed file(s): n.py" in capsys.readouterr().out
+
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        out = capsys.readouterr().out
+        assert "No changed files detected." in out
+        assert "Re-indexed" not in out
+
+    def test_root_commit_fallback_indexes_root_commit_files(self, indexed_repo, monkeypatch):
+        """Fallback for a store with no usable recorded commit when HEAD is the root commit."""
+        subprocess.run(["git", "init", "-q"], cwd=indexed_repo, check=True)
+        (indexed_repo / "rootonly.py").write_text("def from_root():\n    return 1\n")
+        _git("add", "a.py", "b.py", "rootonly.py")
+        _git("commit", "-qm", "root")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(indexed_repo, "from_root")
+        assert [loc["file"] for loc in locs] == ["rootonly.py"]
+
+    def test_multiple_commits_since_last_index_are_indexed(self, indexed_repo, monkeypatch):
+        """Every commit since the recorded base is included, not only the latest one."""
+        self._git_repo(indexed_repo)
+        self._record_index_commit(indexed_repo)
+        (indexed_repo / "one.py").write_text("def from_one():\n    return 1\n")
+        _git("add", "one.py")
+        _git("commit", "-qm", "one")
+        (indexed_repo / "two.py").write_text("def from_two():\n    return 2\n")
+        _git("add", "two.py")
+        _git("commit", "-qm", "two")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "from_one")] == ["one.py"]
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "from_two")] == ["two.py"]
+
+    def test_committed_deletion_is_tombstoned(self, indexed_repo, monkeypatch):
+        """A file deleted by a commit since the last index is hidden from lookup."""
+        self._git_repo(indexed_repo)
+        self._record_index_commit(indexed_repo)
+        _git("rm", "-q", "a.py")
+        _git("commit", "-qm", "remove a.py")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert _fresh_process_lookup(indexed_repo, "existing") == []
+
+    def test_committed_rename_tombstones_old_path(self, indexed_repo, monkeypatch):
+        """Both sides of a rename are listed: the new path is indexed, the old one hidden."""
+        self._git_repo(indexed_repo)
+        self._record_index_commit(indexed_repo)
+        _git("mv", "a.py", "renamed.py")
+        _git("commit", "-qm", "rename a.py")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(indexed_repo, "existing")
+        assert [loc["file"] for loc in locs] == ["renamed.py"]
+
+    def test_failed_committed_file_is_retried_after_new_commit(self, indexed_repo, monkeypatch):
+        """A partial failure must not advance the successful-index base and skip the failed file."""
+        self._git_repo(indexed_repo)
+        baseline = self._record_index_commit(indexed_repo)
+        (indexed_repo / "bad.py").write_text("def retry_me():\n    return 1\n")
+        _git("add", "bad.py")
+        _git("commit", "-qm", "add bad.py")
+        bad_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=indexed_repo, text=True,
+        ).strip()
+
+        from intelligence.indexer.ast_indexer import ASTIndexer
+        original = ASTIndexer.index_file
+
+        def flaky(self, rel, *args, **kwargs):
+            if rel == "bad.py":
+                raise RuntimeError("transient parse failure")
+            return original(self, rel, *args, **kwargs)
+
+        monkeypatch.setattr(ASTIndexer, "index_file", flaky)
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert exc.value.code == 1
+        # The manifest is stamped even by the failed save; last_indexed.json must not move.
+        manifest = json.loads(
+            (indexed_repo / ".cognirepo" / "index" / "manifest.json").read_text()
+        )
+        assert manifest["git_commit"] == bad_commit
+        last = json.loads(
+            (indexed_repo / ".cognirepo" / "index" / "last_indexed.json").read_text()
+        )
+        assert last["commit_sha"] == baseline
+
+        monkeypatch.setattr(ASTIndexer, "index_file", original)
+        (indexed_repo / "later.py").write_text("def later_fn():\n    return 2\n")
+        _git("add", "later.py")
+        _git("commit", "-qm", "add later.py")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "retry_me")] == ["bad.py"]
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "later_fn")] == ["later.py"]
+
+    def test_rebased_recorded_commit_falls_back_to_last_commit(self, indexed_repo, monkeypatch):
+        """A recorded commit that resolves but is not an ancestor of HEAD is ignored."""
+        self._git_repo(indexed_repo)
+        _git("checkout", "-qb", "side")
+        (indexed_repo / "side.py").write_text("def side_fn():\n    return 1\n")
+        _git("add", "side.py")
+        _git("commit", "-qm", "side")
+        side_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=indexed_repo, text=True,
+        ).strip()
+        _git("checkout", "-q", "-")
+        last_path = indexed_repo / ".cognirepo" / "index" / "last_indexed.json"
+        last_path.write_text(json.dumps({"commit_sha": side_sha, "indexed_at": "x"}))
+        (indexed_repo / "n.py").write_text("def after_side():\n    return 2\n")
+        _git("add", "n.py")
+        _git("commit", "-qm", "after side")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "after_side")] == ["n.py"]
+
+    def test_dirty_worktree_plus_commits_indexes_both(self, indexed_repo, monkeypatch):
+        """Uncommitted source edits are still indexed alongside commits since the base."""
+        self._git_repo(indexed_repo)
+        self._record_index_commit(indexed_repo)
+        (indexed_repo / "c.py").write_text("def committed_fn():\n    return 1\n")
+        _git("add", "c.py")
+        _git("commit", "-qm", "add c.py")
+        (indexed_repo / "a.py").write_text("def dirty_fn():\n    return 2\n")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "committed_fn")] == ["c.py"]
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "dirty_fn")] == ["a.py"]
+
+    def test_non_source_untracked_file_does_not_suppress_commit_fallback(
+            self, indexed_repo, monkeypatch):
+        """An untracked README must not count as dirty worktree and block HEAD~1..HEAD."""
+        self._git_repo(indexed_repo)
+        (indexed_repo / "n.py").write_text("def from_head():\n    return 1\n")
+        _git("add", "n.py")
+        _git("commit", "-qm", "add n.py")
+        (indexed_repo / "NOTES.txt").write_text("untracked notes\n")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+        assert [loc["file"] for loc in _fresh_process_lookup(indexed_repo, "from_head")] == ["n.py"]
+
+    def test_changed_only_from_subdirectory_resolves_paths(
+            self, isolated_cognirepo, tmp_path, no_model, monkeypatch):
+        """`index-repo sub --changed-only` must not mix git-root paths with subdir cwd."""
+        import shutil
+
+        from core.config.paths import set_cognirepo_dir
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+
+        repo = tmp_path
+        sub = repo / "sub"
+        sub.mkdir()
+        (sub / "a.py").write_text("def old_sub():\n    return 1\n")
+        _git("init", "-q", cwd=repo)
+        _git("add", "sub/a.py", cwd=repo)
+        _git("commit", "-qm", "init", cwd=repo)
+
+        sub_store = sub / ".cognirepo"
+        sub_store.mkdir(parents=True, exist_ok=True)
+        shutil.copy(str(tmp_path / ".cognirepo" / "config.json"), str(sub_store / "config.json"))
+        set_cognirepo_dir(str(sub_store))
+        (sub_store / "index").mkdir(parents=True, exist_ok=True)
+        monkeypatch.chdir(sub)
+        kg = KnowledgeGraph()
+        indexer = ASTIndexer(graph=kg)
+        indexer.index_repo(str(sub), embed=False)
+        indexer.save()
+        kg.save()
+        from interface.cli.main import _write_last_indexed_sha
+        _write_last_indexed_sha(str(sub))
+
+        (sub / "a.py").write_text("def changed_sub():\n    return 2\n")
+        (sub / "n.py").write_text("def new_sub():\n    return 3\n")
+        _git("add", "sub/a.py", "sub/n.py", cwd=repo)
+        _git("commit", "-qm", "update sub", cwd=repo)
+
+        monkeypatch.chdir(repo)
+        _run_cli(monkeypatch, "index-repo", "sub", "--changed-only", "--no-embed")
+        locs = _fresh_process_lookup(sub, "new_sub", store=sub_store, cwd=sub)
+        assert [loc["file"] for loc in locs] == ["n.py"]
+        assert _fresh_process_lookup(sub, "old_sub", store=sub_store, cwd=sub) == []
 
     def test_no_git_fails_honestly(self, isolated_cognirepo, tmp_path, monkeypatch, capsys):
         """COGNIREPO-155: no fake 'fallback', non-zero exit, no last-indexed sha, lock removed."""
