@@ -31,6 +31,8 @@ STORE_COVERAGE: dict[str, tuple[str, str]] = {
     "graph/graph.pkl":               (ENCRYPTED, "knowledge graph"),
     "graph/graph.journal":           (ENCRYPTED, "graph write-ahead journal"),
     "graph/behaviour.json":          (ENCRYPTED, "behaviour model"),
+    "graph/behaviour_summary.json":  (ENCRYPTED, "behaviour summary read by the prompt hook (#384)"),
+    "graph/behaviour_hook_queue.jsonl": (ENCRYPTED, "prompts queued by the prompt hook until the next behaviour save (#384); one `ENC:` line each"),
     "memory/episodic.json":          (ENCRYPTED, "episodic log"),
     "episodic/episodic.json":        (ENCRYPTED, "episodic log"),
     "memory/semantic_metadata.json": (ENCRYPTED, "memory text (local FAISS backend only — default Chroma backend stores plaintext in vector_db/chroma)"),

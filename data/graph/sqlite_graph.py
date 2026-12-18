@@ -975,6 +975,21 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         path = self._search(src, dst, False)
         return sys.maxsize if path is None else len(path) - 1
 
+    def _builtin_concept_nodes(self, ids: Iterable[str]) -> set[str]:
+        """Return candidate ids that are builtin CONCEPT nodes to skip in subgraphs."""
+        candidates = [n for n in dict.fromkeys(ids) if n.split("::")[-1] in PYTHON_BUILTINS]
+        if not candidates:
+            return set()
+        step = max(1, _CHUNK - 1)
+        skipped: set[str] = set()
+        for i in range(0, len(candidates), step):
+            chunk = candidates[i:i + step]
+            for (node,) in self._all(
+                    f"SELECT id FROM nodes WHERE type = ? AND id IN ({','.join('?' * len(chunk))})",  # nosec B608
+                    (NodeType.CONCEPT, *chunk)):
+                skipped.add(node)
+        return skipped
+
     def subgraph_around(self, node_id: str, radius: int = 2, max_nodes: int = 200,
                         max_edges: int = 500, hub_degree_limit: int = 500) -> dict:
         """Bounded neighbourhood with the same deterministic order as the networkx
@@ -997,6 +1012,7 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
             hub_degree_limit=hub_degree_limit,
             adjacency=_adjacency,
             degrees=self._degrees_many,
+            skip_nodes=self._builtin_concept_nodes,
         )
         rank = {n: i for i, n in enumerate(ordered)}
 
@@ -1005,8 +1021,6 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
         for node in ordered:
             data = attrs.get(node)
             if data is None:
-                continue
-            if data.get("type") == "CONCEPT" and node.split("::")[-1] in PYTHON_BUILTINS:
                 continue
             data["node_id"] = node
             nodes.append(data)

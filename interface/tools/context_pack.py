@@ -32,6 +32,7 @@ from typing import Optional
 from core.config.atomic import atomic_json_dump
 from core.config.lock import store_lock
 from intelligence.retrieval.hybrid import hybrid_retrieve, episodic_bm25_filter, is_index_cold, MAX_QUERY_LEN
+from intelligence.retrieval.abbreviations import expand_abbreviations
 from intelligence.retrieval.query_enhancer import enhance_query
 
 _logger = logging.getLogger(__name__)
@@ -388,6 +389,10 @@ def context_pack(
         retrieval_query = _enhanced.text
     except Exception:  # pylint: disable=broad-except
         retrieval_query = query
+    # Expand common abbreviations (ctx, tmpl, cfg, ...) so "tmpl rendering" also
+    # finds render_template (#504). The original words stay in the query.
+    retrieval_query = expand_abbreviations(retrieval_query)
+    _abbrev_expanded = retrieval_query != (_enhanced.text if _enhanced else query)
 
     # ── 1. hybrid retrieval (semantic + AST) — two-bucket architecture ──────
     _retrieval_mode = "hybrid"
@@ -414,7 +419,7 @@ def context_pack(
             bool(code_hits)
             and not doc_intent
             and max((c.get("vector_score", 0.0) for c in code_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
-            and not _query_overlaps_hits(query, code_hits)
+            and not _query_overlaps_hits(expand_abbreviations(query), code_hits)
         )
         if _gibberish:
             result = {
@@ -623,6 +628,11 @@ def context_pack(
     if _enhanced and _enhanced.was_enhanced:
         result["enhanced_query"] = _enhanced.text
         result["enhancement_method"] = _enhanced.method
+    if _abbrev_expanded:
+        result["enhanced_query"] = retrieval_query
+        result["enhancement_method"] = "ABBREVIATION"
+        if _enhanced and _enhanced.was_enhanced:
+            result["enhancement_method"] = f"{_enhanced.method}+ABBREVIATION"
     if include_symbols and _cold_index and not sections:
         result["status"] = "index_empty"
         result["suggestion"] = "run `cognirepo index-repo .` first"
