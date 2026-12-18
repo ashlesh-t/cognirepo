@@ -926,11 +926,11 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
 
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="retrieve_memory")
-    except Exception:  # pylint: disable=broad-except
-        pass
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="retrieve_memory", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     return results
 
 
@@ -1846,12 +1846,12 @@ def episodic_search(
     """
     with _repo_ctx(repo_path):
         result = search_episodes(query, limit, include_archived)
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="episodic_search", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     _behaviour_record_query(query, result)
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="episodic_search")
-    except Exception:  # pylint: disable=broad-except
-        pass
     return result
 
 
@@ -1988,11 +1988,11 @@ def search_docs(query: str, top_k: int = 5, repo_path: str | None = None) -> dic
         result = _traced("search_docs", _search_docs, query=query)
         if isinstance(result, list):
             result = result[:top_k]
-    try:
-        from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
-        save_query_context(query, tool="search_docs")
-    except Exception:  # pylint: disable=broad-except
-        pass
+        try:
+            from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
+            save_query_context(query, tool="search_docs", repo_root=repo_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
     if isinstance(result, dict):
         return result
     out: dict = {"results": result, "count": len(result)}
@@ -2116,12 +2116,20 @@ def get_session_history(limit: int = 10, repo_path: str | None = None) -> list:
     return results
 
 
+def _target_repo_path(repo_path: str | None) -> str:
+    """Return the resolved target repository root, defaulting to CWD."""
+    return os.path.abspath(repo_path) if repo_path else os.getcwd()
+
+
 @mcp.tool()
 def get_agent_bootstrap(repo_path: str | None = None) -> dict:
     """
     One-call session bootstrap for agents: repo, architecture summary, hot symbols, last focus, user framing, mood, error patterns, index health and recent timeline. Replaces get_session_brief, get_last_context, get_user_profile and get_error_patterns. Call ONCE at session start; use those tools only for full detail.
     repo_path: optional absolute path.
     """
+    target_root = _target_repo_path(repo_path)
+    default_repo_name = os.path.basename(target_root)
+
     with _repo_ctx(repo_path):
         # ── index health ──────────────────────────────────────────────────────
         try:
@@ -2170,9 +2178,9 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
             from core.config.paths import get_path as _gp2  # pylint: disable=import-outside-toplevel
             cfg_path = _gp2("config.json")
             with open(cfg_path, encoding="utf-8") as _f:
-                repo_name = json.load(_f).get("project_name", os.path.basename(os.getcwd()))
+                repo_name = json.load(_f).get("project_name") or default_repo_name
         except Exception:  # pylint: disable=broad-except
-            repo_name = os.path.basename(os.getcwd())
+            repo_name = default_repo_name
 
         # ── hot symbols from behaviour tracker ────────────────────────────────
         hot_symbols: list[str] = []
@@ -2255,29 +2263,29 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
         except Exception:  # pylint: disable=broad-except
             pass
 
-    # ── child services (orchestrator repos only) ──────────────────────────────
-    child_services: list[dict] = []
-    try:
-        from data.graph.org_graph import get_org_graph as _gog  # pylint: disable=import-outside-toplevel
-        _og = _gog()
-        _children = _og.get_children(os.path.abspath("."))
-        for _cp in _children:
-            _nd = _og.G.nodes.get(_cp, {})
-            _entry: dict = {"name": os.path.basename(_cp), "path": _cp}
-            for _k in ("service_type", "port", "api_base_url"):
-                if _k in _nd:
-                    _entry[_k] = _nd[_k]
-            # Check if this child has been indexed
-            try:
-                from core.config.paths import get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
-                _entry["indexed"] = os.path.exists(
-                    os.path.join(_gcdr(_cp), "index", "ast_index.json")
-                )
-            except Exception:  # pylint: disable=broad-except
-                pass
-            child_services.append(_entry)
-    except Exception:  # pylint: disable=broad-except
-        pass
+        # ── child services (orchestrator repos only) ──────────────────────────
+        child_services: list[dict] = []
+        try:
+            from data.graph.org_graph import get_org_graph as _gog  # pylint: disable=import-outside-toplevel
+            _og = _gog()
+            _children = _og.get_children(os.path.realpath(target_root))
+            for _cp in _children:
+                _nd = _og.G.nodes.get(_cp, {})
+                _entry: dict = {"name": os.path.basename(_cp), "path": _cp}
+                for _k in ("service_type", "port", "api_base_url"):
+                    if _k in _nd:
+                        _entry[_k] = _nd[_k]
+                # Check if this child has been indexed
+                try:
+                    from core.config.paths import get_cognirepo_dir_for_repo as _gcdr  # pylint: disable=import-outside-toplevel
+                    _entry["indexed"] = os.path.exists(
+                        os.path.join(_gcdr(_cp), "index", "ast_index.json")
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    pass
+                child_services.append(_entry)
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     result: dict = {
         "repo": repo_name,
@@ -2304,6 +2312,7 @@ def get_last_context(repo_path: str | None = None) -> dict:
     """
     Last context_pack snapshot, to resume the previous agent's work. Call at session start.
     """
+    default_repo_name = os.path.basename(_target_repo_path(repo_path))
     with _repo_ctx(repo_path):
         try:
             from core.config.paths import get_path as _gp  # pylint: disable=import-outside-toplevel
@@ -2312,7 +2321,7 @@ def get_last_context(repo_path: str | None = None) -> dict:
                 return {"status": "no_context", "reason": "repo not initialized"}
             with open(config_path, encoding="utf-8") as f:
                 cfg = json.load(f)
-            repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+            repo_name = cfg.get("project_name") or default_repo_name
             ctx_path = os.path.join(
                 os.path.expanduser("~"), ".cognirepo", repo_name, "last_context.json"
             )
