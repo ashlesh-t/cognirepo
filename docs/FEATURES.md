@@ -388,3 +388,5 @@ cognirepo org link-repos /path/to/api /path/to/auth --type SHARES_SCHEMA
 | `SHARES_SCHEMA` | ❌ No | Must call `link_repos()` manually |
 | `CHILD_OF` | ✅ Yes | Set via `cognirepo init --parent-repo` |
 | `DISCOVERED` | ✅ Yes | Added by AI agents dynamically via `link_repos()` |
+
+Edges of different kinds between the same two repos coexist (for example `CHILD_OF` and `CALLS_API`, or `IMPORTS` and `CALLS_API`): `org graph --json`, `org_dependencies` and `get_dependencies()` list one entry per kind, and `org unlink-repos --type` removes only that kind. The org graph is a NetworkX `MultiDiGraph` whose edge key is `<kind>:<direction>`. An `org_graph.pkl` written by an earlier version (one edge per pair) is converted when it loads and is rewritten in the new form on the next save.

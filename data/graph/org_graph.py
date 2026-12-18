@@ -7,16 +7,20 @@
 """
 graph/org_graph.py — Bidirectional inter-repo dependency graph.
 
-Stores a global NetworkX DiGraph linking repos within an organization.
-Each repo is a node; edges represent dependency relationships.
+Stores a global NetworkX MultiDiGraph linking repos within an organization.
+Each repo is a node; edges represent dependency relationships keyed by
+``"<kind>:<direction>"`` so distinct edge kinds (e.g. CHILD_OF and CALLS_API)
+between the same pair of repos coexist without overwriting one another.
 
 Persisted at: ~/.cognirepo/org_graph.pkl
 
 Edge types:
-  IMPORTS    — A's manifest (pyproject.toml, package.json, go.mod, etc.)
-               lists B as a dependency
-  CALLS_API  — A contains HTTP client calls to B's known service URL patterns
+  IMPORTS       — A's manifest (pyproject.toml, package.json, go.mod, etc.)
+                  lists B as a dependency
+  CALLS_API     — A contains HTTP client calls to B's known service URL patterns
   SHARES_SCHEMA — A and B both import from the same shared models/proto repo
+  CHILD_OF      — A is a child service registered under parent repo B
+  DISCOVERED    — relationship discovered dynamically
 
 Both directions are stored explicitly (A→B and B→A with direction attr)
 so get_dependents() is O(degree) rather than requiring a full graph reversal.
@@ -71,16 +75,37 @@ def _graph_path() -> str:
     return os.environ.get("COGNIREPO_ORG_GRAPH", _ORG_GRAPH_FILE)
 
 
+def _edge_key(kind: str, direction: str) -> str:
+    """Stable MultiDiGraph edge key so distinct kinds/directions coexist per repo pair."""
+    return f"{kind}:{direction}"
+
+
+def _upgrade_to_multidigraph(graph: nx.DiGraph | nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """Convert legacy pickled nx.DiGraph instances to nx.MultiDiGraph in memory."""
+    if isinstance(graph, nx.MultiDiGraph):
+        return graph
+    mg = nx.MultiDiGraph()
+    mg.graph.update(getattr(graph, "graph", {}))
+    for n, d in graph.nodes(data=True):
+        mg.add_node(n, **d)
+    for u, v, d in graph.edges(data=True):
+        kind = str(d.get("kind", "DISCOVERED"))
+        direction = str(d.get("direction", "forward"))
+        mg.add_edge(u, v, key=_edge_key(kind, direction), **d)
+    return mg
+
+
 class OrgGraph:
     """
     Bidirectional inter-repo dependency graph for an organization.
 
     Nodes: absolute repo paths (str)
-    Edges: (src, dst, {"kind": EdgeKind, "direction": "forward"|"reverse", "auto": bool})
+    Edges: (src, dst, key="<kind>:<direction>",
+            {"kind": EdgeKind, "direction": "forward"|"reverse", "auto": bool})
     """
 
     def __init__(self) -> None:
-        self.G: nx.DiGraph = nx.DiGraph()
+        self.G: nx.MultiDiGraph = nx.MultiDiGraph()
         self._stamp: tuple | None = None
         self._load()
 
@@ -111,23 +136,23 @@ class OrgGraph:
             if encrypt and project_id:
                 from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
                 raw = decrypt_bytes(raw, get_or_create_key(project_id))
-            self.G = pickle.loads(raw)  # nosec B301
+            self.G = _upgrade_to_multidigraph(pickle.loads(raw))  # nosec B301
         except StoreBusy:
             # NOT "start fresh": an empty in-memory graph would answer every org query with
             # "no repos" and no error. Let the caller see the retryable busy condition.
             raise
         except FileNotFoundError:
             logger.debug("OrgGraph: no graph file at %s — starting fresh", path)
-            self.G = nx.DiGraph()
+            self.G = nx.MultiDiGraph()
         except (EOFError, pickle.UnpicklingError):
             logger.debug("OrgGraph: graph file empty or corrupt at %s — starting fresh", path)
-            self.G = nx.DiGraph()
+            self.G = nx.MultiDiGraph()
         except Exception as exc:  # pylint: disable=broad-except
             # Recoverable — always start fresh. Logged at DEBUG because the graph
             # rebuilds itself on the next save; a WARNING here is misleading noise.
             msg = str(exc) or type(exc).__name__
             logger.debug("OrgGraph: failed to load %s (%s) — starting fresh", path, msg)
-            self.G = nx.DiGraph()
+            self.G = nx.MultiDiGraph()
             # Remove the corrupt file so it doesn't trigger this on every startup.
             try:
                 os.remove(path)
@@ -165,8 +190,9 @@ class OrgGraph:
         except Exception as exc:  # pylint: disable=broad-except
             logger.debug("OrgGraph: orgs.json migration skipped: %s", exc)
 
-    def save(self, removed: list[tuple[str, str]] | None = None) -> None:
-        """Persist the graph. ``removed`` edges stay removed despite the merge with disk."""
+    def save(self, removed: list[tuple[str, str, str]] | None = None) -> None:
+        """Persist the graph. ``removed`` edges, ``(src, dst, key)`` triples as returned by
+        ``find_edges()``, stay removed despite the merge with the on-disk graph."""
         import networkx as nx  # pylint: disable=import-outside-toplevel
         path = _graph_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -188,7 +214,9 @@ class OrgGraph:
                         if org_key is not None:
                             from core.security.encryption import decrypt_bytes  # pylint: disable=import-outside-toplevel
                             raw_disk = decrypt_bytes(raw_disk, org_key)
-                        disk_graph = pickle.loads(raw_disk)  # nosec B301 — local file we wrote; optionally decrypted above
+                        disk_graph = _upgrade_to_multidigraph(
+                            pickle.loads(raw_disk)  # nosec B301 — local file we wrote; optionally decrypted above
+                        )
                         self.G = nx.compose(disk_graph, self.G)
                     except Exception:  # pylint: disable=broad-except
                         pass  # disk state unreadable — our in-memory state wins
@@ -229,8 +257,22 @@ class OrgGraph:
             # Ensure parent node exists
             if not self.G.has_node(abs_parent):
                 self.G.add_node(abs_parent, node_type="REPO", name=os.path.basename(abs_parent))
-            self.G.add_edge(abs_path, abs_parent, kind="CHILD_OF", direction="forward", auto=False)
-            self.G.add_edge(abs_parent, abs_path, kind="CHILD_OF", direction="reverse", auto=False)
+            self.G.add_edge(
+                abs_path,
+                abs_parent,
+                key=_edge_key("CHILD_OF", "forward"),
+                kind="CHILD_OF",
+                direction="forward",
+                auto=False,
+            )
+            self.G.add_edge(
+                abs_parent,
+                abs_path,
+                key=_edge_key("CHILD_OF", "reverse"),
+                kind="CHILD_OF",
+                direction="reverse",
+                auto=False,
+            )
 
     def remove_repo(self, path: str) -> None:
         abs_path = os.path.abspath(path)
@@ -269,17 +311,58 @@ class OrgGraph:
         self.add_repo(abs_src)
         self.add_repo(abs_dst)
         fwd_attrs = {"kind": kind, "direction": "forward", "auto": auto, **extra_attrs}
-        self.G.add_edge(abs_src, abs_dst, **fwd_attrs)
+        self.G.add_edge(abs_src, abs_dst, key=_edge_key(kind, "forward"), **fwd_attrs)
         if bidirectional:
-            self.G.add_edge(abs_dst, abs_src, kind=kind, direction="reverse", auto=auto)
+            self.G.add_edge(
+                abs_dst,
+                abs_src,
+                key=_edge_key(kind, "reverse"),
+                kind=kind,
+                direction="reverse",
+                auto=auto,
+            )
 
     def unlink(self, src: str, dst: str, kind: EdgeKind | None = None) -> None:
         abs_src = os.path.abspath(src)
         abs_dst = os.path.abspath(dst)
         for u, v in [(abs_src, abs_dst), (abs_dst, abs_src)]:
-            if self.G.has_edge(u, v):
-                if kind is None or self.G[u][v].get("kind") == kind:
-                    self.G.remove_edge(u, v)
+            edge_dict = self.G.get_edge_data(u, v)
+            if not edge_dict:
+                continue
+            keys_to_remove = [
+                k for k, d in edge_dict.items()
+                if kind is None or d.get("kind") == kind
+            ]
+            for k in keys_to_remove:
+                self.G.remove_edge(u, v, key=k)
+
+    def find_edges(
+        self,
+        a: str,
+        b: str,
+        kind: str | None = None,
+        *,
+        exclude_kinds: frozenset[str] = frozenset({"CHILD_OF"}),
+    ) -> list[tuple[str, str, str]]:
+        """``(src, dst, key)`` of every edge between *a* and *b*, in either direction.
+
+        *kind* keeps only that edge kind. ``CHILD_OF`` links are left out by default: they
+        record where a service was registered, not a dependency, so ``unlink-repos`` must not
+        touch them.
+        """
+        abs_a, abs_b = os.path.abspath(a), os.path.abspath(b)
+        found: list[tuple[str, str, str]] = []
+        for u, v in ((abs_a, abs_b), (abs_b, abs_a)):
+            for key, data in (self.G.get_edge_data(u, v) or {}).items():
+                edge_kind = data.get("kind")
+                if edge_kind in exclude_kinds or (kind is not None and edge_kind != kind):
+                    continue
+                found.append((u, v, key))
+        return found
+
+    def remove_edges(self, edges: list[tuple[str, str, str]]) -> None:
+        """Remove edges returned by ``find_edges()``; pass the same list to ``save(removed=...)``."""
+        self.G.remove_edges_from(edges)
 
     # ── traversal ─────────────────────────────────────────────────────────────
 
@@ -309,13 +392,13 @@ class OrgGraph:
             node, dist = queue.popleft()
             if dist >= max_depth:
                 continue
-            for neighbor in self.G.successors(node):
-                edge_data = self.G[node][neighbor]
+            newly_reached: list[str] = []
+            seen_newly_reached: set[str] = set()
+            for _, neighbor, edge_data in self.G.out_edges(node, data=True):
                 if edge_data.get("direction") != direction:
                     continue
                 if neighbor in visited:
                     continue
-                visited.add(neighbor)
                 entry = {
                     "repo": neighbor,
                     "name": os.path.basename(neighbor),
@@ -330,6 +413,11 @@ class OrgGraph:
                     if _k in edge_data:
                         entry[_k] = edge_data[_k]
                 results.append(entry)
+                if neighbor not in seen_newly_reached:
+                    seen_newly_reached.add(neighbor)
+                    newly_reached.append(neighbor)
+            visited.update(newly_reached)
+            for neighbor in newly_reached:
                 queue.append((neighbor, dist + 1))
         return results
 
@@ -344,25 +432,45 @@ class OrgGraph:
     ) -> None:
         """
         Record an inter-repo dependency edge. kind must be one of:
-        IMPORTS, CALLS_API, SHARES_SCHEMA, DISCOVERED.
+        IMPORTS, CALLS_API, SHARES_SCHEMA, CHILD_OF, DISCOVERED.
         Prefer this over link() for agent-driven edge creation.
         """
         edge_kind = kind if kind in _VALID_EDGE_KINDS else "DISCOVERED"
-        self.link(src, dst, kind=edge_kind, bidirectional=bidirectional, auto=auto)  # type: ignore[arg-type]
-        if note:
-            abs_src = os.path.abspath(src)
-            abs_dst = os.path.abspath(dst)
-            if self.G.has_edge(abs_src, abs_dst):
-                self.G[abs_src][abs_dst]["note"] = note
+        extra = {"note": note} if note else {}
+        self.link(src, dst, kind=edge_kind, bidirectional=bidirectional, auto=auto, **extra)  # type: ignore[arg-type]
+
+    def get_forward_edge_data(
+        self,
+        src: str,
+        dst: str,
+        *,
+        exclude_kinds: frozenset[str] = frozenset({"CHILD_OF", "DISCOVERED"}),
+    ) -> dict:
+        """Return the best matching forward edge metadata between *src* and *dst*."""
+        edge_dict = self.G.get_edge_data(os.path.abspath(src), os.path.abspath(dst))
+        if not edge_dict:
+            return {}
+        forward = [
+            d for d in edge_dict.values()
+            if d.get("direction") == "forward" and d.get("kind") not in exclude_kinds
+        ]
+        if not forward:
+            forward = [d for d in edge_dict.values() if d.get("direction") == "forward"]
+        if not forward:
+            forward = list(edge_dict.values())
+        for d in forward:
+            if d.get("endpoint_pattern") or d.get("kind") == "CALLS_API":
+                return dict(d)
+        return dict(forward[0])
 
     def get_children(self, repo_path: str) -> list[str]:
         """Return direct children (repos registered with parent=repo_path), sorted.
 
         Two records name a child, and either is enough:
 
-        - the child node's ``parent`` attribute, set by add_repo(). The graph
-          holds one edge per direction, so link_repos(service, parent, ...) of
-          another kind overwrites the CHILD_OF pair; the attribute survives it.
+        - the child node's ``parent`` attribute, set by add_repo(). Graphs saved
+          before #360 held one edge per direction, so a link_repos(service, parent, ...)
+          of another kind could overwrite the CHILD_OF pair; the attribute survives it.
         - the parent→child CHILD_OF edge, which add_repo() stores with
           direction="reverse" (child→parent carries "forward"). link_repos(...,
           "CHILD_OF") creates that edge without the attribute.
@@ -376,9 +484,9 @@ class OrgGraph:
             return []
         children = {n for n, d in self.G.nodes(data=True) if d.get("parent") == abs_path}
         children.update(
-            n for n in self.G.successors(abs_path)
-            if self.G[abs_path][n].get("kind") == "CHILD_OF"
-            and self.G[abs_path][n].get("direction") == "reverse"
+            v for _, v, d in self.G.out_edges(abs_path, data=True)
+            if d.get("kind") == "CHILD_OF"
+            and d.get("direction") == "reverse"
         )
         return sorted(children)
 
@@ -420,7 +528,7 @@ class OrgGraph:
                 imported = sym.get("name", "").split(".")[0].replace("-", "_")
                 if imported in known_repos:
                     target = known_repos[imported]
-                    if not self.G.has_edge(abs_path, target):
+                    if not self.G.has_edge(abs_path, target, key=_edge_key("IMPORTS", "forward")):
                         self.link(abs_path, target, kind="IMPORTS", bidirectional=False, auto=True)
                         added += 1
         return added
@@ -437,7 +545,7 @@ class OrgGraph:
         if exclude_kinds:
             view = nx.subgraph_view(
                 self.G,
-                filter_edge=lambda u, v: self.G[u][v].get("kind") not in exclude_kinds,
+                filter_edge=lambda u, v, k: self.G[u][v][k].get("kind") not in exclude_kinds,
             )
         else:
             view = self.G
