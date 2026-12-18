@@ -2,6 +2,7 @@
 """tests/test_org_unlink_repos.py — org unlink-repos removes dependency edges."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -109,3 +110,25 @@ def test_read_path_sees_edge_removed_by_another_process(tmp_path, monkeypatch):
     # the org_* read tools all call get_org_graph(), so they stop reporting the edge
     assert not org_graph.get_org_graph().G.has_edge(a, b)
     org_graph.invalidate_org_graph()
+
+
+def test_unlink_handles_two_kinds_between_the_same_repos(tmp_path, linked):
+    """#360: IMPORTS and CALLS_API coexist; --type removes one, no --type removes the rest."""
+    a, b = linked
+    res = _run(tmp_path, None, "org", "link-repos", str(a), str(b), "--type", "CALLS_API")
+    assert res.returncode == 0, res.stderr
+
+    def kinds():
+        out = _run(tmp_path, None, "org", "graph", "--json")
+        assert out.returncode == 0, out.stderr
+        return sorted(e["kind"] for e in json.loads(out.stdout)["edges"] if e["src"] == os.path.realpath(a))
+
+    assert kinds() == ["CALLS_API", "IMPORTS"]
+
+    res = _run(tmp_path, None, "org", "unlink-repos", str(a), str(b), "--type", "IMPORTS")
+    assert res.returncode == 0, res.stderr
+    assert kinds() == ["CALLS_API"]  # the save did not bring IMPORTS back
+
+    res = _run(tmp_path, None, "org", "unlink-repos", str(a), str(b))
+    assert res.returncode == 0, res.stderr
+    assert kinds() == []

@@ -240,7 +240,7 @@ def find_symbol_path(
         # Add org-edge marker between services
         if hop_idx < len(org_repo_path) - 1:
             next_svc = os.path.basename(org_repo_path[hop_idx + 1])
-            edge_data = og.G.get_edge_data(repo, org_repo_path[hop_idx + 1], default={})
+            edge_data = og.get_forward_edge_data(repo, org_repo_path[hop_idx + 1])
             ep_pattern = edge_data.get("endpoint_pattern", "")
             full_path.append({
                 "node": f"→ {next_svc}{ep_pattern}",

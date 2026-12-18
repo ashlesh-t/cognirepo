@@ -1079,8 +1079,7 @@ def org_dependencies(depth: int = 2) -> dict:
     try:
         service_topology: list[dict] = []
         for child in og.get_children(current):
-            for nb in og.G.successors(child):
-                ed = og.G[child][nb]
+            for _, nb, ed in og.G.out_edges(child, data=True):
                 if ed.get("kind") != "CALLS_API" or ed.get("direction") != "forward":
                     continue
                 entry = {
