@@ -6,7 +6,8 @@
 
 """
 Memory pruner — scores every memory by importance × recency_decay, archives
-entries below threshold, rebuilds FAISS index, and prunes the knowledge graph.
+entries below threshold, removes them from the active vector backend (ChromaDB by
+default, or the local FAISS store), and prunes the knowledge graph.
 
 Scoring
 -------
@@ -285,6 +286,81 @@ def _apply_locked(threshold: float, archive: bool) -> dict[str, Any]:
         return out
 
 
+# ── ChromaDB backend (the default) ────────────────────────────────────────────
+
+_CHROMA_DELETE_CHUNK = 1000     # chroma rejects very large single delete calls
+
+
+def _active_backend() -> str:
+    from core.vector_db.factory import _read_backend  # pylint: disable=import-outside-toplevel
+    return _read_backend()
+
+
+def _open_chroma():
+    """The chroma adapter, or raise. Never falls back to FAISS: that would report "nothing to prune"."""
+    from core.vector_db.factory import get_vector_adapter  # pylint: disable=import-outside-toplevel
+    adapter = get_vector_adapter()
+    if not hasattr(adapter, "list_entries"):
+        raise RuntimeError("storage.vector_backend is 'chroma' but chromadb could not be opened "
+                           "(is it installed? pip install chromadb)")
+    return adapter
+
+
+def _by_source(entries: list[dict[str, Any]], rows: list[int]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for i in rows:
+        key = str(entries[i].get("source", "memory"))
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def _dry_run_chroma(threshold: float) -> dict[str, Any]:
+    entries = _open_chroma().list_entries()
+    keep_rows, drop_rows, scored = _score_entries(entries, threshold)
+    result: dict[str, Any] = {"total": len(entries), "kept": len(keep_rows), "pruned": len(drop_rows),
+                              "archive_path": "", "faiss_vectors": len(keep_rows),
+                              "pruned_by_source": _by_source(entries, drop_rows)}
+    worst = sorted(drop_rows, key=lambda i: scored[i][1])
+    result["preview"] = [{"text": str(entries[i].get("text", ""))[:80], "score": round(scored[i][1], 3),
+                          "age_days": round(_days_old(entries[i]), 1), "source": entries[i].get("source", "memory")}
+                         for i in worst[:PREVIEW_MAX]]
+    result["preview_truncated"] = len(worst) > PREVIEW_MAX
+    return result
+
+
+def _apply_chroma(threshold: float, archive: bool) -> dict[str, Any]:
+    """Prune the chroma collection: score, archive (first), then delete by the exact ids that were scored.
+
+    Deleting by explicit id means a memory stored while this runs is never touched; the result is verified by
+    checking that the dropped ids are gone, not by comparing counts (which a concurrent add would break).
+    """
+    adapter = _open_chroma()
+    entries = adapter.list_entries()
+    keep_rows, drop_rows, _ = _score_entries(entries, threshold)
+    out: dict[str, Any] = {"total": len(entries), "kept": len(keep_rows), "pruned": len(drop_rows),
+                           "archive_path": "", "faiss_vectors": len(keep_rows),
+                           "pruned_by_source": _by_source(entries, drop_rows)}
+    if not drop_rows:
+        return out
+    dropped = [entries[i] for i in drop_rows]
+    if archive:
+        out["archive_path"] = _archive_entries(dropped)     # raises before anything is deleted
+    ids = [e["id"] for e in dropped]
+    for start in range(0, len(ids), _CHROMA_DELETE_CHUNK):
+        adapter.delete_entries(ids[start:start + _CHROMA_DELETE_CHUNK])
+    remaining = {e["id"] for e in adapter.list_entries()}
+    left = [i for i in ids if i in remaining]
+    if left:
+        return {**out, "pruned": len(ids) - len(left), "status": "error",
+                "message": f"{len(left)} of {len(ids)} memories could not be removed from the chroma store"}
+    return out
+
+
+def _valid_threshold(threshold: Any) -> bool:
+    return (isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+            and math.isfinite(threshold) and 0.0 <= threshold <= 1.0)
+
+
 def prune(
     threshold: float = DEFAULT_THRESHOLD,
     dry_run: bool = False,
@@ -301,20 +377,45 @@ def prune(
     """
     import time  # pylint: disable=import-outside-toplevel
     started = time.monotonic()
+    if not _valid_threshold(threshold):
+        # Scores never exceed 1, so a threshold above 1 would prune every memory.
+        err = {"status": "error", "total": 0, "kept": 0, "pruned": 0,
+               "message": f"threshold must be a number between 0 and 1, got {threshold!r}"}
+        print(f"[prune] {err['message']}", file=sys.stderr)
+        return err
     if not _check_memory_pressure():
         print("[prune] Memory pressure too high — skipping prune run", file=sys.stderr)
         return {"skipped": True, "reason": "circuit_breaker_open"}
 
-    if not os.path.exists(_semantic_meta()):
+    use_chroma = _active_backend() == "chroma"
+    if not use_chroma and not os.path.exists(_semantic_meta()):
         print("[prune] No semantic metadata found — nothing to prune")
         return {"total": 0, "kept": 0, "pruned": 0}
 
-    if dry_run:
+    if use_chroma:
+        try:
+            result = _dry_run_chroma(threshold) if dry_run else _apply_chroma(threshold, archive)
+        except Exception as exc:  # pylint: disable=broad-except
+            result = {"status": "error", "total": 0, "kept": 0, "pruned": 0,
+                      "message": f"could not prune the chroma store: {type(exc).__name__}: {exc}"}
+        if result.get("status") == "error":
+            print(f"[prune] {result.get('message')}", file=sys.stderr)
+            _record_state(result, dry_run=dry_run)
+            return result
+        if result.get("archive_path"):
+            print(f"[prune] archived {result['pruned']} entries → {result['archive_path']}")
+        if not dry_run and result["pruned"]:
+            try:
+                from intelligence.retrieval.hybrid import invalidate_hybrid_cache  # pylint: disable=import-outside-toplevel
+                invalidate_hybrid_cache()
+            except Exception:  # pylint: disable=broad-except
+                pass
+    elif dry_run:
         from core.vector_db.local_vector_db import read_semantic_metadata  # pylint: disable=import-outside-toplevel
         entries = read_semantic_metadata(_semantic_meta())
         keep_rows, drop_rows, scored = _score_entries(entries, threshold)
-        result: dict[str, Any] = {"total": len(entries), "kept": len(keep_rows), "pruned": len(drop_rows),
-                                  "archive_path": "", "faiss_vectors": len(keep_rows)}
+        result = {"total": len(entries), "kept": len(keep_rows), "pruned": len(drop_rows),
+                  "archive_path": "", "faiss_vectors": len(keep_rows)}
         worst = sorted(drop_rows, key=lambda i: scored[i][1])
         result["preview"] = [{"text": str(entries[i].get("text", ""))[:80], "score": round(scored[i][1], 3),
                               "age_days": round(_days_old(entries[i]), 1)} for i in worst[:PREVIEW_MAX]]
@@ -470,6 +571,8 @@ def main() -> None:
         verbose=args.verbose,
     )
     print(json.dumps(result, indent=2))
+    if result.get("status") == "error":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

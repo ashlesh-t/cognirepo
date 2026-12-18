@@ -1506,22 +1506,61 @@ def _who_calls_dynamic_fallback(function_name: str, repo_root: str | None = None
     return results
 
 
+def _exclude_indexed_callers(matches: list[dict], callers: list[dict], indexer) -> list[dict]:
+    """Drop text matches within a caller already represented by the graph."""
+    from data.graph.graph_utils import node_id_from_symbol_record  # pylint: disable=import-outside-toplevel
+
+    match_files = {match["file"] for match in matches}
+    if not any(caller["file"] in match_files for caller in callers):
+        return matches
+    try:
+        indexed_files = (indexer if indexer is not None else _get_indexer()).index_data.get("files", {})
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.debug("who_calls: caller ranges unavailable: %s", exc)
+        indexed_files = {}
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for caller in callers:
+        file_path, start = caller["file"], caller["line"]
+        if file_path not in match_files:
+            continue
+        symbols = indexed_files.get(file_path, {}).get("symbols", [])
+        end = next(
+            (symbol.get("end_line", start) for symbol in symbols
+             if symbol.get("start_line") == start
+             and node_id_from_symbol_record(symbol, file_path) == caller["caller"]),
+            start,
+        )
+        ranges.setdefault(file_path, []).append((start, end))
+    return [
+        match for match in matches
+        if not any(start <= match["line"] <= end for start, end in ranges.get(match["file"], []))
+    ]
+
+
 @mcp.tool()
 def who_calls(function_name: str, repo_path: str | None = None) -> dict:
     """
-    Every caller of a function (call graph, then dynamic-dispatch grep fallback).
+    Return graph callers and `possible_callers` from ambiguous names or text scans.
     Expensive on large graphs.
     """
-    with _repo_ctx(repo_path) as (repo_root, g, _idx):
+    max_callers = 50
+    possible_caller_note = "Review possible_callers before treating the function as unused."
+    with _repo_ctx(repo_path) as (repo_root, g, idx):
         if g is None:
             if _graph_is_empty():
                 logger.info("who_calls: graph empty, returning empty dict")
-                return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
+                return {
+                    "local_callers": [], "cross_repo_callers": [], "possible_callers": [],
+                    "truncated": False,
+                }
             g = _get_graph()
         else:
             if g.node_count() == 0:
                 logger.info("who_calls: graph empty for repo_path, returning empty dict")
-                return {"local_callers": [], "cross_repo_callers": [], "truncated": False}
+                return {
+                    "local_callers": [], "cross_repo_callers": [], "possible_callers": [],
+                    "truncated": False,
+                }
 
         from data.graph.knowledge_graph import EdgeType  # pylint: disable=import-outside-toplevel
 
@@ -1540,12 +1579,15 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 _real_callee = _candidates[0]
             else:
                 fallback = _who_calls_dynamic_fallback(function_name, repo_root)
-                _auto_store_hook("who_calls", fallback)
-                return {
-                    "local_callers": fallback[:50],
+                response = {
+                    "local_callers": [],
                     "cross_repo_callers": [],
-                    "truncated": len(fallback) > 50,
+                    "possible_callers": fallback[:max_callers],
+                    "truncated": len(fallback) > max_callers,
                 }
+                if fallback:
+                    response["coverage_note"] = possible_caller_note
+                return response
 
         from intelligence.indexer import tombstones as _tomb  # pylint: disable=import-outside-toplevel
         _gone = _tomb.hidden()      # deleted, not yet purged (COGNIREPO-169)
@@ -1566,23 +1608,13 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                     })
             return callers
 
-        result: list[dict] = []
         _search_node = _real_callee or callee_node
         result = _collect_callers(_search_node, "graph")
 
-        if not result and _real_callee is None:
-            # Check if stub is tagged as resolved/ambiguous and search real nodes too
-            stub_data = g.node_attrs(callee_node)
-            if stub_data.get("ambiguous") and stub_data.get("candidates"):
-                for cand_file in stub_data["candidates"][:3]:
-                    real_node = f"{cand_file}::{function_name}"
-                    result.extend(_collect_callers(real_node, "graph_resolved_ambiguous"))
-
         if not result:
             # Legacy direction: predecessors with CALLED_BY
-            _search_node2 = _real_callee or callee_node
-            for caller in g.predecessors(_search_node2):
-                edge_data = g.edge_data(caller, _search_node2) or {}
+            for caller in g.predecessors(_search_node):
+                edge_data = g.edge_data(caller, _search_node) or {}
                 if edge_data.get("rel") == EdgeType.CALLED_BY:
                     node_data = g.node_attrs(caller)
                     if node_data.get("file", "") in _gone:
@@ -1593,54 +1625,53 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                         "line": node_data.get("line", -1),
                         "source": "graph_legacy",
                     })
-        if not result:
-            fallback = _who_calls_dynamic_fallback(function_name, repo_root)
-            if fallback:
-                result = fallback
-            else:
-                # Check if stub exists but is unresolved (function defined but never called)
-                _stub_data = g.node_attrs(callee_node)
-                _note = (
-                    f"No callers found for '{function_name}' in graph or via grep fallback. "
-                    "For Go receiver methods, ensure the repo is indexed: "
-                    "cognirepo index-repo . — then retry."
-                )
-                if _stub_data.get("unresolved"):
-                    _note = (
-                        f"'{function_name}' is called in some files but the definition "
-                        "was not found in the index. Re-run 'cognirepo index-repo .' to resolve."
-                    )
-                return {
-                    "local_callers": [],
-                    "cross_repo_callers": [],
-                    "truncated": False,
-                    "note": _note,
-                    "found_via": "stub_unresolved" if _stub_data.get("unresolved") else "not_found",
-                }
+        possible_callers: list[dict] = []
+        stub = g.node_attrs(callee_node) if _real_callee is None else {}
+        ambiguous = stub.get("ambiguous", False)
+        candidate_files = stub.get("candidates", [])
+        if result and _real_callee is None and not ambiguous:
+            # Incremental indexing can create a call stub without resolving its name.
+            if idx is None:
+                idx = _get_indexer()
+            definitions = idx.index_data.get("reverse_index", {}).get(function_name, [])
+            candidate_files = [file for file, _ in definitions if file not in _gone]
+            ambiguous = len(candidate_files) > 1
+        if ambiguous:
+            # Stub edges match the name only. Edges to a concrete definition can stay confirmed.
+            stub_callers, result = result, []
+            for cand_file in candidate_files[:3]:
+                real_node = f"{cand_file}::{function_name}"
+                result.extend(_collect_callers(real_node, "graph_resolved_ambiguous"))
+            resolved_ids = {caller["caller"] for caller in result}
+            for caller in stub_callers:
+                if caller["caller"] not in resolved_ids:
+                    caller.pop("source")
+                    caller["found_via"] = "ambiguous_name"
+                    possible_callers.append(caller)
 
-        # ── coverage honesty ──────────────────────────────────────────────
-        # Static call graphs miss interface/dynamic dispatch (observed on
-        # moby: who_calls("NewDaemon") returned only the test-harness caller
-        # and missed cmd/dockerd). When the graph yields very few callers,
-        # augment with the grep fallback and say so, instead of presenting
-        # a possibly-incomplete list with full confidence.
-        coverage_note: str | None = None
-        if 0 < len(result) <= 2:
-            try:
-                _extra = _who_calls_dynamic_fallback(function_name, repo_root)
-                _seen = {(c.get("file"), c.get("line")) for c in result}
-                for _c in _extra:
-                    _key = (_c.get("file"), _c.get("line"))
-                    if _key not in _seen:
-                        _seen.add(_key)
-                        result.append(_c)
-            except Exception:  # pylint: disable=broad-except
-                pass
-            coverage_note = (
-                "Static call graph returned few callers; results were augmented "
-                "with a text-scan fallback (see found_via tags). Dynamic/interface "
-                "dispatch call sites may still be missing — verify critical callers."
+        if len(result) <= 2:
+            fallback = _who_calls_dynamic_fallback(function_name, repo_root)
+            possible_callers.extend(_exclude_indexed_callers(fallback, result + possible_callers, idx))
+
+        if not result and not possible_callers:
+            note = (
+                f"No callers found for '{function_name}' in graph or via grep fallback. "
+                "For Go receiver methods, ensure the repo is indexed: "
+                "cognirepo index-repo . — then retry."
             )
+            if stub.get("unresolved"):
+                note = (
+                    f"'{function_name}' is called in some files but the definition "
+                    "was not found in the index. Re-run 'cognirepo index-repo .' to resolve."
+                )
+            return {
+                "local_callers": [],
+                "cross_repo_callers": [],
+                "possible_callers": [],
+                "truncated": False,
+                "note": note,
+                "found_via": "stub_unresolved" if stub.get("unresolved") else "not_found",
+            }
 
         # Cross-repo: check dependent services for callers of this function
         cross_repo_callers: list[dict] = []
@@ -1679,14 +1710,19 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
 
         _auto_store_hook("who_calls", result)
 
-    _MAX_CALLERS = 50
     final = {
-        "local_callers": result[:_MAX_CALLERS],
-        "cross_repo_callers": cross_repo_callers[:_MAX_CALLERS],
-        "truncated": len(result) > _MAX_CALLERS or len(cross_repo_callers) > _MAX_CALLERS,
+        "local_callers": result[:max_callers],
+        "cross_repo_callers": cross_repo_callers[:max_callers],
+        "possible_callers": possible_callers[:max_callers],
+        "truncated": max(len(result), len(cross_repo_callers), len(possible_callers)) > max_callers,
     }
-    if coverage_note:
-        final["coverage_note"] = coverage_note
+    if possible_callers:
+        final["coverage_note"] = possible_caller_note
+    elif 0 < len(result) <= 2:
+        final["coverage_note"] = (
+            "Static call graph returned few callers. Dynamic/interface dispatch call sites "
+            "may still be missing — verify critical callers."
+        )
     _behaviour_record_query(function_name, final)
     return final
 
@@ -1883,9 +1919,24 @@ def graph_stats(repo_path: str | None = None) -> dict:
         watcher_alive = _watcher_alive()
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
         ast_index_path = get_path("index/ast_index.json")
+        index_error = None
+        _idx = None
         if os.path.exists(ast_index_path):
-            with open(ast_index_path, encoding="utf-8") as f:
-                _idx = json.load(f)
+            try:
+                with open(ast_index_path, encoding="utf-8") as f:
+                    _idx = json.load(f)
+                if not isinstance(_idx, dict):
+                    raise ValueError("not a JSON object")
+            except (OSError, ValueError) as exc:
+                # #499: unreadable bytes raise UnicodeDecodeError (a ValueError). Report it and keep
+                # the rest of the stats; never touch the file (a reader must not mutate a store).
+                index_error = (
+                    f"{ast_index_path} could not be read ({type(exc).__name__}); "
+                    "run `cognirepo index-repo .` to rebuild it."
+                )
+                logger.warning("%s", index_error)
+                _idx = None
+        if _idx is not None:
             # `indexed_at` is now stamped by every ASTIndexer.save(), so it
             # tracks the same event as index_age_minutes (the file mtime).
             # Before COGNIREPO-D14 it only moved on a full index_repo(), so
@@ -1930,6 +1981,7 @@ def graph_stats(repo_path: str | None = None) -> dict:
         "stale_reindexing_triggered": stale_reindexing_triggered,
         "watcher_alive": watcher_alive,
         "integrity": integrity,
+        **({"index_error": index_error} if index_error else {}),
     }
 
 
@@ -2182,6 +2234,8 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                     "vocabulary": profile.get("top_terminology", [])[:8],
                     "hints": profile.get("framing_hints", ""),
                 }
+                if profile.get("explicit_preferences"):     # absent when none, so the payload is unchanged (COG-62)
+                    framing["preferences"] = profile["explicit_preferences"]
                 error_patterns = bt.get_error_patterns(min_count=1)[:3]
                 mood = profile.get("mood", mood)
             except Exception:  # pylint: disable=broad-except
@@ -2576,6 +2630,17 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
         # Discard any singleton loaded before the dir was set.
         _evict_singletons()
         logger.info("run_server: project_dir=%s resolved_cognirepo=%s", abs_dir, resolved_dir)
+    # Started in a subdirectory of a repo whose store was found upward (COG-92): serve that repo from
+    # its root, as git does. The index's paths are relative to the root, so the watcher's catch-up
+    # rooted at the subdirectory would see nearly every indexed file as deleted and remove it from the
+    # repo's index; git- and file-reading tools resolve relative paths from the cwd too. One process
+    # serves one repo (the daemon worker also chdirs to its repo), so moving the cwd is safe.
+    from core.config.paths import get_cognirepo_dir, repo_root_for  # pylint: disable=import-outside-toplevel
+    _start = os.path.abspath(project_dir) if project_dir else os.getcwd()
+    repo_root = repo_root_for(_start, get_cognirepo_dir())
+    if repo_root != _start:
+        logger.info("run_server: %s is inside the repo at %s; serving from the repo root", _start, repo_root)
+        os.chdir(repo_root)
     # ── auto-start file watcher (background daemon, keeps index fresh) ────────
     try:
         _watch_cfg: dict = {}
@@ -2586,7 +2651,7 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
                 _watch_cfg = json.load(_wf).get("watch", {})
         if _watch_cfg.get("auto_enabled", True):
             from interface.cli.main import _start_watcher_bg  # pylint: disable=import-outside-toplevel
-            _start_watcher_bg(project_dir or os.getcwd())
+            _start_watcher_bg(repo_root)
     except Exception:  # pylint: disable=broad-except
         pass  # watcher is best-effort — never block server startup
     try:  # opt-in (prune.auto_enabled); one prune per interval across processes, archiving (ops/cron/scheduler.py)
@@ -2596,7 +2661,7 @@ def _prepare_runtime(project_dir: str | None = None) -> None:
         pass  # never block server startup
     try:  # so `GET /api/v1/repos` lists every repo an agent actually uses (#210); never blocks startup
         from core.config.repo_registry import register_if_initialised  # pylint: disable=import-outside-toplevel
-        register_if_initialised(project_dir or os.getcwd())
+        register_if_initialised(repo_root)
     except Exception:  # pylint: disable=broad-except
         pass
 

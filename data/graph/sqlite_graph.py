@@ -48,6 +48,7 @@ from core.config.paths import get_path
 from core.config.safe_read import StoreUnreadableError, quarantine_if_stably_corrupt, read_retry
 from data.graph import graph_seq as _graph_seq
 from data.graph import journal as _journal
+from data.graph.graph_utils import bounded_subgraph_bfs
 from data.graph.knowledge_graph import (
     PYTHON_BUILTINS, KnowledgeGraph, NodeType, _journal_file,
 )
@@ -976,59 +977,71 @@ class SqliteGraph(KnowledgeGraph):  # pylint: disable=too-many-public-methods
 
     def subgraph_around(self, node_id: str, radius: int = 2, max_nodes: int = 200,
                         max_edges: int = 500, hub_degree_limit: int = 500) -> dict:
+        """Bounded neighbourhood with the same deterministic order as the networkx
+        backend (#467): hop distance, then total degree (highest first), then node
+        id. Without it a truncated query kept a different node set after
+        ``graph migrate``.
+        """
         if not self.node_exists(node_id):
             return {"nodes": [], "edges": []}
-        visited: set[str] = {node_id}
-        frontier = [node_id]
-        truncated = False
-        for _ in range(max(radius, 0)):
-            if truncated or not frontier:
-                break
-            preds = self._adjacent_many(frontier, False)
-            succs = self._adjacent_many(frontier, True)
-            degree = self._degrees_many(nb for n in frontier for nb in (*preds[n], *succs[n]) if nb not in visited)
-            next_frontier: list[str] = []
-            for node in frontier:
-                for nb in (*preds[node], *succs[node]):
-                    if nb in visited:
-                        continue
-                    if degree.get(nb, 0) > hub_degree_limit:
-                        continue  # hub node — skip, never expand
-                    visited.add(nb)
-                    next_frontier.append(nb)
-                    if len(visited) >= max_nodes:
-                        truncated = True
-                        break
-                if truncated:
-                    break
-            frontier = next_frontier
 
+        def _adjacency(nodes: list[str]) -> dict[str, tuple[str, ...]]:
+            preds = self._adjacent_many(nodes, False)
+            succs = self._adjacent_many(nodes, True)
+            return {n: (*preds[n], *succs[n]) for n in nodes}
+
+        ordered, truncated = bounded_subgraph_bfs(
+            node_id,
+            radius=radius,
+            max_nodes=max_nodes,
+            hub_degree_limit=hub_degree_limit,
+            adjacency=_adjacency,
+            degrees=self._degrees_many,
+        )
+        rank = {n: i for i, n in enumerate(ordered)}
+
+        attrs = self._node_attrs_many(ordered)
         nodes = []
-        for node, data in self._node_attrs_many(visited).items():
+        for node in ordered:
+            data = attrs.get(node)
+            if data is None:
+                continue
             if data.get("type") == "CONCEPT" and node.split("::")[-1] in PYTHON_BUILTINS:
                 continue
             data["node_id"] = node
             nodes.append(data)
 
-        edges: list[dict] = []
-        members = list(visited)
-        for i in range(0, len(members), _CHUNK):
-            chunk = members[i:i + _CHUNK]
-            for u, v, rel, weight, attrs in self._all(
+        # Keep the raw rows (rel is already a column) and build edge dicts only
+        # for the edges that survive the max_edges trim, so a dense
+        # neighbourhood does not JSON-parse attrs it will drop.
+        candidates: list[tuple[str, str, str | None, float | None, str]] = []
+        for i in range(0, len(ordered), _CHUNK):
+            chunk = ordered[i:i + _CHUNK]
+            for u, v, rel, weight, edge_attrs in self._all(
                     "SELECT src, dst, rel, weight, attrs FROM edges "  # nosec B608
                     f"WHERE src IN ({','.join('?' * len(chunk))})", chunk):
-                if v not in visited:
+                if v not in rank:
                     continue
-                if len(edges) >= max_edges:
-                    truncated = True
-                    break
-                data = self._edge_dict(rel, weight, attrs)
-                edge: dict = {"src": u, "dst": v, "rel": data.get("rel", "?"), "weight": data.get("weight", 1.0)}
-                if "purpose" in data:
-                    edge["purpose"] = data["purpose"]
-                edges.append(edge)
+                candidates.append((u, v, rel, weight, edge_attrs))
+        # Direction-agnostic, as in #404: an edge sorts by how close its
+        # endpoints are to the start node, so the start node's own edges are
+        # kept first whichever way they point. (min, max, u, v) is a strict
+        # total order — ranks are unique — so the result never depends on the
+        # query order (#467).
+        candidates.sort(
+            key=lambda e: (min(rank[e[0]], rank[e[1]]),
+                           max(rank[e[0]], rank[e[1]]), e[0], e[1])
+        )
+        edges: list[dict] = []
+        for u, v, rel, weight, edge_attrs in candidates:
             if len(edges) >= max_edges:
+                truncated = True
                 break
+            data = self._edge_dict(rel, weight, edge_attrs)
+            edge: dict = {"src": u, "dst": v, "rel": data.get("rel", "?"), "weight": data.get("weight", 1.0)}
+            if "purpose" in data:
+                edge["purpose"] = data["purpose"]
+            edges.append(edge)
         return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
     # ── integrity (SQL, never materialises the graph) ─────────────────────────

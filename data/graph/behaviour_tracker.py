@@ -121,6 +121,27 @@ _MOOD_FLOW_WINDOW = timedelta(minutes=20)
 
 # Reserved "persona" preference values (COGNIREPO-402) — opt-in only, never auto-enabled.
 # Each behavior delta must be concrete (retrieval depth / verbosity / tone), never decorative.
+def _global_preferences() -> dict:
+    """Preferences set from the CLI (``cognirepo user-prefs --set``); empty if none or unreadable."""
+    try:
+        from data.memory.user_memory import list_preferences  # pylint: disable=import-outside-toplevel
+        return {k: v for k, v in list_preferences().items() if not str(k).startswith("memory:")}
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+
+def _global_set_after(key: str, repo_entry: dict) -> bool:
+    """True if *key* was set from the CLI after *repo_entry* was written."""
+    try:
+        from data.memory.user_memory import preference_updated_at  # pylint: disable=import-outside-toplevel
+        updated = preference_updated_at(key)
+        if not updated:
+            return False
+        return datetime.fromisoformat(updated) > datetime.fromisoformat(repo_entry.get("updated_at", ""))
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 _PERSONAS: dict[str, dict[str, str]] = {
     "mentor": {
         "retrieval_depth": "+1 — include episodic context by default",
@@ -257,25 +278,32 @@ class BehaviourTracker:
     # ── persistence ───────────────────────────────────────────────────────────
 
     def _read_raw(self, path: str) -> dict | None:
-        """Read+decrypt behaviour.json from disk without touching self.data."""
+        """Read+decrypt behaviour.json from disk without touching self.data.
+
+        Raises StoreUnreadableError if the file is ciphertext that cannot be decrypted.
+        """
+        from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
         if not os.path.exists(path):
             return None
         try:
-            raw = open(path, "rb").read()
-            try:
-                from core.security.storage import get_storage_config  # pylint: disable=import-outside-toplevel
-                encrypt, project_id = get_storage_config()
-                if encrypt:
-                    from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
-                    raw = decrypt_bytes(raw, get_or_create_key(project_id))
-            except Exception:  # pylint: disable=broad-except
-                pass  # encryption not configured — treat as plaintext
-            return json.loads(raw)
-        except (json.JSONDecodeError, OSError, ValueError):
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            return json.loads(decode_store(raw, path))
+        except StoreUnreadableError:
+            raise
+        except (OSError, ValueError):
             return None  # start fresh
 
     def _load(self) -> None:
-        disk = self._read_raw(_behaviour_file())
+        from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+        self._locked = False
+        try:
+            disk = self._read_raw(_behaviour_file())
+        except StoreUnreadableError as exc:
+            self._locked = True
+            disk = None
+            log.warning("behaviour.json is locked, it will not be overwritten: %s", exc)
         if disk is not None:
             self.data = disk
             self.prune()      # an old oversized file shrinks as soon as it is read
@@ -415,22 +443,22 @@ class BehaviourTracker:
         path = _behaviour_file()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _behaviour_lock():
-            disk = self._read_raw(path)
+            from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
+            if getattr(self, "_locked", False):
+                raise StoreUnreadableError(path, "encrypted and cannot be decrypted", locked=True)
+            try:
+                disk = self._read_raw(path)
+            except StoreUnreadableError:
+                raise
             if disk is not None:
                 self._merge_from_disk(disk)
             self.prune()      # after the merge: a stale writer must not bring pruned entries back
             self.data["updated_at"] = _now()
             # compact: indent=2 alone added ~30% to a file that is rewritten whole on every save
             raw = json.dumps(self.data, separators=(",", ":")).encode()
-            try:
-                from core.security.storage import get_storage_config  # pylint: disable=import-outside-toplevel
-                encrypt, project_id = get_storage_config()
-                if encrypt:
-                    from core.security.encryption import get_or_create_key, encrypt_bytes  # pylint: disable=import-outside-toplevel
-                    raw = encrypt_bytes(raw, get_or_create_key(project_id))
-            except Exception:  # pylint: disable=broad-except
-                pass  # best-effort encryption
-            atomic_write(path, raw)
+            from core.security.store_crypto import encode_store  # pylint: disable=import-outside-toplevel
+            # raises if encryption is on but fails: never fall back to plaintext
+            atomic_write(path, encode_store(raw))
 
     # ── query tracking ────────────────────────────────────────────────────────
 
@@ -776,8 +804,9 @@ class BehaviourTracker:
         a 4th persona name (COGNIREPO-400-D01 — opt-in must allow opting back out).
         """
         if key == "persona" and value.strip().lower() == "none":
+            # A marker, not a delete: a persona set globally (CLI) must stay off in this repo too.
             prefs = self.data.setdefault("user_preferences", {})
-            prefs.pop("persona", None)
+            prefs["persona"] = {"value": None, "updated_at": _now()}
             self.save()
             return {"key": key, "value": None, "recorded": True, "cleared": True}
         if key == "persona" and value not in _PERSONAS:
@@ -791,9 +820,19 @@ class BehaviourTracker:
         return {"key": key, "value": value, "recorded": True}
 
     def get_preferences(self) -> dict:
-        """Return {key: value} for all stored user preferences (latest values only)."""
+        """Return {key: value} for all stored user preferences (latest values only).
+
+        Merges the global preferences set with ``cognirepo user-prefs --set`` (``~/.cognirepo/user/``)
+        under this repo's own (``record_user_preference``), so a repo-level value wins and a value set
+        from the CLI is visible to agents too (COG-62). A cleared persona (value ``None``) hides the global
+        one until it is set again from the CLI.
+        """
         raw = self.data.get("user_preferences", {})
-        return {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        repo = {k: v["value"] for k, v in raw.items() if isinstance(v, dict)}
+        merged = {**_global_preferences(), **repo}
+        if "persona" in repo and repo["persona"] is None and _global_set_after("persona", raw["persona"]):
+            merged["persona"] = _global_preferences()["persona"]
+        return {k: v for k, v in merged.items() if v is not None}
 
     def record_query_rewrite(self, original: str, intent: str, context: str = "") -> dict:
         """

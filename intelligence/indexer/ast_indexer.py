@@ -149,7 +149,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     # staging/ holds real first-party source (k8s.io/apiserver etc.). Repos that
     # use staging/ as a build artifact dir can re-add it via config.json:
     #   {"indexing": {"skip_dirs": ["staging"]}}
-    "vendor", "third_party", "_output", "_artifacts",
+    "vendor", "_vendor", "third_party", "_output", "_artifacts",
     # Swift / iOS (CocoaPods, SwiftPM, Carthage, Xcode build output)
     "Pods", ".build", "Carthage", "DerivedData",
     # Bazel
@@ -198,14 +198,31 @@ _SIMILARITY_SYMBOL_CEILING: int = 20_000
 
 
 
-def _effective_skip_dirs() -> frozenset[str]:
-    """Return _SKIP_DIRS adjusted by .cognirepo/config.json.
+# Directories skipped for git-tracked files (COG-132). `git ls-files` already says what the
+# project owns, so only third-party dependency trees and VCS/internal dirs are dropped. Names
+# like bin/, build/, logs/, env/ or gen/ hold first-party source in real repos (celery/bin,
+# moby api/types/build), so they stay indexed; committed build output such as dist/ can be
+# excluded per repo with `indexing.skip_dirs`. Repos without git use the full _SKIP_DIRS.
+_GIT_TRACKED_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".svn", ".hg", ".cognirepo",
+    "vendor", "third_party", "node_modules", "site-packages",
+    "Pods", "Carthage", "venv", ".venv",
+    "__pypackages__", "bower_components", "jspm_packages", "_vendor",
+})
+
+
+def _effective_skip_dirs(git_tracked: bool = False) -> frozenset[str]:
+    """Return the skip set adjusted by .cognirepo/config.json.
+
+    ``git_tracked=True`` starts from the narrower _GIT_TRACKED_SKIP_DIRS (see above);
+    otherwise from _SKIP_DIRS.
 
     config.json → "indexing": {
         "skip_dirs":   [...],   # extra dirs to skip (merged with defaults)
         "unskip_dirs": [...]    # default-skipped dirs to index anyway
     }
     """
+    base = _GIT_TRACKED_SKIP_DIRS if git_tracked else _SKIP_DIRS
     try:
         with open(get_path("config.json"), encoding="utf-8") as _f:
             _cfg = json.load(_f)
@@ -213,10 +230,10 @@ def _effective_skip_dirs() -> frozenset[str]:
         extra: list[str] = _indexing.get("skip_dirs", [])
         unskip: list[str] = _indexing.get("unskip_dirs", [])
         if extra or unskip:
-            return (_SKIP_DIRS | frozenset(extra)) - frozenset(unskip)
+            return (base | frozenset(extra)) - frozenset(unskip)
     except Exception:  # pylint: disable=broad-except
         pass
-    return _SKIP_DIRS
+    return base
 
 
 def _effective_max_file_bytes() -> int:
@@ -298,6 +315,7 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
+    "rust": frozenset({"trait_item", "enum_item", "union_item"}),
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
     "kotlin": frozenset({"object_declaration", "companion_object"}),
@@ -650,10 +668,12 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
     elif node.type == "invocation_expression":  # C#: Foo() / obj.Foo() / Foo<T>()
         fn = node.child_by_field_name("function")
         if fn is not None and fn.type == "conditional_access_expression":
-            # `a?.Foo()` / `b.Bar?.Baz()` — the callee is the trailing member_binding_expression
+            # grammar <0.25: `a?.Foo()` — the callee is the trailing member_binding_expression
             binding = fn.named_children[-1] if fn.named_children else None
-            fn = (binding.child_by_field_name("name")
-                  if binding is not None and binding.type == "member_binding_expression" else None)
+            fn = binding if binding is not None and binding.type == "member_binding_expression" else None
+        # grammar >=0.25 nests the invocation inside the conditional access, so `.Foo` is the callee itself
+        if fn is not None and fn.type == "member_binding_expression":
+            fn = fn.child_by_field_name("name")
         if fn is not None and fn.type == "member_access_expression":
             fn = fn.child_by_field_name("name")
         if fn is not None and fn.type == "generic_name":
@@ -1070,22 +1090,29 @@ def _resolve_import_to_file(
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
+    skip_dirs: "frozenset[str] | None" = None,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
-    Returns a repo-relative path string, or None if not resolvable locally.
+    Returns a repo-relative path string, or None if not resolvable locally or
+    if the resolved path sits under a skipped dependency directory (e.g.
+    ``vendor/``, ``_vendor/``, ``third_party/``).
     """
     # Strip leading dots from relative imports
     module_clean = module.lstrip(".")
     if not module_clean:
         return None
 
+    active_skip = _effective_skip_dirs(git_tracked=True) if skip_dirs is None else skip_dirs
     parts = module_clean.split(".")
     candidates = [
         os.path.join(*parts) + ".py",
         os.path.join(*parts, "__init__.py"),
     ]
     for candidate in candidates:
+        norm_candidate = candidate.replace("\\", "/")
+        if not _filter_skip_dirs({norm_candidate}, active_skip):
+            continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
             if tracked_files is None or candidate in tracked_files:
@@ -1931,8 +1958,8 @@ class ASTIndexer:
             _tracked = _git_tracked_files(repo_root)
             if _tracked is not None:
                 # git ls-files returns vendored/generated files too; re-apply the
-                # skip-dir rule so git mode and walk mode agree (COG-28 / #308).
-                _tracked = _filter_skip_dirs(_tracked, skip_dirs)
+                # dependency-dir rule (COG-28 / #308); only dependency dirs, see COG-132.
+                _tracked = _filter_skip_dirs(_tracked, _effective_skip_dirs(git_tracked=True))
                 _entries = _find_entry_points(_tracked)
                 if _entries:
                     _bfs_weights = _expand_from_entry_points(_entries, _tracked, repo_root)
@@ -2035,7 +2062,9 @@ class ASTIndexer:
             print(
                 "  ℹ  Large repo: FAISS embedding deferred to Tier 2 background. "
                 "Symbol lookup (AST index) works immediately. "
-                "Run 'cognirepo index-repo . --tier 2' to add semantic embeddings."
+                "Run 'cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
+                + "' to add semantic embeddings."
             )
         self._embed_enabled = _effective_embed  # pylint: disable=attribute-defined-outside-init
 
@@ -2158,6 +2187,7 @@ class ASTIndexer:
                 f"  ℹ  Tier 1 complete ({total_files} files, {total_symbols} symbols). "
                 f"Tier 2: {len(_tier2_pending)} low-weight files queued for background indexing. "
                 "Run: cognirepo index-repo . --tier 2"
+                + (" --no-graph" if self._skip_graph else "")
             )
         if _similarity_edges:
             print(f"  SIMILAR_TO edges: {_similarity_edges}")
@@ -2200,6 +2230,11 @@ class ASTIndexer:
         if not is_supported(Path(rel_path)):
             return {}
 
+        norm_rel = rel_path.replace("\\", "/")
+        if not _filter_skip_dirs({norm_rel}, _effective_skip_dirs(git_tracked=True)):
+            log.debug("[skip-dir] %s sits under a skipped directory", rel_path)
+            return {}
+
         self.graph.maybe_flush()  # no-op unless index_repo() started a journal
         self._ensure_faiss()
         if abs_path is None:
@@ -2222,8 +2257,9 @@ class ASTIndexer:
 
         raw_symbols = self._parse_file(abs_path, ext)
 
-        # remove stale graph nodes so deleted/renamed symbols don't linger
-        if existing:
+        # remove stale graph nodes so deleted/renamed symbols don't linger. Not when the graph
+        # is disabled (--no-graph): nothing should be written to it, not even removals.
+        if existing and not getattr(self, "_skip_graph", False):
             self.graph.remove_file_nodes(rel_path)
 
         # remove old FAISS entries for this file
@@ -2373,66 +2409,74 @@ class ASTIndexer:
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        # call-graph edges — bidirectional, with semantic purpose labels
-        for sym in raw_symbols:
-            caller_node = node_id_from_symbol_record(sym, rel_path)
-            caller_doc = sym.get("docstring", "") or ""
-            for callee_name in sym.get("calls", []):
-                callee_node = f"symbol::{callee_name}"
-                purpose = _extract_call_purpose(callee_name, caller_doc)
-                self.graph.add_node(callee_node, NodeType.CONCEPT)
-                self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
-                self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
+        # --no-graph (#452/COG-31): the per-file call/inheritance/import edge passes below
+        # are unconditional writes into the graph; skip them entirely when the graph is off.
+        if not getattr(self, "_skip_graph", False):
+            # call-graph edges — bidirectional, with semantic purpose labels
+            for sym in raw_symbols:
+                caller_node = node_id_from_symbol_record(sym, rel_path)
+                caller_doc = sym.get("docstring", "") or ""
+                for callee_name in sym.get("calls", []):
+                    callee_node = f"symbol::{callee_name}"
+                    purpose = _extract_call_purpose(callee_name, caller_doc)
+                    self.graph.add_node(callee_node, NodeType.CONCEPT)
+                    self.graph.add_edge(caller_node, callee_node, EdgeType.CALLED_BY, purpose=purpose)
+                    self.graph.add_edge(callee_node, caller_node, EdgeType.CALLS)
 
-        # inheritance edges — CLASS → base class
-        for sym in raw_symbols:
-            if sym["type"] == "CLASS":
-                sym_node = node_id_from_symbol_record(sym, rel_path)
-                for base_name in sym.get("bases", []):
-                    if base_name in ("object", "ABC", "Enum", "IntEnum"):
-                        continue  # skip stdlib noise
-                    base_node = f"symbol::{base_name}"
-                    self.graph.add_node(base_node, NodeType.CONCEPT)
-                    self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
+            # inheritance edges — CLASS → base class
+            for sym in raw_symbols:
+                if sym["type"] == "CLASS":
+                    sym_node = node_id_from_symbol_record(sym, rel_path)
+                    for base_name in sym.get("bases", []):
+                        if base_name in ("object", "ABC", "Enum", "IntEnum"):
+                            continue  # skip stdlib noise
+                        base_node = f"symbol::{base_name}"
+                        self.graph.add_node(base_node, NodeType.CONCEPT)
+                        self.graph.add_edge(sym_node, base_node, EdgeType.INHERITS)
 
-        # import edges — current file → imported local file
-        if ext == ".py":
-            try:
-                _src_bytes = Path(abs_path).read_bytes()
-                _tree_for_imports = ast.parse(
-                    _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
-                )
-                _imports = _extract_imports_py(_tree_for_imports)
-                _repo_root = self.index_data.get("repo_root") or os.getcwd()
-                file_node = make_node_id("FILE", rel_path)
-                for imp in _imports:
-                    _target = _resolve_import_to_file(
-                        imp["module"], rel_path, _repo_root
+            # import edges — current file → imported local file
+            if ext == ".py":
+                try:
+                    _src_bytes = Path(abs_path).read_bytes()
+                    _tree_for_imports = ast.parse(
+                        _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
                     )
-                    if _target:
-                        target_node = make_node_id("FILE", _target)
-                        self.graph.add_node(target_node, NodeType.FILE)
-                        self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except (SyntaxError, OSError):
-                pass  # best-effort
-        elif ext == ".go":
-            try:
-                _go_lang = _get_language(ext)
-                if _go_lang is not None:
-                    from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
-                    _go_source = Path(abs_path).read_bytes()
-                    _go_tree = _Parser(_go_lang).parse(_go_source)
-                    _imports = _extract_imports_go(_go_tree, _go_source)
+                    _imports = _extract_imports_py(_tree_for_imports)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
                     for imp in _imports:
-                        _target = _resolve_go_import_to_file(imp["module"], _repo_root)
-                        if _target and _target != rel_path:
+                        _target = _resolve_import_to_file(
+                            imp["module"], rel_path, _repo_root
+                        )
+                        if _target:
                             target_node = make_node_id("FILE", _target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
-            except OSError:
-                pass  # best-effort
+                except (SyntaxError, OSError):
+                    pass  # best-effort
+            elif ext == ".go":
+                try:
+                    _go_lang = _get_language(ext)
+                    if _go_lang is not None:
+                        from tree_sitter import Parser as _Parser  # pylint: disable=import-outside-toplevel
+                        _go_source = Path(abs_path).read_bytes()
+                        _go_tree = _Parser(_go_lang).parse(_go_source)
+                        _imports = _extract_imports_go(_go_tree, _go_source)
+                        _repo_root = self.index_data.get("repo_root") or os.getcwd()
+                        file_node = make_node_id("FILE", rel_path)
+                        _active_skip = _effective_skip_dirs(git_tracked=True)
+                        for imp in _imports:
+                            _target = _resolve_go_import_to_file(imp["module"], _repo_root)
+                            if (
+                                _target
+                                and _target != rel_path
+                                and _filter_skip_dirs({_target.replace("\\", "/")}, _active_skip)
+                            ):
+                                target_node = make_node_id("FILE", _target)
+                                self.graph.add_node(target_node, NodeType.FILE)
+                                self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
+                except OSError:
+                    pass  # best-effort
 
         file_record = {
             "indexed_at": _now(),
@@ -2499,6 +2543,8 @@ class ASTIndexer:
         """
         from data.graph.knowledge_graph import EdgeType, NodeType  # pylint: disable=import-outside-toplevel
 
+        if getattr(self, "_skip_graph", False):
+            return
         if self.graph.node_count() == 0:
             return
 
@@ -3136,7 +3182,8 @@ class ASTIndexer:
                 self.faiss_index.remove_ids(np.array(sorted(ids), dtype=np.int64))
             except Exception as exc:  # pylint: disable=broad-except
                 log.warning("FAISS remove_ids failed for %s: %s", rel_path, exc)
-        self.graph.remove_file_nodes(rel_path)
+        if not getattr(self, "_skip_graph", False):
+            self.graph.remove_file_nodes(rel_path)
         self.index_data.get("files", {}).pop(rel_path, None)
         self.note_file_removed(rel_path)
         return names
@@ -3488,6 +3535,22 @@ class ASTIndexer:
                 _transplant(self.faiss_meta[mine_summary[rel][-1]], mine_summary[rel][-1])
             files[rel] = rec
 
+        if vectors_ok and getattr(new_index, "d", None) == getattr(self.faiss_index, "d", None):
+            n_before = len(new_meta)
+            try:        # an enrichment: never let it abort the save
+                self._carry_local_vectors(files, rels, new_index, new_meta)
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning("ast index rebase: could not carry locally embedded vectors (%s)", exc)
+                try:                                          # undo: meta must stay aligned with the index
+                    new_index.remove_ids(np.arange(n_before, len(new_meta), dtype=np.int64))
+                except Exception:  # pylint: disable=broad-except
+                    pass
+                del new_meta[n_before:]
+                for rec in files.values():
+                    for sym in rec.get("symbols", []):
+                        if sym.get("faiss_id", -1) >= n_before:
+                            sym["faiss_id"] = -1
+
         merged = fresh.index_data
         merged["indexed_at"] = self.index_data.get("indexed_at", merged.get("indexed_at"))
         for key in ("repo_root", "full_indexed_at"):
@@ -3501,6 +3564,76 @@ class ASTIndexer:
             len(f.get("symbols", [])) for f in self.index_data["files"].values()
         )
         self._disk_stamp = fresh._disk_stamp  # pylint: disable=protected-access
+
+    def _carry_local_vectors(self, files: dict, skip_rels: set, new_index, new_meta: list) -> int:
+        """Carry vectors this instance holds for UNCHANGED files that the on-disk state lacks (COG-133).
+
+        Tier 2 embedding and the file-summary job each add vectors to files they never mark dirty,
+        so when the other one saved first, the dirty-file rebase dropped them and nothing retried.
+        A vector is carried only when the file is byte-identical on both sides (same ``sha256``
+        and symbol list) and the disk state has no live vector for it: a symbol whose ``faiss_id``
+        is unset or dead, or a ``file``/``file_summary`` vector with no live counterpart. Disk
+        vectors always win, files in *skip_rels* were already re-applied by the caller, and files
+        the other writer changed or removed are left alone, so nothing stale is resurrected.
+        Returns the number of vectors carried; ids are appended to *new_meta* in order.
+        """
+        try:
+            live = set(faiss.vector_to_array(new_index.id_map).tolist())
+        except Exception:  # pylint: disable=broad-except
+            log.debug("ast index rebase: cannot list live vector ids; not carrying local vectors")
+            return 0                # cannot tell which disk vectors are live: carry nothing rather than guess
+        theirs_keys = {(m.get("source"), m.get("file")) for i, m in enumerate(new_meta)
+                       if i in live and m.get("source") in ("file", "file_summary")}
+        pending: list = []        # (new_id, vector) in new_meta order
+
+        def _take(meta_rec: dict, fid: int) -> int:
+            try:
+                vec = self.faiss_index.reconstruct(int(fid)).reshape(1, -1)
+            except Exception:  # pylint: disable=broad-except   # removed / out of range
+                return -1
+            new_id = len(new_meta)
+            new_meta.append(meta_rec)
+            pending.append((new_id, vec))
+            return new_id
+
+        mine_files = self.index_data.get("files", {})
+        symbol_ids: set = set()
+        for rel, mine in mine_files.items():
+            symbol_ids.update(s.get("faiss_id", -1) for s in mine.get("symbols", []))
+        for rel, mine in mine_files.items():
+            theirs = files.get(rel)
+            if rel in skip_rels or theirs is None or not mine.get("sha256") \
+                    or theirs.get("sha256") != mine.get("sha256"):
+                continue
+            m_syms, t_syms = mine.get("symbols", []), theirs.get("symbols", [])
+            if len(m_syms) != len(t_syms):
+                continue
+            for m_sym, t_sym in zip(m_syms, t_syms):
+                m_fid, t_fid = m_sym.get("faiss_id", -1), t_sym.get("faiss_id", -1)
+                if not 0 <= m_fid < len(self.faiss_meta) or m_sym.get("name") != t_sym.get("name"):
+                    continue
+                if 0 <= t_fid < len(new_meta) and t_fid in live:
+                    continue
+                new_id = _take(self.faiss_meta[m_fid], m_fid)
+                if new_id >= 0:
+                    t_sym["faiss_id"] = new_id
+        newest: dict = {}                       # (source, file) -> newest local vector id
+        for fid, m in enumerate(self.faiss_meta):
+            if m.get("source") in ("file", "file_summary") and fid not in symbol_ids:
+                newest[(m["source"], m.get("file"))] = fid
+        for (source, rel), fid in newest.items():
+            theirs, mine = files.get(rel), mine_files.get(rel)
+            if (rel in skip_rels or theirs is None or mine is None or (source, rel) in theirs_keys
+                    or not mine.get("sha256") or theirs.get("sha256") != mine.get("sha256")):
+                continue
+            _take(self.faiss_meta[fid], fid)
+        if pending:
+            new_index.add_with_ids(
+                np.vstack([v for _, v in pending]).astype("float32"),
+                np.array([i for i, _ in pending], dtype=np.int64),
+            )
+            log.info("ast index rebase carried %d locally embedded vector(s) the disk state lacked", len(pending))
+        return len(pending)
 
     def load(self) -> None:
         """Load existing index from disk. Silently does nothing if not present.

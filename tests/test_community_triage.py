@@ -384,8 +384,10 @@ def _issue(number, assignee="alice", labels=(), **extra):
 
 def _assigned(login, by_bot, days_ago):
     at = (NOW - ct.dt.timedelta(days=days_ago)).isoformat().replace("+00:00", "Z")
-    actor = {"login": "github-actions[bot]", "type": "Bot"} if by_bot else {"login": "ashlesh-t", "type": "User"}
-    return {"event": "assigned", "created_at": at, "assignee": {"login": login}, "actor": actor}
+    assigner = {"login": "github-actions[bot]", "type": "Bot"} if by_bot else {"login": "ashlesh-t", "type": "User"}
+    # the shape the REST API returns: `actor` is the assignee, not who assigned
+    who = {"login": login, "type": "User"}
+    return {"event": "assigned", "created_at": at, "assignee": who, "actor": who, "assigner": assigner}
 
 
 def test_expire_releases_a_lapsed_bot_assignment(monkeypatch):
