@@ -495,8 +495,9 @@ def _register_cursor_global(server_name: str, server_entry: dict) -> None:
             return
     os.makedirs(global_cursor_dir, exist_ok=True)
     global_cfg.setdefault("mcpServers", {})[server_name] = server_entry
-    with open(global_path, "w", encoding="utf-8") as f:
-        json.dump(global_cfg, f, indent=2)
+    # atomic: this is the user's own file, shared with every other MCP server they use
+    from core.config.atomic import atomic_json_dump  # pylint: disable=import-outside-toplevel
+    atomic_json_dump(global_path, global_cfg, indent=2)
     print(f"  Registered globally in ~/.cursor/mcp.json  (server: {server_name})")
 
 
