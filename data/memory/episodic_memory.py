@@ -19,7 +19,7 @@ import threading
 from collections import Counter
 from datetime import datetime, timezone
 
-from core.config.atomic import atomic_write, atomic_write_with, atomic_json_dump
+from core.config.atomic import atomic_write, atomic_write_with, atomic_json_dump, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.lock import store_lock
 from core.config.safe_read import (
     StoreUnreadableError, looks_encrypted, quarantine_if_stably_corrupt, read_retry,
@@ -65,7 +65,7 @@ def _rotate_if_needed(data: list) -> list:
         existing: list = []
         if os.path.exists(apath):
             existing = read_retry(apath, lambda: json.loads(open(apath, "rb").read()))
-        atomic_write(apath, json.dumps(existing + to_archive, indent=2).encode())
+        atomic_write(apath, json.dumps(existing + to_archive, indent=2).encode(), mode=PRIVATE_FILE_MODE)
     except (OSError, StoreUnreadableError) as exc:
         # The oldest entries are only removed from the live store once they are safely in
         # the archive. If the archive can't be read or written, keep them (the store just
@@ -124,7 +124,7 @@ def _load(*, writer: bool = False) -> list:
     """
     path = _file_path()
     if not os.path.exists(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ensure_private_dir(os.path.dirname(path))
         return []
     try:
         data = read_retry(path, lambda: _read_store(path))
@@ -201,7 +201,8 @@ def _save(data: list) -> None:
         from core.security.encryption import get_or_create_key, encrypt_bytes  # pylint: disable=import-outside-toplevel
         content = encrypt_bytes(content, get_or_create_key(project_id))
     path = _file_path()
-    atomic_write(path, content)
+    ensure_private_dir(os.path.dirname(path))
+    atomic_write(path, content, mode=PRIVATE_FILE_MODE)
     # Invalidate BM25 cache so the next search reflects the updated corpus
     with _BM25_LOCK:
         _BM25_CORPUS = None

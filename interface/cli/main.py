@@ -1595,6 +1595,24 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
     except Exception as _exc:  # pylint: disable=broad-except
         logger.debug("doctor: metadata version check failed: %s", _exc)
 
+    # ── Check 25: private state readable by other users (#352) ───────────────
+    try:
+        from core.security.permissions import loose_private_paths  # pylint: disable=import-outside-toplevel
+        _loose = loose_private_paths()
+        if _loose:
+            _shown = " ".join(shlex.quote(p) for p, _m, _w in _loose[:8])
+            _warn(
+                f"Permissions — {len(_loose)} private path(s) can be read by other users on this machine "
+                f"(e.g. {os.path.basename(_loose[0][0])} is {oct(_loose[0][1])[2:]})",
+                f"Run: chmod go-rwx {_shown}"
+                + (" ..." if len(_loose) > 8 else "")
+                + "  (CogniRepo also tightens each one the next time it writes it)",
+            )
+        elif verbose:
+            _ok("Permissions — private state is user-only")
+    except Exception as _exc:  # pylint: disable=broad-except
+        logger.debug("doctor: permissions check failed: %s", _exc)
+
     # ── Check N: AI tool MCP configs (informational, not failures) ───────────
     _tool_checks = [
         ("Claude Code", ".claude/settings.json", "mcpServers"),

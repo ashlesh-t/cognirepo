@@ -29,7 +29,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from core.config.atomic import atomic_json_dump
+from core.config.atomic import atomic_json_dump, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.lock import store_lock
 from intelligence.retrieval.hybrid import hybrid_retrieve, episodic_bm25_filter, is_index_cold, MAX_QUERY_LEN
 from intelligence.retrieval.abbreviations import expand_abbreviations
@@ -224,7 +224,7 @@ def _autosave_context(result: dict, repo_root: str | None = None) -> None:
         repo_name = _resolve_repo_name(cfg, repo_root)
         # Cross-agent handoff path: intentionally outside .cognirepo/ so sibling agents can read it
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
-        os.makedirs(save_dir, exist_ok=True)
+        ensure_private_dir(save_dir)   # ~/.cognirepo/<repo>/ holds the last query: 0700 (#352)
         org_graph_summary = None
         try:
             from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
@@ -239,7 +239,7 @@ def _autosave_context(result: dict, repo_root: str | None = None) -> None:
             **result,
         }
         with _last_context_lock(save_dir):
-            atomic_json_dump(os.path.join(save_dir, "last_context.json"), out, indent=2, fsync=False)  # best-effort autosave
+            atomic_json_dump(os.path.join(save_dir, "last_context.json"), out, indent=2, fsync=False, mode=PRIVATE_FILE_MODE)  # best-effort autosave
     except Exception:  # pylint: disable=broad-except
         pass  # autosave is always best-effort
 
@@ -271,7 +271,7 @@ def save_query_context(
             return
         repo_name = _resolve_repo_name(cfg, repo_root)
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
-        os.makedirs(save_dir, exist_ok=True)
+        ensure_private_dir(save_dir)   # ~/.cognirepo/<repo>/ holds the last query: 0700 (#352)
         ctx_path = os.path.join(save_dir, "last_context.json")
 
         # Read-modify-write: the existing snapshot is read INSIDE the lock. Reading it before the
@@ -297,7 +297,7 @@ def save_query_context(
                 # Preserve sections from context_pack if present; default to empty
                 "sections": existing.get("sections", []),
             }
-            atomic_json_dump(ctx_path, out, indent=2, fsync=False)  # best-effort autosave
+            atomic_json_dump(ctx_path, out, indent=2, fsync=False, mode=PRIVATE_FILE_MODE)  # best-effort autosave
     except Exception:  # pylint: disable=broad-except
         pass
 
