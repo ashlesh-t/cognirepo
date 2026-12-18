@@ -781,7 +781,7 @@
     },
     {
       "name": "who_calls",
-      "description": "Every caller of a function (call graph, then dynamic-dispatch grep fallback). Expensive on large graphs.",
+      "description": "Return graph callers and `possible_callers` from ambiguous names or text scans. Expensive on large graphs.",
       "inputSchema": {
         "properties": {
           "function_name": {
