@@ -672,6 +672,8 @@ class TestAgentBootstrapFraming:
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.setenv("USERPROFILE", str(fake_home))
         monkeypatch.chdir(cwd_dir)
+        from core.config import repo_registry  # repo_path must be registered (#361/#446)
+        repo_registry.register_repo(str(other_repo))
 
         # Neither config defines project_name
         (a_store / "config.json").write_text('{"autosave_context": true}', encoding="utf-8")
@@ -710,15 +712,21 @@ class TestAgentBootstrapFraming:
             assert not (fake_home / ".cognirepo" / "repo-a" / "last_context.json").exists()
 
     def test_agent_bootstrap_resolves_realpath_for_children(self, tmp_path, monkeypatch):
-        """get_agent_bootstrap must resolve realpath when querying OrgGraph children (#473)."""
+        """A symlinked repo_path looks its children up under the real path (#473)."""
         from unittest.mock import patch, MagicMock
+        from core.config import repo_registry  # repo_path must be registered (#361/#446)
+        fake_home = tmp_path / "home"
         real_repo = tmp_path / "real-repo"
-        real_repo.mkdir()
+        link = tmp_path / "link-to-repo"
         child = tmp_path / "svc-a"
-        child.mkdir()
         store = tmp_path / "store"
-        store.mkdir()
+        for d in (fake_home, real_repo, child, store):
+            d.mkdir()
+        link.symlink_to(real_repo, target_is_directory=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
         monkeypatch.setenv("COGNIREPO_DIR", str(store))
+        repo_registry.register_repo(str(real_repo))
 
         mock_og = MagicMock()
         mock_og.G.nodes.get.return_value = {}
@@ -727,13 +735,11 @@ class TestAgentBootstrapFraming:
         with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
              patch("interface.server.mcp_server._index_is_stale", return_value=False), \
              patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
-             patch("core.config.paths.get_cognirepo_dir_for_repo", return_value=str(store)), \
-             patch("os.path.realpath", return_value="RESOLVED_REALPATH") as mock_rp:
+             patch("core.config.paths.get_cognirepo_dir_for_repo", return_value=str(store)):
             from interface.server.mcp_server import get_agent_bootstrap
-            res = get_agent_bootstrap(repo_path=str(real_repo))
+            res = get_agent_bootstrap(repo_path=str(link))
 
-        mock_rp.assert_called_with(os.path.abspath(str(real_repo)))
-        mock_og.get_children.assert_called_with("RESOLVED_REALPATH")
+        mock_og.get_children.assert_called_with(os.path.realpath(str(real_repo)))
         assert [c["name"] for c in res["child_services"]] == ["svc-a"]
 
 
