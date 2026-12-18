@@ -20,6 +20,27 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
 from core.config.atomic import atomic_write
+from data.graph.behaviour_summary import (
+    DEFAULT_LIMITS,
+    MAX_COOC_PARTNERS,
+    MAX_ERROR_FILES,
+    MAX_FILES_PER_SESSION,
+    MAX_QUERY_HISTORY,
+    MAX_QUERY_TEXT,
+    MAX_RETRIEVED_PER_QUERY,
+    MAX_SESSIONS,
+    MAX_TERM_LENGTH,
+    MAX_TERMS,
+    build_summary_payload,
+    claim_hook_queue,
+    compute_style_metrics,
+    empty_interaction_style,
+    fold_hook_queue_into_data,
+    read_hook_queue,
+    release_hook_queue,
+    update_interaction_style,
+    write_summary,
+)
 from data.graph.knowledge_graph import KnowledgeGraph, NodeType, EdgeType
 from data.graph.graph_utils import make_node_id
 
@@ -69,26 +90,6 @@ def _behaviour_lock():
 # What is lost when a bound is exceeded: the OLDEST entries of that one section (newest kept), nothing
 # else; a feedback call for a pruned query id is ignored (it already is for an unknown id). Overflow is
 # logged (see prune()). To change a bound:  config.json  {"behaviour": {"max_query_history": 5000, ...}}
-DEFAULT_LIMITS = {
-    "max_query_history": 2000,        # query_history entries (newest kept)
-    "max_query_text": 500,            # chars of query text kept per history entry
-    "max_retrieved_per_query": 20,    # symbols / faiss rows kept per history entry
-    "max_sessions": 50,               # session_registry entries (newest kept)
-    "max_files_per_session": 200,     # files_touched per session — also bounds the co-occurrence fan-out
-    "max_cooc_partners": 30,          # strongest co-edited partners kept per file (was: every pair, O(F^2))
-    "max_terms": 500,                 # interaction_style.terminology entries (most frequent kept)
-    "max_error_files": 20,            # distinct files remembered per error type
-}
-# kept as module constants: the defaults, for callers/tests that import them
-MAX_QUERY_HISTORY = DEFAULT_LIMITS["max_query_history"]
-MAX_QUERY_TEXT = DEFAULT_LIMITS["max_query_text"]
-MAX_RETRIEVED_PER_QUERY = DEFAULT_LIMITS["max_retrieved_per_query"]
-MAX_SESSIONS = DEFAULT_LIMITS["max_sessions"]
-MAX_FILES_PER_SESSION = DEFAULT_LIMITS["max_files_per_session"]
-MAX_COOC_PARTNERS = DEFAULT_LIMITS["max_cooc_partners"]
-MAX_TERMS = DEFAULT_LIMITS["max_terms"]
-MAX_TERM_LENGTH = 40
-MAX_ERROR_FILES = DEFAULT_LIMITS["max_error_files"]
 #: a single prune that drops at least this many entries in total is logged at INFO (an overflow or the
 #: first shrink of an old oversized file); routine one-entry trims are DEBUG
 _OVERFLOW_LOG_THRESHOLD = 100
@@ -295,17 +296,38 @@ class BehaviourTracker:
         except (OSError, ValueError):
             return None  # start fresh
 
+    def _sidecar_paths(self, behaviour_path: str | None = None) -> tuple[str, str]:
+        base_dir = os.path.dirname(behaviour_path or _behaviour_file())
+        return (
+            os.path.join(base_dir, "behaviour_summary.json"),
+            os.path.join(base_dir, "behaviour_hook_queue.jsonl"),
+        )
+
     def _load(self) -> None:
         from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
         self._locked = False
+        beh_path = _behaviour_file()
         try:
-            disk = self._read_raw(_behaviour_file())
+            disk = self._read_raw(beh_path)
         except StoreUnreadableError as exc:
             self._locked = True
             disk = None
             log.warning("behaviour.json is locked, it will not be overwritten: %s", exc)
         if disk is not None:
             self.data = disk
+        if not self._locked:
+            # prompts the UserPromptSubmit hook queued since the last save (#384); read-only here,
+            # save() is what takes them off the queue
+            try:
+                entries = read_hook_queue(self._sidecar_paths(beh_path)[1])
+            except StoreUnreadableError:
+                entries = []
+            fold_hook_queue_into_data(
+                self.data,
+                entries,
+                max_query_text=self.__dict__.get("_max_query_text", MAX_QUERY_TEXT),
+            )
+        if disk is not None:
             self.prune()      # an old oversized file shrinks as soon as it is read
 
     def prune(self) -> dict:
@@ -442,6 +464,7 @@ class BehaviourTracker:
         """
         path = _behaviour_file()
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        summary_path, qpath = self._sidecar_paths(path)
         with _behaviour_lock():
             from core.config.safe_read import StoreUnreadableError  # pylint: disable=import-outside-toplevel
             if getattr(self, "_locked", False):
@@ -452,6 +475,12 @@ class BehaviourTracker:
                 raise
             if disk is not None:
                 self._merge_from_disk(disk)
+            entries = claim_hook_queue(qpath)
+            fold_hook_queue_into_data(
+                self.data,
+                entries,
+                max_query_text=self.__dict__.get("_max_query_text", MAX_QUERY_TEXT),
+            )
             self.prune()      # after the merge: a stale writer must not bring pruned entries back
             self.data["updated_at"] = _now()
             # compact: indent=2 alone added ~30% to a file that is rewritten whole on every save
@@ -459,6 +488,11 @@ class BehaviourTracker:
             from core.security.store_crypto import encode_store  # pylint: disable=import-outside-toplevel
             # raises if encryption is on but fails: never fall back to plaintext
             atomic_write(path, encode_store(raw))
+            try:
+                write_summary(build_summary_payload(self.data), summary_path)
+            except OSError:
+                pass      # the summary is derived data; the hook rebuilds it
+            release_hook_queue(qpath)    # behaviour.json now holds what the queue held
 
     # ── query tracking ────────────────────────────────────────────────────────
 
@@ -483,48 +517,14 @@ class BehaviourTracker:
         }
 
         # ── interaction style: buffer query text ─────────────────────────────
-        style = self.data.setdefault("interaction_style", {
-            "query_patterns": [], "terminology": {},
-            "preferred_depth": "unknown", "last_summarized": None,
-            "question_types": {}, "framing_hints": "",
-        })
-        patterns: list = style.setdefault("query_patterns", [])
-        patterns.append(query_text)
-        if len(patterns) > 50:
-            patterns.pop(0)  # keep last 50
-        # crude term frequency (split on non-alpha, skip short words)
-        terms: dict = style.setdefault("terminology", {})
-        for word in query_text.lower().split():
-            word = word.strip(".,!?;:()'\"")
-            if len(word) > 3:
-                term = word[:MAX_TERM_LENGTH]
-                terms[term] = terms.get(term, 0) + 1
-        # infer preferred depth from median query length
-        avg_len = sum(len(q) for q in patterns) / max(len(patterns), 1)
-        style["preferred_depth"] = (
-            "detailed" if avg_len > 120
-            else "concise" if avg_len < 40
-            else "medium"
+        style = self.data.setdefault("interaction_style", empty_interaction_style())
+        update_interaction_style(
+            style,
+            query_text,
+            max_query_text=self.__dict__.get("_max_query_text", MAX_QUERY_TEXT),
+            max_terms=None,
         )
-        # question type detection
-        q_lower = query_text.lower().strip()
-        qtypes: dict = style.setdefault("question_types", {})
-        _QTYPE_PATTERNS = [
-            ("why",     r"^why\b"),
-            ("what",    r"^what\b"),
-            ("how",     r"^how\b"),
-            ("fix",     r"^(fix|debug|resolve|solve|error|bug)\b"),
-            ("explain", r"^(explain|describe|tell me about|what does)\b"),
-            ("where",   r"^where\b"),
-            ("refactor",r"^(refactor|improve|optimize|simplify|clean)\b"),
-            ("add",     r"^(add|implement|create|write|build)\b"),
-        ]
-        for qtype, pattern in _QTYPE_PATTERNS:
-            if re.search(pattern, q_lower):
-                qtypes[qtype] = qtypes.get(qtype, 0) + 1
-                break
-        else:
-            qtypes["other"] = qtypes.get("other", 0) + 1
+        patterns = style["query_patterns"]
 
         # graph: add QUERY node and edges to each retrieved symbol
         q_node = make_node_id("QUERY", query_id)
@@ -662,38 +662,10 @@ class BehaviourTracker:
         """
         style = self.data.get("interaction_style", {})
         qtypes: dict = style.get("question_types", {})
-        terms: dict = style.get("terminology", {})
         patterns: list = style.get("query_patterns", [])
         depth = style.get("preferred_depth", "unknown")
 
-        # Top question type
-        top_qtype = max(qtypes, key=qtypes.get, default="unknown") if qtypes else "unknown"
-
-        # Top 10 domain terms (exclude stopwords already filtered)
-        top_terms = sorted(terms, key=lambda k: terms[k], reverse=True)[:10]
-
-        # Infer code-focus: queries containing identifiers (snake_case or CamelCase)
-        _ID_RE = re.compile(r'\b[a-z][a-z_]+[a-z]\b|[A-Z][a-zA-Z]+')
-        code_queries = sum(1 for q in patterns if _ID_RE.search(q))
-        code_focus_pct = round(100 * code_queries / max(len(patterns), 1))
-
-        # Build framing hints string
-        hints_parts = []
-        if depth != "unknown":
-            hints_parts.append(f"prefers {depth} responses")
-        if top_qtype not in ("unknown", "other"):
-            hints_parts.append(f"often asks '{top_qtype}' questions")
-        if code_focus_pct > 60:
-            hints_parts.append("focuses on code/symbols, not prose")
-        if top_terms:
-            hints_parts.append(f"domain vocabulary: {', '.join(t[:MAX_TERM_LENGTH] for t in top_terms[:5])}")
-
-        # Use cached snapshot when patterns were cleared after summarization
-        framing_hints = (
-            "; ".join(hints_parts)
-            if hints_parts
-            else style.get("framing_hints") or "no profile yet"
-        )
+        top_qtype, top_terms, code_focus_pct, framing_hints = compute_style_metrics(style)
 
         sample_queries = patterns[-3:] if patterns else []
         explicit_preferences = self.get_preferences()
