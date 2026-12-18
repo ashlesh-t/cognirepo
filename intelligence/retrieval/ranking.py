@@ -53,7 +53,7 @@ def query_mentions_tests(query: str) -> bool:
     return bool(query and _TEST_QUERY_RE.search(query))
 
 
-def test_path_weight(path: str, query: str = "") -> float:
+def weight_for_path(path: str, query: str = "") -> float:
     """Score multiplier for `path` under `query` (1.0 = unchanged)."""
     if is_test_path(path) and not query_mentions_tests(query):
         return TEST_PATH_WEIGHT
@@ -62,4 +62,4 @@ def test_path_weight(path: str, query: str = "") -> float:
 
 def downweight_test_score(score: float, path: str, query: str = "") -> float:
     """Apply the test-path weight to a relevance score."""
-    return score * test_path_weight(path, query)
+    return score * weight_for_path(path, query)
