@@ -319,6 +319,9 @@ _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
     "kotlin": frozenset({"object_declaration", "companion_object"}),
+    # C++ struct/enum definitions; uses and forward declarations share these
+    # node types, so _walk_ts only emits them when the node has a body
+    "cpp": frozenset({"struct_specifier", "enum_specifier"}),
 }
 
 # Function nodes with no `name` field, named after their keyword token instead.
@@ -994,6 +997,12 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
         name_node = node.child_by_field_name("name")
         cls_name = _ts_text(name_node, source) if name_node and not name_node.is_missing else None
+        if node.type in ("struct_specifier", "enum_specifier") and (
+            node.child_by_field_name("body") is None
+        ):
+            # C++ use (`struct Point p;`) or forward declaration (`struct Point;`),
+            # not a definition — no symbol (children are still walked below)
+            cls_name = None
         if cls_name is None and node.type == "companion_object":
             # Kotlin's implicit name for an unnamed companion object, qualified by its class
             cls_name = _owner_qualified(node, source, lang, "Companion")
