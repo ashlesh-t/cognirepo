@@ -314,6 +314,78 @@ class TestConformance:
         assert results["networkx"]["edges"] == [("center", "leaf1"), ("center", "leaf2")]
         assert results["networkx"]["truncated"] is False
 
+    def test_filtered_builtins_take_no_max_nodes_slots(self, use, tmp_path):
+        """#487: filtered builtin CONCEPTs never consume max_nodes slots on either backend."""
+        builtins = ["symbol::len", "symbol::str", "symbol::dict", "symbol::print"]
+        reals = ["mod.py::len", "mod.py::fn1", "mod.py::fn2", "mod.py::fn3", "mod.py::fn4"]
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            g = KnowledgeGraph()
+            g.add_node("center", NodeType.FUNCTION)
+            for b in builtins:
+                g.add_node(b, NodeType.CONCEPT)
+            for r in reals:
+                g.add_node(r, NodeType.FUNCTION)
+            edges = [("center", b, EdgeType.CALLS) for b in builtins]
+            edges += [("center", r, EdgeType.CALLS) for r in reals]
+            # Give builtins higher degree than real nodes so descending-degree order hits them first.
+            for b in builtins:
+                for k in range(3):
+                    helper = f"other_{b}_{k}"
+                    g.add_node(helper, NodeType.FUNCTION)
+                    g.add_edge(helper, b, EdgeType.CALLS)
+            for src, dst, rel in (edges if name == "networkx" else reversed(edges)):
+                g.add_edge(src, dst, rel)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()
+            sub = g.subgraph_around("center", radius=1, max_nodes=4)
+            results[name] = {
+                "nodes": [n["node_id"] for n in sub["nodes"]],
+                "edges": [(e["src"], e["dst"]) for e in sub["edges"]],
+                "truncated": sub["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        assert len(results["networkx"]["nodes"]) == 4
+        assert results["networkx"]["nodes"][0] == "center"
+        assert results["networkx"]["truncated"] is True
+        assert not (set(results["networkx"]["nodes"]) & set(builtins))
+        assert set(results["networkx"]["nodes"][1:]).issubset(set(reals))
+
+    def test_builtin_start_node_is_still_returned(self, use, tmp_path):
+        """#487: calling subgraph_around on a builtin CONCEPT still returns the start node."""
+        results = {}
+        for name in BACKENDS:
+            _fresh_store(tmp_path, name)
+            use(name)
+            g = KnowledgeGraph()
+            g.add_node("symbol::len", NodeType.CONCEPT)
+            g.add_node("symbol::str", NodeType.CONCEPT)
+            g.add_node("mod.py::caller", NodeType.FUNCTION)
+            g.add_edge("mod.py::caller", "symbol::len", EdgeType.CALLS)
+            g.add_edge("symbol::len", "symbol::str", EdgeType.RELATES_TO)
+            g.save()
+            if name == "sqlite":
+                g.close()
+            g = KnowledgeGraph()
+            sub = g.subgraph_around("symbol::len", radius=1, max_nodes=5)
+            results[name] = {
+                "nodes": [n["node_id"] for n in sub["nodes"]],
+                "edges": [(e["src"], e["dst"]) for e in sub["edges"]],
+                "truncated": sub["truncated"],
+            }
+            if name == "sqlite":
+                g.close()
+        assert results["sqlite"] == results["networkx"]
+        assert results["networkx"]["nodes"] == ["symbol::len", "mod.py::caller"]
+        assert results["networkx"]["edges"] == [("mod.py::caller", "symbol::len")]
+        assert results["networkx"]["truncated"] is False
+
     def test_remove_file_nodes_keeps_callers_on_a_stub(self, use, tmp_path):
         results = {}
         for name in BACKENDS:
