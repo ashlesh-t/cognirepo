@@ -60,6 +60,8 @@ vendors' terms for driving a consumer login from a third-party tool are reported
 and `gemini` (hence `--accept-terms-risk`); that is your decision and risk, and an API key avoids it.
 `~/.cognirepo/provider_status.json` (0600) holds versions and readiness only, never credentials.
 
+**File permissions (#352).** The stores that hold your queries and memories are written 0600 inside 0700 directories: the global `~/.cognirepo/` and its `ui/`, `~/.cognirepo/<repo>/last_context.json` and its directory, `orgs.json`, and a repo's `memory/episodic.json` and `memory/semantic_metadata.json`. Stores written by an earlier version may still be 0644/0755; each is tightened the next time CogniRepo writes it, and `cognirepo doctor` lists the ones that are still readable by other users with the `chmod` command to fix them.
+
 `cognirepo models refresh` (opt-in, never run automatically) sends one list request per provider that has a key, to that
 provider's own API, with the key in a request header. Only model ids come back; the cache stores a short hash of the key,
 never the key.

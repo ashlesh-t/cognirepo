@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from core.config.atomic import atomic_json_dump
+from core.config.atomic import atomic_json_dump, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.lock import store_lock
 from core.config.paths import get_orgs_path
 
@@ -89,7 +89,7 @@ def _load_orgs() -> dict:
                 dirty = True
         if dirty:
             try:
-                atomic_json_dump(get_orgs_path(), data, indent=2)
+                atomic_json_dump(get_orgs_path(), data, indent=2, mode=PRIVATE_FILE_MODE)
             except OSError:
                 pass
         return data
@@ -98,9 +98,9 @@ def _load_orgs() -> dict:
 def _save_orgs(orgs: dict) -> None:
     """Write orgs.json. Callers must hold _orgs_lock(). This function does not lock on its own."""
     path = get_orgs_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    ensure_private_dir(os.path.dirname(path))
     try:
-        atomic_json_dump(path, orgs, indent=2)
+        atomic_json_dump(path, orgs, indent=2, mode=PRIVATE_FILE_MODE)
     except OSError as exc:
         logger.error("Failed to save orgs.json: %s", exc)
 
