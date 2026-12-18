@@ -88,3 +88,24 @@ def test_mcp_link_repos_does_not_restore_removed_edge(tmp_path, monkeypatch):
     assert final.G.has_edge(c, d)
     assert not final.G.has_edge(a, b)
     org_graph.invalidate_org_graph()
+
+
+def test_read_path_sees_edge_removed_by_another_process(tmp_path, monkeypatch):
+    from data.graph import org_graph
+
+    monkeypatch.setenv("COGNIREPO_ORG_GRAPH", str(tmp_path / "org_graph.pkl"))
+    a, b = str(tmp_path / "a"), str(tmp_path / "b")
+
+    first = org_graph.OrgGraph()
+    first.link(a, b)
+    first.save()
+    org_graph.invalidate_org_graph()
+    assert org_graph.get_org_graph().G.has_edge(a, b)  # cached, as in a running server
+
+    other = org_graph.OrgGraph()  # the CLI, in another process
+    other.unlink(a, b)
+    other.save(removed=[(a, b), (b, a)])
+
+    # the org_* read tools all call get_org_graph(), so they stop reporting the edge
+    assert not org_graph.get_org_graph().G.has_edge(a, b)
+    org_graph.invalidate_org_graph()
