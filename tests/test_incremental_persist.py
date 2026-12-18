@@ -164,6 +164,39 @@ class TestChangedOnly:
         locs = _fresh_process_lookup(indexed_repo, "from_changed_only")
         assert [loc["file"] for loc in locs] == ["fresh.py"]
 
+    def test_who_calls_reports_ambiguous_call_added_by_incremental_index(self, tmp_path, monkeypatch, no_model):
+        pytest.importorskip("tree_sitter_java")
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+        from interface.server.mcp_server import who_calls
+
+        monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+        (tmp_path / "A.java").write_text("class A { void runTask() {} }\n", encoding="utf-8")
+        (tmp_path / "B.java").write_text("class B { void runTask() {} }\n", encoding="utf-8")
+        caller = tmp_path / "C.java"
+        caller.write_text("class C { void run(A x) {} }\n", encoding="utf-8")
+        _git("init", "-q")
+        _git("add", "A.java", "B.java", "C.java")
+        _git("commit", "-qm", "init")
+
+        graph = KnowledgeGraph()
+        indexer = ASTIndexer(graph=graph)
+        indexer.index_repo(str(tmp_path), embed=False)
+        assert not graph.node_exists("symbol::runTask")
+        indexer.save()
+        graph.save()
+
+        caller.write_text("class C { void run(A x) { x.runTask(); } }\n", encoding="utf-8")
+        _run_cli(monkeypatch, "index-repo", "--changed-only", "--no-embed")
+
+        result = who_calls("runTask")
+
+        assert result["local_callers"] == []
+        assert result["possible_callers"] == [{
+            "caller": "C.java::run", "file": "C.java", "line": 1, "found_via": "ambiguous_name",
+        }]
+        assert "possible_callers" in result["coverage_note"]
+
     def test_git_mv_drops_the_old_paths_symbols(self, indexed_repo, monkeypatch):
         """COG-34: a rename must leave the same symbol set as a full re-index."""
         self._git_repo(indexed_repo)
