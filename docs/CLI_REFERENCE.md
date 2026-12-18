@@ -345,6 +345,8 @@ cognirepo benchmark [OPTIONS]
 | `--json` | `False` | Output raw JSON instead of the report |
 | `--compare` | `False` | Compare with the previous run |
 
+`token_reduction_pct` compares `context_pack` with reading the source files that contain the query keyword. "Source files" means every language CogniRepo indexes (not only Python), minus the directories the indexer skips. When no benchmark query matches any source file, `token_reduction_pct` is `null` (`n/a` in the report) and `token_reduction_note` says why, instead of `0.0`.
+
 ---
 
 ## cognirepo search-docs
