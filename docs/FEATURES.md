@@ -18,7 +18,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | `retrieve_memory(query, top_k)` | ✅ | `interface/tools/retrieve_memory.py` | FAISS cosine similarity via `SemanticMemory.retrieve()` |
 | `store_memory(text, source)` | ✅ | `interface/tools/store_memory.py` | Embeds + stores to FAISS; logs to episodic |
 | `log_episode(event, metadata)` | ✅ | `data/memory/episodic_memory.py::log_event()` | Append-only JSONL with timestamp chain |
-| `search_docs(query)` | ✅ | `intelligence/retrieval/docs_search.py` | Full-text search over all `.md` files, returns file+line+snippet |
+| `search_docs(query)` | ✅ | `intelligence/retrieval/docs_search.py` | Full-text search over `.md`, `.rst`, and `.txt` docs, relevance-ranked and interleaved across files |
 | `episodic_search(query, limit)` | ✅ | `data/memory/episodic_memory.py::search_episodes()` | BM25Okapi ranked; module-level corpus cache with TTL |
 | `graph_stats()` | ✅ | `interface/server/mcp_server.py` → `KnowledgeGraph.stats()` + `integrity_report()` | Node/edge counts, index freshness, integrity (orphans, dangling_files, swept_at) |
 | `semantic_search_code(query, language, top_k)` | ✅ | `interface/tools/semantic_search_code.py` | FAISS search filtered to code-type entries; language filter optional |

@@ -279,7 +279,7 @@ All 36 tools are available to Claude, Cursor, and any MCP-compatible client.
 | `who_calls(function_name)` | Trace callers + dynamic dispatch fallback | Impact analysis, refactoring |
 | `search_token(word)` | Word-level reverse index across names, docs, comments | Finding where a concept lives |
 | `retrieve_memory(query, top_k=5)` | Semantic similarity search over stored memories | Before answering — pull past context |
-| `search_docs(query)` | Full-text search in all `.md` files | Documentation lookups |
+| `search_docs(query)` | Full-text search across `.md`, `.rst`, and `.txt` docs | Documentation lookups |
 | `semantic_search_code(query, language=None)` | Vector search over code symbols only | Code-specific semantic queries |
 | `subgraph(entity, depth=2)` | Local knowledge graph neighbourhood | Understand symbol relationships |
 | `graph_stats()` | Node/edge count and graph health | Check if graph has data |

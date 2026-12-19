@@ -5,18 +5,20 @@
 # Licensed under MIT. See LICENSE file in repository root.
 
 """
-Module for searching through markdown files in the repository.
+Module for searching through documentation files (``.md``, ``.rst``, ``.txt``)
+in the repository.
 
 Returns content snippets (not just file paths) so callers can display
 matching text alongside the file location — similar to ``grep -C 2``.
 
 Search strategy (two-pass):
   1. Reverse-index fast path: extract tokens from query, look up in
-     ast_index.json reverse_index for matching .md entries — O(1) per token.
-  2. Full-text recursive walk: os.walk starting at "." catches all .md files
+     ast_index.json reverse_index for matching doc entries — O(1) per token.
+  2. Full-text recursive walk: os.walk starting at "." catches all doc files
      including those deep inside the repo tree.
 
-Results are deduplicated (same file:line pair only appears once).
+Non-overlapping snippets are ranked by per-file relevance and interleaved
+across files so one high-count file cannot monopolize ``top_k``.
 Each result dict has keys: ``path``, ``line`` (1-based), ``context`` (str).
 """
 from __future__ import annotations
@@ -28,7 +30,32 @@ from core.config.paths import get_path
 
 def _ast_index_file() -> str:
     return get_path("index/ast_index.json")
-_SKIP_DIRS = {".git", "venv", ".venv", "__pycache__", "node_modules"}
+_SKIP_DIRS = {
+    ".git",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".eggs",
+    "dist",
+    "build",
+}
+_SKIP_DIR_SUFFIXES = (".egg-info", ".dist-info")
+# Known generated or packaging .txt files that are not documentation
+_SKIP_TXT_NAMES = {
+    "cmakelists.txt",
+    "sources.txt",
+    "top_level.txt",
+    "dependency_links.txt",
+    "entry_points.txt",
+    "requires.txt",
+    "robots.txt",
+}
+_SKIP_TXT_PREFIXES = ("requirements", "constraints")
 # .cognirepo is internal storage (FAISS/graph/index state) and stays out of doc
 # search, EXCEPT .cognirepo/docs/ — generated markdown twins (COGNIREPO-303)
 # that must be dogfoodable via search_docs.
@@ -56,14 +83,27 @@ _DOC_EXTENSIONS = (".md", ".rst", ".txt")
 _MIN_DOC_SCORE = 0.05
 
 
+def _should_skip_dir(dirname: str) -> bool:
+    """Return True if *dirname* is a build/cache/generated directory to skip."""
+    return dirname in _SKIP_DIRS or dirname.endswith(_SKIP_DIR_SUFFIXES)
+
+
 def _should_skip_file(path: str) -> bool:
     """Return True if the file should be excluded from doc search results."""
     basename = os.path.basename(path)
     if any(sub in basename for sub in _SKIP_FILE_SUBSTRINGS):
         return True
-    # Skip boilerplate directories (.github, .gitlab, …)
+    basename_lower = basename.lower()
+    if basename_lower in _SKIP_TXT_NAMES or (
+        basename_lower.endswith(".txt") and basename_lower.startswith(_SKIP_TXT_PREFIXES)
+    ):
+        return True
+    # Skip boilerplate directories (.github, .gitlab, …) and generated dirs
     norm = path.replace("\\", "/")
-    return any(frag in norm for frag in _SKIP_PATH_FRAGMENTS)
+    if any(frag in norm for frag in _SKIP_PATH_FRAGMENTS):
+        return True
+    parent_parts = [p for p in norm.split("/")[:-1] if p not in ("", ".")]
+    return any(_should_skip_dir(part) for part in parent_parts)
 
 
 # ── snippet extractor ─────────────────────────────────────────────────────────
@@ -84,17 +124,19 @@ def _extract_snippets(path: str, query: str) -> list[dict]:
 
     q_lower = query.lower()
     results: list[dict] = []
-    seen_lines: set[int] = set()
+    last_window_end = -1
 
     for i, line in enumerate(lines):
         if q_lower not in line.lower():
             continue
-        if i in seen_lines:
+        # Skip matches already covered by the previous snippet's context window
+        # so adjacent matching lines do not emit redundant overlapping text.
+        if i < last_window_end:
             continue
-        seen_lines.add(i)
 
         start = max(0, i - _CONTEXT_LINES)
         end = min(len(lines), i + _CONTEXT_LINES + 1)
+        last_window_end = end
         context_block = "".join(lines[start:end]).rstrip()
 
         results.append({
@@ -110,8 +152,8 @@ def _extract_snippets(path: str, query: str) -> list[dict]:
 
 def search_docs(query: str) -> list[dict]:
     """
-    Search for *query* in all ``.md`` files under the current directory tree
-    (recursively) and return a list of match dicts.
+    Search for *query* in ``.md``, ``.rst``, and ``.txt`` documentation files
+    under the current directory tree (recursively) and return a list of match dicts.
 
     Search strategy (three-pass):
     0. Semantic vector search against doc chunks stored by DocIngester (primary).
@@ -187,7 +229,7 @@ def search_docs(query: str) -> list[dict]:
 
     # ── pass 2: full recursive walk — covers the whole repo tree ──────────────
     for root, dirnames, files in os.walk("."):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
         if os.path.basename(root) == _COGNIREPO_DIR:
             dirnames[:] = [d for d in dirnames if d == _COGNIREPO_ALLOWED_SUBDIR]
             continue
@@ -208,8 +250,7 @@ def search_docs(query: str) -> list[dict]:
 
     # ── extract snippets from every string-match candidate & rank by relevance ─
     q_lower = query.lower()
-    file_relevance: dict[str, tuple[int, int]] = {}
-    text_results: list[dict] = []
+    ranked_files: list[tuple[tuple[int, int, str], list[dict]]] = []
     for path in sorted(candidate_paths):
         snippets = _extract_snippets(path, query)
         if not snippets:
@@ -225,19 +266,16 @@ def search_docs(query: str) -> list[dict]:
             for line in content.splitlines()
             if line.lstrip().startswith("#") and q_lower in line.lower()
         )
-        file_relevance[path] = (total_occurrences, heading_hits)
-        text_results.extend(snippets)
+        ranked_files.append(((-total_occurrences, -heading_hits, path), snippets))
 
-    # Sort: semantic results first (by descending score), then text matches by
-    # file relevance (total occurrences, heading hits) with path+line tie-break.
+    # Sort: semantic results first (by descending score), then interleave
+    # non-overlapping text snippets across files ranked by relevance so the
+    # highest-count file comes first without monopolizing top_k.
     results.sort(key=lambda r: (-r.get("score", 0.0), r["path"], r["line"]))
-    text_results.sort(
-        key=lambda r: (
-            -file_relevance.get(r["path"], (0, 0))[0],
-            -file_relevance.get(r["path"], (0, 0))[1],
-            r["path"],
-            r["line"],
-        )
-    )
-    results.extend(text_results)
+    ranked_files.sort(key=lambda item: item[0])
+    max_snippets = max((len(snips) for _, snips in ranked_files), default=0)
+    for slot in range(max_snippets):
+        for _, snips in ranked_files:
+            if slot < len(snips):
+                results.append(snips[slot])
     return results
