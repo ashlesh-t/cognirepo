@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -188,11 +189,11 @@ def measure_token_reduction(queries: list[str]) -> dict:
             f"({exts}) in this repo, so there is no raw-read baseline to compare against"
             + (f"; {len(skipped)} more were skipped (memory pressure)" if skipped else "")
         )
-        print(f"  ⚠  Token reduction {note}", flush=True)
+        print(f"  ⚠  Token reduction {note}", file=sys.stderr, flush=True)
     if skipped:
         print(f"  ⚠  {len(skipped)} quer{'y' if len(skipped)==1 else 'ies'} skipped "
               f"(CogniRepo server under memory pressure). Run: cognirepo server restart",
-              flush=True)
+              file=sys.stderr, flush=True)
     return {
         "token_reduction_pct": avg_naive,
         "token_reduction_vs_targeted_pct": avg_targeted,
@@ -533,11 +534,11 @@ def run_benchmark() -> dict:
     """Run all benchmarks and return a consolidated metrics dict."""
     from data.memory.circuit_breaker import CircuitOpenError
 
-    print("Running CogniRepo benchmark...", flush=True)
+    print("Running CogniRepo benchmark...", file=sys.stderr, flush=True)
 
     _repo_queries = _sample_repo_queries(5)
 
-    print("  [1/7] Token reduction...", flush=True)
+    print("  [1/7] Token reduction...", file=sys.stderr, flush=True)
     try:
         token_metrics = measure_token_reduction(_repo_queries)
     except CircuitOpenError as _cb_err:
@@ -545,7 +546,7 @@ def run_benchmark() -> dict:
             f"\n⚠  Benchmark aborted at step [1/7]: CogniRepo server is under memory pressure.\n"
             f"   Error: {_cb_err}\n"
             f"   Fix:   cognirepo server restart\n",
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return {"aborted": True, "reason": "circuit_open", "detail": str(_cb_err)}
 
@@ -554,24 +555,24 @@ def run_benchmark() -> dict:
     # Previously only step 1 was guarded — a breaker trip at step 4
     # (memory recall → store_memory) escaped as a raw traceback.
     try:
-        print("  [2/7] Symbol lookup latency...", flush=True)
+        print("  [2/7] Symbol lookup latency...", file=sys.stderr, flush=True)
         _repo_symbols = _sample_repo_symbols(5)
         lookup_metrics = measure_symbol_lookup(_repo_symbols)
         grep_metrics = measure_grep_equivalent(_repo_symbols[:2])  # grep is slow; test 2
 
-        print("  [3/7] Cache speedup...", flush=True)
+        print("  [3/7] Cache speedup...", file=sys.stderr, flush=True)
         cache_metrics = measure_cache_speedup(_repo_queries[:3])
 
-        print("  [4/7] Memory recall...", flush=True)
+        print("  [4/7] Memory recall...", file=sys.stderr, flush=True)
         recall_metrics = measure_memory_recall(_benchmark_memories())
 
-        print("  [5/7] Context relevance...", flush=True)
+        print("  [5/7] Context relevance...", file=sys.stderr, flush=True)
         relevance_metrics = measure_context_relevance(_repo_queries)
 
-        print("  [6/7] Precision@k (golden set)...", flush=True)
+        print("  [6/7] Precision@k (golden set)...", file=sys.stderr, flush=True)
         precision_metrics = measure_precision_at_k()
 
-        print("  [7/7] Latency histogram...", flush=True)
+        print("  [7/7] Latency histogram...", file=sys.stderr, flush=True)
         # Use first 5 golden queries × 3 repeats — enough for p50/p95 without being slow
         import os as _os
         _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
@@ -591,7 +592,7 @@ def run_benchmark() -> dict:
             f"   Partial result: token_reduction_pct={token_metrics.get('token_reduction_pct')}\n"
             f"   Error: {_cb_err}\n"
             f"   Fix:   cognirepo server restart\n",
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return {
             "aborted": True,
@@ -663,15 +664,17 @@ def print_report(metrics: dict, compare: dict | None = None) -> None:
     print("  CogniRepo Benchmark Report")
     print("═" * 62)
 
-    def _row(label: str, value, unit: str = "", prev=None, higher_is_better: bool = True):
+    def _row(label: str, value, unit: str = "", prev=None, fmt: str = ".1f"):
         arrow = ""
-        if prev is not None and isinstance(value, (int, float)) and isinstance(prev, (int, float)):
+        if isinstance(value, (int, float)) and isinstance(prev, (int, float)):
             diff = value - prev
-            if abs(diff) > 0.01:
-                symbol = "▲" if diff > 0 else "▼"
-                color = symbol if (diff > 0) == higher_is_better else symbol
-                arrow = f"  {color} {abs(diff):.1f}{unit} vs last run"
-        print(f"  {label:<38} {value!s:>8}{unit}{arrow}")
+            suffix = unit
+            if fmt.endswith("%"):
+                diff *= 100
+                suffix = " pp"
+            arrow = f"  {diff:+.4g}{suffix} vs last run"
+        rendered = format(value, fmt) if isinstance(value, (int, float)) else str(value)
+        print(f"  {label:<38} {rendered:>8}{unit}{arrow}")
 
     prev = compare or {}
     _tr = metrics.get("token_reduction_pct")
@@ -680,39 +683,38 @@ def print_report(metrics: dict, compare: dict | None = None) -> None:
         if metrics.get("token_reduction_note"):
             print(f"    {metrics['token_reduction_note']}")
     else:
-        _row("Token reduction (vs raw file read)", f"{_tr:.1f}", "%", prev.get("token_reduction_pct"))
-    _row("Symbol lookup latency (mean)",       f"{metrics['symbol_lookup_ms']:.2f}", " ms",
-         prev.get("symbol_lookup_ms"), higher_is_better=False)
-    _row("grep equivalent latency (mean)",     f"{metrics['grep_ms']:.0f}", " ms",
-         prev.get("grep_ms"), higher_is_better=False)
-    _row("Lookup speedup vs grep",             f"{metrics['lookup_speedup_vs_grep_x']:.0f}", "x",
-         prev.get("lookup_speedup_vs_grep_x"))
-    _row("Cache speedup (warm vs cold)",       f"{metrics['cache_speedup_x']:.0f}", "x",
-         prev.get("cache_speedup_x"))
-    _row("Memory recall@1",                   f"{metrics['memory_recall_at_1']:.0%}", "",
-         prev.get("memory_recall_at_1"))
-    _row("Memory recall@3",                   f"{metrics['memory_recall_at_3']:.0%}", "",
-         prev.get("memory_recall_at_3"))
-    _row("Context relevance",                 f"{metrics['context_relevance_pct']:.1f}", "%",
-         prev.get("context_relevance_pct"))
-    _row("Symbol hit rate",                   f"{metrics['symbol_hit_rate']:.0%}", "",
-         prev.get("symbol_hit_rate"))
+        _row("Token reduction (vs raw file read)", _tr, "%", prev.get("token_reduction_pct"), fmt=".1f")
+    _row("Symbol lookup latency (mean)",       metrics['symbol_lookup_ms'], " ms", prev.get("symbol_lookup_ms"), fmt=".2f")
+    _row("grep equivalent latency (mean)",     metrics['grep_ms'], " ms", prev.get("grep_ms"), fmt=".0f")
+    _row("Lookup speedup vs grep",             metrics['lookup_speedup_vs_grep_x'], "x", prev.get("lookup_speedup_vs_grep_x"), fmt=".0f")
+    _row("Cache speedup (warm vs cold)",       metrics['cache_speedup_x'], "x", prev.get("cache_speedup_x"), fmt=".0f")
+    _row("Memory recall@1",                   metrics['memory_recall_at_1'], "", prev.get("memory_recall_at_1"), fmt=".0%")
+    _row("Memory recall@3",                   metrics['memory_recall_at_3'], "", prev.get("memory_recall_at_3"), fmt=".0%")
+    _row("Context relevance",                 metrics['context_relevance_pct'], "%", prev.get("context_relevance_pct"), fmt=".1f")
+    _row("Symbol hit rate",                   metrics['symbol_hit_rate'], "", prev.get("symbol_hit_rate"), fmt=".0%")
     if "precision_at_1" in metrics:
-        _row("Precision@1 (golden set)",          f"{metrics['precision_at_1']:.0%}", "",
-             prev.get("precision_at_1"))
-        _row("Precision@3 (golden set)",          f"{metrics['precision_at_3']:.0%}", "",
-             prev.get("precision_at_3"))
+        _row("Precision@1 (golden set)",          metrics['precision_at_1'], "", prev.get("precision_at_1"), fmt=".0%")
+        _row("Precision@3 (golden set)",          metrics['precision_at_3'], "", prev.get("precision_at_3"), fmt=".0%")
     if "latency_p50_ms" in metrics:
-        _row("Latency p50",                       f"{metrics['latency_p50_ms']:.0f}", " ms",
-             prev.get("latency_p50_ms"), higher_is_better=False)
-        _row("Latency p95",                       f"{metrics['latency_p95_ms']:.0f}", " ms",
-             prev.get("latency_p95_ms"), higher_is_better=False)
-        _row("Latency p99",                       f"{metrics['latency_p99_ms']:.0f}", " ms",
-             prev.get("latency_p99_ms"), higher_is_better=False)
+        _row("Latency p50",                       metrics['latency_p50_ms'], " ms", prev.get("latency_p50_ms"), fmt=".0f")
+        _row("Latency p95",                       metrics['latency_p95_ms'], " ms", prev.get("latency_p95_ms"), fmt=".0f")
+        _row("Latency p99",                       metrics['latency_p99_ms'], " ms", prev.get("latency_p99_ms"), fmt=".0f")
 
     print("─" * 62)
     print(f"  Timestamp: {metrics['timestamp']}")
     print("═" * 62)
+
+
+def run_and_report(*, as_json: bool, compare: bool) -> None:
+    """Read history before run_benchmark appends the current result."""
+    previous = load_last_run() if compare and not as_json else None
+    metrics = run_benchmark()
+    if as_json:
+        print(json.dumps({k: v for k, v in metrics.items() if k != "_details"}, indent=2))
+    elif not metrics.get("aborted"):
+        if compare and not previous:
+            print("No previous benchmark run available.")
+        print_report(metrics, compare=previous)
 
 
 if __name__ == "__main__":
@@ -722,10 +724,4 @@ if __name__ == "__main__":
     parser.add_argument("--compare", action="store_true", help="Compare with last run")
     args = parser.parse_args()
 
-    _results = run_benchmark()
-
-    if args.json:
-        print(json.dumps({k: v for k, v in _results.items() if k != "_details"}, indent=2))
-    else:
-        _prev = load_last_run() if args.compare else None
-        print_report(_results, compare=_prev)
+    run_and_report(as_json=args.json, compare=args.compare)
