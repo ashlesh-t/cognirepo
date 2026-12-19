@@ -112,9 +112,12 @@ Use before refactoring.
 
 `local_callers` contains graph callers. An edge attached to a name with multiple definitions
 goes in `possible_callers` with `found_via: "ambiguous_name"` unless it also has a resolved
-edge. With at most two local callers, the tool can also scan source text for dynamic dispatch
-and same-name Go or JVM method calls. Text matches inside an indexed caller's line range are
-omitted when that caller is already represented in either list.
+edge. For an indexed JavaScript or TypeScript field such as `Button.onClick`, callers of
+the bare name `onClick` are also possible callers (`found_via: "name_only"`). The graph
+does not identify the receiver of `this.onClick()`. With at most two local callers,
+the tool can also scan source text for dynamic dispatch and same-name Go or JVM method calls.
+Text matches inside an indexed caller's line range are omitted when that caller
+is already represented in either list.
 
 **Input:**
 ```json
