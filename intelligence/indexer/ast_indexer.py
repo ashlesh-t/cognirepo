@@ -573,6 +573,7 @@ def _ts_docstring(node, source: bytes, ext: str) -> str:
 
 # Ruby callees that are language/runtime machinery rather than user symbols.
 _RUBY_NON_SYMBOL_CALLS = frozenset({"class", "new"})
+_CPP_NAME_WRAPPERS = ("qualified_identifier", "template_function", "template_method")
 
 
 def _fieldless_callee(node):
@@ -644,8 +645,12 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
                     last = fn.named_children[-1] if fn.named_children else None
                     prop = last if last is not None and last.type == "identifier" else None
             name_node = prop if prop else fn
-            if name_node.type in ("identifier", "property_identifier", "field_identifier",
-                                  "simple_identifier"):  # simple_identifier: Swift
+            # C++: ns::Box<int>::build<T>() nests scope and template wrappers.
+            while name_node is not None and name_node.type in _CPP_NAME_WRAPPERS:
+                name_node = name_node.child_by_field_name("name")
+            if name_node is not None and name_node.type in (
+                "identifier", "property_identifier", "field_identifier", "simple_identifier"
+            ):
                 method_name = _ts_text(name_node, source)
                 out.append(method_name)
                 # For Go selector_expression, also record "receiver::method" so
@@ -931,7 +936,7 @@ def _ts_cpp_function_name(node):
     while declarator is not None and not declarator.is_missing:
         if declarator.type in ("identifier", "field_identifier", "operator_name"):
             return declarator
-        if declarator.type in ("qualified_identifier", "template_function", "template_method"):
+        if declarator.type in _CPP_NAME_WRAPPERS:
             declarator = declarator.child_by_field_name("name")
         elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
             # These grammar nodes wrap the declarator without a named field.
