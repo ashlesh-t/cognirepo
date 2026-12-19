@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,12 +42,29 @@ from pathlib import Path
 _PACKAGE_ROOT = Path(__file__).parent.parent.parent
 
 
+def _store_repo_root() -> str | None:
+    """Only an explicit, repo-local store identifies a root for context_pack."""
+    if not os.environ.get("COGNIREPO_DIR"):
+        return None
+    from core.config.paths import get_cognirepo_dir
+
+    store = Path(get_cognirepo_dir())
+    return str(store.parent) if store.name == ".cognirepo" else None
+
+
 def _target_repo_root() -> Path:
-    """The repo actually being benchmarked — resolved the same way the rest of the suite
-    resolves "current repo" (ambient cwd, matching _sample_repo_symbols' KnowledgeGraph()/
-    ASTIndexer and context_pack's own resolution). Used for the naive/targeted/grep baselines,
-    which must scan the target repo's source, never CogniRepo's own (COGNIREPO-600-D01)."""
-    return Path.cwd()
+    """Use the same repository for source baselines and golden queries."""
+    return Path(_store_repo_root() or os.getcwd())
+
+
+def _repo_golden_path() -> Path:
+    name = _target_repo_root().name
+    return _PACKAGE_ROOT / "tests" / "fixtures" / f"benchmark_golden_{name}.json"
+
+
+def _golden_path() -> Path:
+    specific = _repo_golden_path()
+    return specific if specific.exists() else specific.with_name("benchmark_golden.json")
 
 
 # ─── helpers ─────────────────────────────────────────────────────────────────
@@ -143,6 +161,7 @@ def measure_token_reduction(queries: list[str]) -> dict:
     from interface.tools.context_pack import context_pack
     from data.memory.circuit_breaker import CircuitOpenError
 
+    repo_root = _store_repo_root()
     savings_naive = []
     savings_targeted = []
     details = []
@@ -154,7 +173,7 @@ def measure_token_reduction(queries: list[str]) -> dict:
         if naive_raw == 0:
             continue
         try:
-            result = context_pack(q, max_tokens=2000)
+            result = context_pack(q, max_tokens=2000, repo_root=repo_root)
         except CircuitOpenError as _cb_err:
             skipped.append({"query": q, "reason": "circuit_open", "detail": str(_cb_err)})
             continue
@@ -329,17 +348,14 @@ def measure_precision_at_k(golden: list[dict] | None = None, k: int = 3) -> dict
     from interface.tools.context_pack import context_pack
 
     if golden is None:
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_specific = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        golden_path = _repo_specific if _repo_specific.exists() else _fixtures / "benchmark_golden.json"
+        golden_path = _golden_path()
         if not golden_path.exists():
             return {"precision_at_1": 0.0, "precision_at_3": 0.0, "queries_tested": 0,
                     "error": "golden file not found"}
         import json as _json
         golden = _json.loads(golden_path.read_text(encoding="utf-8"))
 
+    repo_root = _store_repo_root()
     hits_at_1 = 0
     hits_at_3 = 0
     tested = 0
@@ -350,7 +366,7 @@ def measure_precision_at_k(golden: list[dict] | None = None, k: int = 3) -> dict
         if not query or not pattern:
             continue
         try:
-            result = context_pack(query, max_tokens=2000)
+            result = context_pack(query, max_tokens=2000, repo_root=repo_root)
         except Exception:  # pylint: disable=broad-except
             continue
         sections = result.get("sections", [])
@@ -380,17 +396,14 @@ def measure_latency(golden: list[dict] | None = None, repeats: int = 3) -> dict:
     import statistics
 
     if golden is None:
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_specific = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        golden_path = _repo_specific if _repo_specific.exists() else _fixtures / "benchmark_golden.json"
+        golden_path = _golden_path()
         if not golden_path.exists():
             return {"latency_p50_ms": 0.0, "latency_p95_ms": 0.0, "latency_p99_ms": 0.0,
                     "error": "golden file not found"}
         import json as _json
         golden = _json.loads(golden_path.read_text(encoding="utf-8"))
 
+    repo_root = _store_repo_root()
     timings_ms: list[float] = []
     for entry in golden:
         query = entry.get("query", "")
@@ -399,7 +412,7 @@ def measure_latency(golden: list[dict] | None = None, repeats: int = 3) -> dict:
         for _ in range(repeats):
             t0 = time.perf_counter()
             try:
-                context_pack(query, max_tokens=2000)
+                context_pack(query, max_tokens=2000, repo_root=repo_root)
             except Exception:  # pylint: disable=broad-except
                 pass
             timings_ms.append((time.perf_counter() - t0) * 1000)
@@ -431,10 +444,11 @@ def measure_context_relevance(queries: list[str]) -> dict:
     """
     from interface.tools.context_pack import context_pack
 
+    repo_root = _store_repo_root()
     relevance_scores = []
     for q in queries:
         keywords = [w.lower() for w in q.split() if len(w) > 3]
-        result = context_pack(q, max_tokens=2000)
+        result = context_pack(q, max_tokens=2000, repo_root=repo_root)
         sections = result.get("sections", [])
         if not sections:
             continue
@@ -503,8 +517,7 @@ def _sample_repo_queries(n: int = 5) -> list[str]:
          itself — its own vocabulary IS the relevant one there).
     """
     try:
-        _repo_name = os.path.basename(os.getcwd())
-        _repo_specific = _PACKAGE_ROOT / "tests" / "fixtures" / f"benchmark_golden_{_repo_name}.json"
+        _repo_specific = _repo_golden_path()
         if _repo_specific.exists():
             golden = json.loads(_repo_specific.read_text(encoding="utf-8"))
             queries = [g["query"] for g in golden if g.get("query")]
@@ -534,6 +547,13 @@ def run_benchmark() -> dict:
     from data.memory.circuit_breaker import CircuitOpenError
 
     print("Running CogniRepo benchmark...", flush=True)
+
+    if os.environ.get("COGNIREPO_DIR") and _store_repo_root() is None:
+        print(
+            "Warning: cannot infer the repository from COGNIREPO_DIR. Results may not match "
+            "the index. Use cd to enter the indexed repository before benchmarking.",
+            file=sys.stderr,
+        )
 
     _repo_queries = _sample_repo_queries(5)
 
@@ -573,12 +593,7 @@ def run_benchmark() -> dict:
 
         print("  [7/7] Latency histogram...", flush=True)
         # Use first 5 golden queries × 3 repeats — enough for p50/p95 without being slow
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_golden = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        _generic_golden = _fixtures / "benchmark_golden.json"
-        _lat_path = _repo_golden if _repo_golden.exists() else _generic_golden
+        _lat_path = _golden_path()
         if _lat_path.exists():
             import json as _json
             golden_subset = _json.loads(_lat_path.read_text(encoding="utf-8"))[:5]
