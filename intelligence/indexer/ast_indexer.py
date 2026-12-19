@@ -631,6 +631,8 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
             or node.child_by_field_name("name")
             or _fieldless_callee(node)  # Swift / Kotlin: no field names
         )
+        if fn is not None and fn.type == "generic_function":  # Rust: Foo::bar::<T>()
+            fn = fn.child_by_field_name("function")
         if fn:
             prop = (
                 fn.child_by_field_name("property")  # JS/TS: obj.prop()

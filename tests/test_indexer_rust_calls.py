@@ -34,6 +34,15 @@ def test_rust_calls_use_the_final_identifier():
     assert caller["calls"] == ["g", "bar", "c", "h", "m"]
 
 
+def test_rust_turbofish_calls_use_the_underlying_function():
+    """Generic arguments can wrap path, plain and method calls."""
+    source = b"fn f<T>(s: S) { Foo::bar::<u8>(); a::parse::<T>(); h::<T>(); s.m::<T>(); }"
+    tree = Parser(_get_language(".rs")).parse(source)
+    assert not tree.root_node.has_error
+    symbols = _extract_symbols_ts(tree, source, ".rs")
+    assert symbols[0]["calls"] == ["bar", "parse", "h", "m"]
+
+
 def test_rust_new_can_be_a_user_defined_function():
     """A path used as a value is not a call, even when passed to a constructor."""
     source = b"fn build() { Widget::new(module::callback); }"
