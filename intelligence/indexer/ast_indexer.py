@@ -574,6 +574,7 @@ def _ts_docstring(node, source: bytes, ext: str) -> str:
 # Ruby callees that are language/runtime machinery rather than user symbols.
 _RUBY_NON_SYMBOL_CALLS = frozenset({"class", "new"})
 _CPP_NAME_WRAPPERS = ("qualified_identifier", "template_function", "template_method")
+_CPP_NAMED_CASTS = frozenset({"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast"})
 
 
 def _fieldless_callee(node):
@@ -652,7 +653,9 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
                 "identifier", "property_identifier", "field_identifier", "simple_identifier"
             ):
                 method_name = _ts_text(name_node, source)
-                out.append(method_name)
+                # C++ named casts parse as template calls. Still visit their arguments.
+                if fn.type != "template_function" or method_name not in _CPP_NAMED_CASTS:
+                    out.append(method_name)
                 # For Go selector_expression, also record "receiver::method" so
                 # who_calls() can match type-specific receiver calls.
                 if fn.type == "selector_expression":

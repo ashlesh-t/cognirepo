@@ -20,6 +20,8 @@ pytest.importorskip("tree_sitter_cpp")
     ("a::b::c<int>(); ns::Box<int>::build<T>();", ["c", "build"]),
     ("obj.read<T>(); ptr->write<int>();", ["read", "write"]),
     ("ns::wrap<int>(ns::callback);", ["wrap"]),
+    ("static_cast<int>(g());", ["g"]),
+    ("dynamic_cast<T*>(p); reinterpret_cast<int*>(p); const_cast<T*>(p);", []),
 ])
 def test_cpp_call_names(body, expected):
     """Only the callee contributes a name, not its qualifiers or a callback argument."""
