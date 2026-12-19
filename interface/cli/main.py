@@ -4283,6 +4283,9 @@ def _enter_repo_root(args) -> None:
         args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
     if args.command == "seed" and args.path != ".":
         args.path = os.path.abspath(args.path)
+    if args.command == "benchmark" and os.environ.get("COGNIREPO_DIR"):
+        # Keep a relative store such as ../.cognirepo anchored to the caller's directory.
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
     os.chdir(root)
 
 #: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and

@@ -213,7 +213,7 @@ class TestLatencyHistogram:
 class TestBenchmarkRepoRootFix:
     def test_explicit_store_selects_its_own_source_and_golden_queries(self, tmp_path, monkeypatch):
         from core.config import paths
-        from interface.tools import benchmark
+        from interface.tools.benchmark import _sample_repo_queries, measure_token_reduction
 
         caller = tmp_path / "flask"
         target = tmp_path / "fastapi"
@@ -224,13 +224,60 @@ class TestBenchmarkRepoRootFix:
         monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)  # let the environment select the store
         monkeypatch.setenv("COGNIREPO_DIR", str(target / ".cognirepo"))
 
-        queries = benchmark._sample_repo_queries(1)
+        queries = _sample_repo_queries(1)
         assert queries == ["Depends dependency injection FastAPI"]
-        with patch("interface.tools.context_pack.context_pack", return_value={"token_count": 1}) as pack:
-            result = benchmark.measure_token_reduction(queries)
+        with patch("interface.tools.context_pack.context_pack") as pack:
+            pack.return_value = {"token_count": 1}
+            result = measure_token_reduction(queries)
         assert result["details"][0]["naive_baseline_tokens"] > 0
         assert pack.call_args.kwargs["repo_root"] == str(target)
         assert Path.cwd() == caller
+
+    def test_relative_store_survives_chdir_to_enclosing_repo(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from core.config import paths
+        from interface.cli.main import _enter_repo_root
+        from interface.tools.benchmark import _target_repo_root
+
+        repo = tmp_path / "fastapi"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".cognirepo").mkdir()
+        (repo / "src").mkdir()
+        monkeypatch.chdir(repo / "src")
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)
+        monkeypatch.setattr(paths, "_UPWARD_SEARCH", True)
+        monkeypatch.setenv("COGNIREPO_DIR", "../.cognirepo")
+
+        _enter_repo_root(SimpleNamespace(command="benchmark"))
+        assert Path(paths.get_cognirepo_dir()) == repo / ".cognirepo"
+        assert _target_repo_root() == repo
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_cwd_fallback_warning(self, tmp_path, monkeypatch, capsys, override):
+        from core.config import paths
+        from data.memory.circuit_breaker import CircuitOpenError
+        from interface.tools.benchmark import _target_repo_root, run_benchmark
+
+        caller = tmp_path / "flask"
+        caller.mkdir()
+        monkeypatch.chdir(caller)
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)
+        monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+        if override:
+            monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / "storage" / "other_123"))
+
+        # Stop after query selection, before the benchmark touches any retrieval backend.
+        with patch("interface.tools.benchmark.measure_token_reduction") as measure:
+            measure.side_effect = CircuitOpenError("stop")
+            run_benchmark()
+        assert _target_repo_root() == caller
+        assert measure.call_args.args[0][0] == "Flask application factory create_app"
+        lines = capsys.readouterr().err.splitlines()
+        warnings = [line for line in lines if "COGNIREPO_DIR" in line]
+        assert len(warnings) == int(override)
+        if override:
+            assert "cd" in warnings[0]
 
     def test_precision_at_k_finds_own_golden_fixture_with_no_explicit_arg(self):
         """Pre-fix this always returned {"error": "golden file not found"} regardless of cwd,
@@ -287,6 +334,7 @@ class TestSampleRepoQueries:
 
         fastapi_dir = tmp_path / "fastapi"
         fastapi_dir.mkdir()
+        monkeypatch.delenv("COGNIREPO_DIR", raising=False)
         monkeypatch.chdir(fastapi_dir)
 
         queries = _sample_repo_queries(5)
