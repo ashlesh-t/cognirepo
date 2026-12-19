@@ -1563,12 +1563,17 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         # Search both to catch either case.
         callee_node = f"symbol::{function_name}"
         _real_callee: str | None = None
-        if not g.node_exists(callee_node):
-            # Try resolved real nodes: any node whose last segment matches function_name
-            _candidates = [
-                n for n in g.node_ids()
-                if n.endswith(f"::{function_name}") and not n.startswith("symbol::")
-            ]
+        has_stub = g.node_exists(callee_node)
+        owner, _, member = function_name.rpartition(".")
+        _candidates = []
+        bare_nodes = []
+        if not has_stub or owner:
+            for node in g.node_ids():
+                if node.endswith(f"::{function_name}") and not node.startswith("symbol::"):
+                    _candidates.append(node)
+                elif owner and member and node.endswith(f"::{member}"):
+                    bare_nodes.append(node)
+        if not has_stub:
             if _candidates:
                 _real_callee = _candidates[0]
             else:
@@ -1641,6 +1646,20 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 if caller["caller"] not in resolved_ids:
                     caller.pop("source")
                     caller["found_via"] = "ambiguous_name"
+                    possible_callers.append(caller)
+
+        # JS/TS calls such as this.onClick() are indexed without the receiver.
+        # The bare name may still be a stub or resolve to a same-named function.
+        js_extensions = (".js", ".jsx", ".ts", ".tsx")
+        target_files = (g.node_attrs(n).get("file", "") for n in _candidates)
+        if bare_nodes and any(f.endswith(js_extensions) and f not in _gone for f in target_files):
+            seen = {c["caller"] for c in result + possible_callers}
+            for node in bare_nodes:
+                for caller in _collect_callers(node, "name_only"):
+                    if caller["caller"] in seen or not caller["file"].endswith(js_extensions):
+                        continue
+                    seen.add(caller["caller"])
+                    caller["found_via"] = caller.pop("source")
                     possible_callers.append(caller)
 
         if len(result) <= 2:

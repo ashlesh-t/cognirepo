@@ -596,7 +596,8 @@ def _fieldless_callee(node):
     return None
 
 
-def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
+def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
+                      skip_types: tuple[str, ...] = ()) -> None:
     """Recursively collect function-call names from a tree-sitter subtree.
 
     COGNIREPO-203: the previous cap of 12 was too shallow for real code — a Go method
@@ -681,7 +682,8 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
         if fn is not None and fn.type == "identifier":
             out.append(_ts_text(fn, source))
     for child in node.children:
-        _ts_collect_calls(child, source, out, depth + 1)
+        if child.type not in skip_types:
+            _ts_collect_calls(child, source, out, depth + 1, skip_types)
 
 
 def _ts_decorators(parent_node, source: bytes) -> list[str]:
@@ -939,6 +941,22 @@ def _ts_cpp_function_name(node):
     return None
 
 
+def _js_field_name(node, source: bytes, lang: str) -> str | None:
+    """Qualify the field with its own class, even inside another class."""
+    # The JavaScript grammar uses "property" and both TypeScript grammars use "name".
+    field = node.child_by_field_name("property" if lang == "javascript" else "name")
+    if field is None or field.is_missing or node.parent.type != "class_body":
+        return None
+    owner = node.parent.parent
+    name = owner.child_by_field_name("name")
+    if name is None and owner.parent.type == "variable_declarator":
+        # const Button = class { ... }
+        name = owner.parent.child_by_field_name("name")
+    if name is None or name.is_missing:
+        return None
+    return f"{_ts_text(name, source)}.{_ts_text(field, source)}"
+
+
 def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] | None" = None) -> None:
     """Walk a tree-sitter tree and append symbol dicts to *out*."""
     # `decorated_definition` wraps a decorator list + the actual function/class.
@@ -1012,6 +1030,23 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 "bases": _ts_bases(node, source),
                 "faiss_id": -1,
             })
+    elif node.type in ("public_field_definition", "field_definition") and lang in (
+        "typescript", "tsx", "javascript"
+    ):
+        value = node.child_by_field_name("value")
+        if value is not None and value.type in ("arrow_function", "function_expression"):
+            name = _js_field_name(node, source, lang)
+            if name:
+                calls = []
+                # Nested declarations own their calls. Inline callbacks still belong here.
+                _ts_collect_calls(value, source, calls, skip_types=(
+                    "function_declaration", "class_declaration", "class", "abstract_class_declaration",
+                ))
+                out.append(_function_symbol(name, node, calls))
+                # Keep nested definitions, but skip the expression's own internal name.
+                for child in value.named_children:
+                    _walk_ts(child, source, ext, out)
+                return
     # Variable assignment with arrow function: const foo = (x) => ...
     elif node.type in ("lexical_declaration", "variable_declaration"):
         for child in node.children:
