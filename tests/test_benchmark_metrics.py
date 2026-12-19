@@ -211,6 +211,27 @@ class TestLatencyHistogram:
 # outside this repo, which is exactly the condition that exposed the bug.
 
 class TestBenchmarkRepoRootFix:
+    def test_explicit_store_selects_its_own_source_and_golden_queries(self, tmp_path, monkeypatch):
+        from core.config import paths
+        from interface.tools import benchmark
+
+        caller = tmp_path / "flask"
+        target = tmp_path / "fastapi"
+        for repo in (caller, target):
+            (repo / ".cognirepo").mkdir(parents=True)
+        (target / "deps.py").write_text("def depends(): pass\n", encoding="utf-8")
+        monkeypatch.chdir(caller)
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)  # let the environment select the store
+        monkeypatch.setenv("COGNIREPO_DIR", str(target / ".cognirepo"))
+
+        queries = benchmark._sample_repo_queries(1)
+        assert queries == ["Depends dependency injection FastAPI"]
+        with patch("interface.tools.context_pack.context_pack", return_value={"token_count": 1}) as pack:
+            result = benchmark.measure_token_reduction(queries)
+        assert result["details"][0]["naive_baseline_tokens"] > 0
+        assert pack.call_args.kwargs["repo_root"] == str(target)
+        assert Path.cwd() == caller
+
     def test_precision_at_k_finds_own_golden_fixture_with_no_explicit_arg(self):
         """Pre-fix this always returned {"error": "golden file not found"} regardless of cwd,
         because REPO_ROOT (Path(__file__).parent.parent) resolved to .../interface, not the repo
