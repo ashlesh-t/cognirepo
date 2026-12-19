@@ -994,6 +994,39 @@ class TestWhoCallsAllPaths:
         indexer.index_repo(str(tmp_path), embed=False)
         return indexer.graph
 
+    @pytest.mark.parametrize("bare_definition", ["", "function onClick() {}"], ids=["stub", "resolved"])
+    def test_who_calls_qualified_field_includes_name_only_callers(
+        self, tmp_path, monkeypatch, bare_definition
+    ):
+        pytest.importorskip("tree_sitter_typescript")
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+        from interface.server import mcp_server
+
+        monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+        (tmp_path / "buttons.ts").write_text(
+            "class Button {\n"
+            "    onClick = () => submit();\n"
+            "    press() { this.onClick(); }\n"
+            "}\n"
+            "class Link {\n"
+            "    onClick = () => follow();\n"
+            "    visit() { this.onClick(); }\n"
+            "}\n" + bare_definition, encoding="utf-8",
+        )
+        ASTIndexer(KnowledgeGraph()).index_repo(str(tmp_path), embed=False)
+
+        result = mcp_server.who_calls("Button.onClick")
+        assert result["local_callers"] == []
+        assert sorted(result["possible_callers"], key=lambda c: c["line"]) == [
+            {"caller": "buttons.ts::press", "file": "buttons.ts", "line": 3, "found_via": "name_only"},
+            {"caller": "buttons.ts::visit", "file": "buttons.ts", "line": 7, "found_via": "name_only"},
+        ]
+        assert not mcp_server.who_calls("Missing.onClick")["possible_callers"]
+        bare = mcp_server.who_calls("onClick")
+        assert {c["caller"] for c in bare["local_callers"]} == {"buttons.ts::press", "buttons.ts::visit"}
+        assert not bare["possible_callers"]
+
     def test_who_calls_separates_ambiguous_graph_callers(self, tmp_path, monkeypatch):
         from interface.server import mcp_server
 
