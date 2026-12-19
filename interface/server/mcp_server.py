@@ -926,6 +926,28 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
 
+        if not results:
+            try:
+                from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+                from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+                _chroma_path = get_path("vector_db/chroma")
+                if chroma_had_prior_memories(_chroma_path):
+                    _chroma_empty = not os.path.exists(os.path.join(_chroma_path, "chroma.sqlite3"))
+                    if not _chroma_empty:
+                        import chromadb as _chromadb  # pylint: disable=import-outside-toplevel
+                        _c = _chromadb.PersistentClient(path=_chroma_path)
+                        _chroma_empty = _c.get_or_create_collection("cognirepo").count() == 0
+                    if _chroma_empty:
+                        results = [{
+                            "warning": (
+                                f"ChromaDB semantic store at {_chroma_path} is missing or empty "
+                                "(0 vectors), although memories were previously stored here."
+                            ),
+                            "hint": "Restore vector_db/chroma from backup or re-seed with: cognirepo seed",
+                        }]
+            except Exception:  # pylint: disable=broad-except
+                pass
+
         try:
             from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
             save_query_context(query, tool="retrieve_memory", repo_root=repo_path)
