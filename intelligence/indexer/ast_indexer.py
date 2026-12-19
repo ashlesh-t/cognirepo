@@ -1012,6 +1012,19 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 "bases": _ts_bases(node, source),
                 "faiss_id": -1,
             })
+    elif node.type in ("public_field_definition", "field_definition") and lang in (
+        "typescript", "tsx", "javascript"
+    ):
+        # JavaScript calls the field name "property"; TypeScript calls it "name".
+        field = node.child_by_field_name("property" if lang == "javascript" else "name")
+        value = node.child_by_field_name("value")
+        if (field is not None and not field.is_missing and value is not None
+                and value.type in ("arrow_function", "function_expression")):
+            name = _owner_qualified(node, source, lang, _ts_text(field, source))
+            calls = []
+            _ts_collect_calls(value, source, calls)
+            out.append(_function_symbol(name, node, calls))
+            return  # Skip the inner name of a named function expression.
     # Variable assignment with arrow function: const foo = (x) => ...
     elif node.type in ("lexical_declaration", "variable_declaration"):
         for child in node.children:
