@@ -636,6 +636,9 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
                 fn.child_by_field_name("property")  # JS/TS: obj.prop()
                 or fn.child_by_field_name("field")  # Go selector_expression: obj.Field()
             )
+            if fn.type == "scoped_identifier":  # Rust: Self::g(), a::b::c()
+                # Keep new: Rust constructors are ordinary user-defined functions.
+                prop = fn.child_by_field_name("name")
             if prop is None and fn.type == "navigation_expression":
                 suffix = fn.child_by_field_name("suffix")
                 if suffix is not None:  # Swift: obj.method()
