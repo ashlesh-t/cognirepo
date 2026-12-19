@@ -5495,17 +5495,8 @@ def _main():
         return
 
     if args.command == "benchmark":
-        from interface.tools.benchmark import run_benchmark, print_report, load_last_run  # pylint: disable=import-outside-toplevel
-        metrics = run_benchmark()
-        if metrics.get("aborted"):
-            # run_benchmark already printed the abort reason + partial result;
-            # the full report would KeyError on the missing metric fields.
-            return
-        if args.json:
-            print(json.dumps({k: v for k, v in metrics.items() if k != "_details"}, indent=2))
-        else:
-            prev = load_last_run() if args.compare else None
-            print_report(metrics, compare=prev)
+        from interface.tools.benchmark import run_and_report  # pylint: disable=import-outside-toplevel
+        run_and_report(as_json=args.json, compare=args.compare)
         return
 
     if args.command == "migrate-config":
