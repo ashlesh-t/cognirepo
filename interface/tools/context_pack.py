@@ -33,6 +33,7 @@ from core.config.atomic import atomic_json_dump, ensure_private_dir, PRIVATE_FIL
 from core.config.lock import store_lock
 from intelligence.retrieval.hybrid import hybrid_retrieve, episodic_bm25_filter, is_index_cold, MAX_QUERY_LEN
 from intelligence.retrieval.abbreviations import expand_abbreviations
+from intelligence.retrieval.typo_correction import build_vocabulary, correct_typos
 from intelligence.retrieval.query_enhancer import enhance_query
 
 _logger = logging.getLogger(__name__)
@@ -160,6 +161,23 @@ _OVERLAP_STOPWORDS = frozenset({
     "when", "how", "does", "are", "was", "has", "have", "not", "can", "into", "use",
     "used", "get", "set", "all", "any", "find", "show", "give", "about",
 })
+
+
+def _index_vocabulary() -> set[str]:
+    """Words of the indexed symbol and file names, for typo correction (#505).
+
+    Returns an empty set when the index cannot be loaded, which turns typo
+    correction off rather than failing the query.
+    """
+    try:
+        from intelligence.indexer.ast_indexer import ASTIndexer  # pylint: disable=import-outside-toplevel
+        from data.graph.knowledge_graph import KnowledgeGraph  # pylint: disable=import-outside-toplevel
+        indexer = ASTIndexer(KnowledgeGraph())
+        indexer.load()
+        data = indexer.index_data
+        return build_vocabulary([*data.get("reverse_index", {}), *data.get("files", {})])
+    except Exception:  # pylint: disable=broad-except
+        return set()
 
 
 def _words(text: str) -> set[str]:
@@ -393,6 +411,12 @@ def context_pack(
     # finds render_template (#504). The original words stay in the query.
     retrieval_query = expand_abbreviations(retrieval_query)
     _abbrev_expanded = retrieval_query != (_enhanced.text if _enhanced else query)
+    # Append the likely spelling of misspelt words ("reqeust" -> "request"),
+    # matched against the indexed symbol and file names (#505).
+    _vocabulary = _index_vocabulary() if include_symbols else set()
+    _before_typos = retrieval_query
+    retrieval_query = correct_typos(retrieval_query, _vocabulary)
+    _typo_corrected = retrieval_query != _before_typos
 
     # ── 1. hybrid retrieval (semantic + AST) — two-bucket architecture ──────
     _retrieval_mode = "hybrid"
@@ -419,7 +443,7 @@ def context_pack(
             bool(code_hits)
             and not doc_intent
             and max((c.get("vector_score", 0.0) for c in code_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
-            and not _query_overlaps_hits(expand_abbreviations(query), code_hits)
+            and not _query_overlaps_hits(correct_typos(expand_abbreviations(query), _vocabulary), code_hits)
         )
         if _gibberish:
             result = {
@@ -628,11 +652,12 @@ def context_pack(
     if _enhanced and _enhanced.was_enhanced:
         result["enhanced_query"] = _enhanced.text
         result["enhancement_method"] = _enhanced.method
-    if _abbrev_expanded:
+    _local_methods = [m for m, used in (("ABBREVIATION", _abbrev_expanded), ("TYPO", _typo_corrected)) if used]
+    if _local_methods:
         result["enhanced_query"] = retrieval_query
-        result["enhancement_method"] = "ABBREVIATION"
         if _enhanced and _enhanced.was_enhanced:
-            result["enhancement_method"] = f"{_enhanced.method}+ABBREVIATION"
+            _local_methods.insert(0, _enhanced.method)
+        result["enhancement_method"] = "+".join(_local_methods)
     if include_symbols and _cold_index and not sections:
         result["status"] = "index_empty"
         result["suggestion"] = "run `cognirepo index-repo .` first"
