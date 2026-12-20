@@ -261,7 +261,7 @@ cognirepo prune [OPTIONS]
 | `--dry-run` | `False` | Show what would be pruned without removing |
 | `--archive` | `False` | Archive pruned entries instead of deleting |
 | `--aggressive` | `False` | Use a higher threshold (0.30), so it prunes more than the default (0.15) |
-| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.05` |
+| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.30` |
 | `--verbose` | `False` | List every memory considered (implied by `--dry-run`) |
 | `--json` | `False` | Print the summary as one JSON line (the last line of output); the console parses it. A dry run's summary includes a `preview` of what would be pruned |
 
