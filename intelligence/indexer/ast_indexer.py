@@ -631,11 +631,16 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
             or node.child_by_field_name("name")
             or _fieldless_callee(node)  # Swift / Kotlin: no field names
         )
+        if fn is not None and fn.type == "generic_function":  # Rust: Foo::bar::<T>()
+            fn = fn.child_by_field_name("function")
         if fn:
             prop = (
                 fn.child_by_field_name("property")  # JS/TS: obj.prop()
                 or fn.child_by_field_name("field")  # Go selector_expression: obj.Field()
             )
+            if fn.type == "scoped_identifier":  # Rust: Self::g(), a::b::c()
+                # Keep new: Rust constructors are ordinary user-defined functions.
+                prop = fn.child_by_field_name("name")
             if prop is None and fn.type == "navigation_expression":
                 suffix = fn.child_by_field_name("suffix")
                 if suffix is not None:  # Swift: obj.method()
