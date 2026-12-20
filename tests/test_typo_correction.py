@@ -189,6 +189,28 @@ class TestIndexVocabulary:
         self._write(index_file, ["RequestContext", "Blueprint"])
         assert "blueprint" in index_vocabulary()[0]
 
+    def test_keeps_only_the_latest_index_generation(self, index_file, tmp_path, monkeypatch):
+        """Each re-index writes a new generation file: only the latest one's words stay in memory."""
+        generations = [tmp_path / f"ast_index.{n}.json" for n in range(5)]
+        for n, path in enumerate(generations):
+            self._write(path, ["RequestContext", f"Gen{n}Widget"])
+            monkeypatch.setattr(typo_correction, "_index_file", lambda path=path: str(path))
+            assert f"gen{n}" in index_vocabulary()[0]
+        cached_path, _, _ = typo_correction._cache
+        assert cached_path == str(generations[-1])
+
+    def test_reads_an_older_generation_again_after_switching_back(self, index_file, tmp_path, monkeypatch):
+        old, new = tmp_path / "ast_index.1.json", tmp_path / "ast_index.2.json"
+        self._write(old, ["Blueprint"])
+        self._write(new, ["RequestContext"])
+        with patch.object(typo_correction, "_read_vocabulary",
+                          wraps=typo_correction._read_vocabulary) as read:
+            for path in (old, new, old):
+                monkeypatch.setattr(typo_correction, "_index_file", lambda path=path: str(path))
+                index_vocabulary()
+        assert read.call_count == 3
+        assert "blueprint" in index_vocabulary()[0]
+
     def test_missing_or_broken_index_turns_correction_off(self, index_file):
         assert index_vocabulary() == (frozenset(), frozenset())
         index_file.write_text("{not json", encoding="utf-8")

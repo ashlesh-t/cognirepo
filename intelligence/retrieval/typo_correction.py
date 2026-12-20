@@ -175,7 +175,9 @@ def correct_typos(
 # ── vocabulary from the AST index, cached ─────────────────────────────────────
 
 _EMPTY: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
-_cache: dict[str, tuple[tuple[int, int], tuple[frozenset[str], frozenset[str]]]] = {}
+# One entry only: the latest index file read, as (path, (mtime_ns, size), words). Each re-index
+# writes a new generation file, so keying by path would keep every old generation in memory.
+_cache: tuple[str, tuple[int, int], tuple[frozenset[str], frozenset[str]]] | None = None
 _cache_lock = threading.Lock()
 
 
@@ -200,10 +202,13 @@ def index_vocabulary() -> tuple[frozenset[str], frozenset[str]]:
     *vocabulary* holds the words of symbol and file names, the only words a
     typo is corrected to. *known_words* holds the words of docstrings and
     comments, which count as correctly spelled. The file is read once and
-    kept until its path, modification time or size changes. Returns two
+    kept until its path, modification time or size changes; only the latest
+    file's words are kept, so memory stays flat however often the repo is
+    re-indexed. Returns two
     empty sets when there is no index or it cannot be read, which turns typo
     correction off instead of failing the query.
     """
+    global _cache  # pylint: disable=global-statement
     try:
         path = _index_file()
         st = os.stat(path)
@@ -211,20 +216,21 @@ def index_vocabulary() -> tuple[frozenset[str], frozenset[str]]:
         return _EMPTY
     stamp = (st.st_mtime_ns, st.st_size)
     with _cache_lock:
-        hit = _cache.get(path)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
+        hit = _cache
+        if hit is not None and hit[0] == path and hit[1] == stamp:
+            return hit[2]
     try:
         words = _read_vocabulary(path)
     except (OSError, ValueError, AttributeError) as exc:
         log.debug("typo correction off: %s could not be read (%s)", path, exc)
         return _EMPTY
     with _cache_lock:
-        _cache[path] = (stamp, words)
+        _cache = (path, stamp, words)   # replaces the previous generation's entry
     return words
 
 
 def clear_vocabulary_cache() -> None:
-    """Forget every cached vocabulary (for tests)."""
+    """Forget the cached vocabulary (for tests)."""
+    global _cache  # pylint: disable=global-statement
     with _cache_lock:
-        _cache.clear()
+        _cache = None
