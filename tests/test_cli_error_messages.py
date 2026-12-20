@@ -73,3 +73,19 @@ def test_encrypt_stores_off_says_how_to_turn_it_on(tmp_path, repo):
     assert res.returncode == 1
     assert '"encrypt": true' in res.stdout + res.stderr
     assert "docs/CONFIGURATION.md" in res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t"])
+def test_mcp_store_memory_tool_rejects_blank_text(monkeypatch, text):
+    from interface.tools import store_memory as tool
+
+    def _must_not_run(*_a, **_k):
+        raise AssertionError("a blank memory must not reach any store")
+
+    monkeypatch.setattr(tool, "ensure_config_readable", _must_not_run)
+    monkeypatch.setattr(tool, "ensure_writable", _must_not_run)
+    monkeypatch.setattr(tool, "SemanticMemory", _must_not_run)
+    res = tool.store_memory(text)
+    assert res["code"] == "empty_text"
+    assert "error" in res and "hint" in res
+    assert "status" not in res
