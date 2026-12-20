@@ -3235,6 +3235,62 @@ def _write_last_indexed_sha(repo_path: str) -> None:
         pass  # non-git repos silently skip
 
 
+def _last_indexed_commit(repo_path: str) -> "str | None":
+    """The commit the index was last built from, or ``None`` when nothing usable is recorded.
+
+    ``index/last_indexed.json`` is preferred: the CLI writes it only after a full index or a
+    ``--changed-only`` run that dropped no files, so it is the last *successfully* indexed
+    commit. ``index/manifest.json`` is the fallback for stores that never wrote it; every AST
+    save (full runs, ``--files``, ``--changed-only``, the watcher) stamps ``git_commit`` with
+    HEAD when the save began, including partial/failed incremental runs, so it must not
+    override a successful-run record or a failed file would never be retried.
+
+    The value must still resolve here: after a rebase the recorded commit may be unreachable, and
+    diffing against it would describe a history the caller is no longer on.
+    """
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    for sub_path, key in (
+        ("index/last_indexed.json", "commit_sha"),
+        ("index/manifest.json", "git_commit"),
+    ):
+        try:
+            with open(get_path(sub_path), encoding="utf-8") as fh:
+                recorded = str(json.load(fh).get(key) or "").strip()
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if not recorded or recorded == "unknown":
+            continue
+        try:
+            sha = _sp.check_output(
+                ["git", "rev-parse", "--verify", "--quiet", f"{recorded}^{{commit}}"],
+                cwd=repo_path, text=True, stderr=_sp.DEVNULL,
+            ).strip()
+        except (_sp.CalledProcessError, FileNotFoundError):
+            continue
+        if sha:
+            return sha
+    return None
+
+
+def _is_ancestor(ancestor: str, descendant: str, repo_path: str) -> bool:
+    """True if *ancestor* is reachable from *descendant* (``git merge-base --is-ancestor``)."""
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    try:
+        return _sp.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=repo_path, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, check=False,
+        ).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def _git_name_only(*args: str, repo_path: str) -> "list[str]":
+    """Run ``git <args>`` and return its NUL-separated file names (relative to *repo_path*)."""
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    out = _sp.check_output(["git", *args], cwd=repo_path, stderr=_sp.DEVNULL)
+    return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
 def _watcher_service_argv(repo: str) -> "list[str]":
     """Command a service manager runs: ``watch --serve`` in the foreground, no fork."""
     import shutil  # pylint: disable=import-outside-toplevel
@@ -4655,8 +4711,13 @@ def _main():
         action="store_true",
         default=False,
         help=(
-            "Auto-detect changed files via git (git diff --name-only HEAD + "
-            "untracked files) and reindex only those. Ideal for post-commit hooks."
+            "Re-index everything changed since the last index: uncommitted edits "
+            "(git diff --name-only HEAD + untracked files) plus every file touched by "
+            "commits made after the commit recorded by the last successful index "
+            "(index/last_indexed.json commit_sha, else index/manifest.json git_commit). "
+            "When that commit is missing, no longer resolves, or is not an ancestor of "
+            "HEAD, and no source file changed in the working tree, the last commit is "
+            "used (HEAD~1..HEAD). Ideal for post-commit hooks."
         ),
     )
     p_idx.add_argument(
@@ -5431,20 +5492,25 @@ def _main():
             from intelligence.indexer.language_registry import supported_extensions  # pylint: disable=import-outside-toplevel
             _supported_exts = set(supported_extensions())  # COGNIREPO-154: one source of truth
             _remove_lock = getattr(args, "remove_lock", None)
+            _repo = os.path.abspath(getattr(args, "path", "."))
             try:
                 try:
                     # staged + unstaged changes relative to HEAD. --no-renames: with rename detection
                     # (git's default) a `git mv` lists only the NEW path, so the old path's symbols
                     # were never tombstoned (COG-34). Now it is one deletion plus one addition.
-                    _diff = _sp.check_output(
-                        ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"],
-                        stderr=_sp.DEVNULL,
-                    ).decode("utf-8", "surrogateescape").split("\0")
-                    # untracked files (new files not yet committed)
-                    _untracked = _sp.check_output(
-                        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                        stderr=_sp.DEVNULL,
-                    ).decode("utf-8", "surrogateescape").split("\0")
+                    # --relative keeps paths relative to the indexed directory (not the git
+                    # top-level) when PATH is a subdirectory.
+                    _diff = _git_name_only(
+                        "diff", "--no-renames", "--relative", "--name-only", "-z", "HEAD",
+                        repo_path=_repo,
+                    )
+                    # untracked files (new files not yet committed); already relative to _repo
+                    _untracked = _git_name_only(
+                        "ls-files", "--others", "--exclude-standard", "-z", repo_path=_repo,
+                    )
+                    _head = _sp.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=_repo, text=True, stderr=_sp.DEVNULL,
+                    ).strip()
                 except (_sp.CalledProcessError, FileNotFoundError):
                     # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
                     print(
@@ -5454,13 +5520,48 @@ def _main():
                         file=sys.stderr,
                     )
                     sys.exit(1)
+                # Source files touched in the working tree. Untracked non-source files (README, the
+                # store's own .gitignore) must not count as "dirty" here, or the post-commit case
+                # below would never be reached.
+                _worktree = [f for f in _diff + _untracked if os.path.splitext(f)[1] in _supported_exts]
+                # COG-156: the post-commit case. Right after `git commit` the working tree is clean,
+                # so `git diff HEAD` lists nothing — diff against the commit the index was last built
+                # from instead. With no usable recorded commit and no working-tree source changes, fall
+                # back to the last commit (`HEAD~1..HEAD`, or the root commit's files).
+                _committed: list[str] = []
+                _base = _last_indexed_commit(_repo)
+                try:
+                    if _base == _head:
+                        pass  # index already records HEAD; only working-tree edits are new
+                    elif _base and _is_ancestor(_base, _head, _repo):
+                        _committed = _git_name_only(
+                            "diff", "--no-renames", "--relative", "--name-only", "-z",
+                            f"{_base}..HEAD", repo_path=_repo,
+                        )
+                    elif not _worktree:
+                        try:
+                            _committed = _git_name_only(
+                                "diff", "--no-renames", "--relative", "--name-only", "-z",
+                                "HEAD~1", "HEAD", repo_path=_repo,
+                            )
+                        except _sp.CalledProcessError:
+                            # Root commit: `HEAD~1` does not exist; diff-tree --root lists its files.
+                            _committed = _git_name_only(
+                                "diff-tree", "--root", "--no-renames", "--relative",
+                                "--no-commit-id", "-r", "--name-only", "-z",
+                                "HEAD", repo_path=_repo,
+                            )
+                except (_sp.CalledProcessError, FileNotFoundError):
+                    _committed = []  # base commit gone (shallow clone / GC) — index what we can
+                # De-duplicate: a file committed and then edited again appears in both sets.
+                _paths = list(dict.fromkeys(_diff + _untracked + _committed))
                 _changed = [
-                    f for f in _diff + _untracked
+                    f for f in _paths
                     if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
                 ]
                 # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
                 _deleted = [
-                    f for f in _diff
+                    f for f in _paths
                     if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
                 ]
                 if _changed or _deleted:
