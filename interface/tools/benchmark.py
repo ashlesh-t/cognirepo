@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 # CogniRepo's own install root (for locating its bundled tests/fixtures/golden sets) — NOT the
@@ -645,17 +646,25 @@ def _save_to_history(metrics: dict) -> None:
 
 
 def load_last_run() -> dict | None:
-    """Load the most recent benchmark result from history."""
+    """Load the latest comparable benchmark from the shared history."""
     try:
         from core.config.paths import get_path
-        hist_path = get_path("benchmark_history.jsonl")
-        if not os.path.exists(hist_path):
-            return None
-        lines = Path(hist_path).read_text(encoding="utf-8").splitlines()
-        valid = [l for l in lines if l.strip()]
-        return json.loads(valid[-1]) if valid else None
-    except Exception:  # pylint: disable=broad-except
+        lines = Path(get_path("benchmark_history.jsonl")).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
         return None
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and any(
+            type(record.get(metric)) in (int, float)
+            for metric in ("symbol_lookup_ms", "token_reduction_pct")
+        ):
+            return record
+    return None
 
 
 def print_report(metrics: dict, compare: dict | None = None) -> None:
@@ -672,7 +681,9 @@ def print_report(metrics: dict, compare: dict | None = None) -> None:
             if fmt.endswith("%"):
                 diff *= 100
                 suffix = " pp"
-            arrow = f"  {diff:+.4g}{suffix} vs last run"
+            # Keep four significant digits without switching to scientific notation.
+            delta = format(Decimal(format(diff, ".4g")), "+f")
+            arrow = f"  {delta}{suffix} vs last run"
         rendered = format(value, fmt) if isinstance(value, (int, float)) else str(value)
         print(f"  {label:<38} {rendered:>8}{unit}{arrow}")
 
