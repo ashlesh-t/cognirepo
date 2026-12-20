@@ -733,18 +733,42 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _client = _chromadb.PersistentClient(path=_chroma_path)
             _col = _client.get_or_create_collection("cognirepo")
             _chroma_count = _col.count()
-            _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
-            _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
+            _prior_memories = False
+            try:
+                from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+                _prior_memories = chroma_had_prior_memories(_chroma_path)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            if _chroma_count == 0 and _prior_memories:
+                _warn(
+                    "ChromaDB (semantic text) — 0 vectors (store was missing or emptied after memories were previously stored)",
+                    "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+                )
+            else:
+                _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
+                _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
             if verbose:
                 print(f"       {os.path.abspath(_chroma_path)}")
         except Exception as exc:  # pylint: disable=broad-except
             _fail(f"ChromaDB (semantic text) — {exc}", "Run: pip install chromadb")
             issues += 1
     else:
-        _warn(
-            "ChromaDB (semantic text) — not found (0 vectors)",
-            "Run: cognirepo init  to create the collection",
-        )
+        _prior_memories = False
+        try:
+            from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+            _prior_memories = chroma_had_prior_memories(_chroma_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        if _prior_memories:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors; store is missing after memories were previously stored)",
+                "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+            )
+        else:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors)",
+                "Run: cognirepo init  to create the collection",
+            )
 
     # ── Check 3: Knowledge graph ──────────────────────────────────────────────
     try:
@@ -1343,8 +1367,8 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         if _children3:
             _calls_api_edges = sum(
                 1 for _c in _children3
-                for _nb in _og3.G.successors(_c)
-                if _og3.G[_c][_nb].get("kind") == "CALLS_API"
+                for _, _nb, _ed in _og3.G.out_edges(_c, data=True)
+                if _ed.get("kind") == "CALLS_API"
             )
             if _calls_api_edges == 0:
                 _warn(
@@ -1594,6 +1618,24 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _ok(f"Install — metadata version matches ({_ver})")
     except Exception as _exc:  # pylint: disable=broad-except
         logger.debug("doctor: metadata version check failed: %s", _exc)
+
+    # ── Check 25: private state readable by other users (#352) ───────────────
+    try:
+        from core.security.permissions import loose_private_paths  # pylint: disable=import-outside-toplevel
+        _loose = loose_private_paths()
+        if _loose:
+            _shown = " ".join(shlex.quote(p) for p, _m, _w in _loose[:8])
+            _warn(
+                f"Permissions — {len(_loose)} private path(s) can be read by other users on this machine "
+                f"(e.g. {os.path.basename(_loose[0][0])} is {oct(_loose[0][1])[2:]})",
+                f"Run: chmod go-rwx {_shown}"
+                + (" ..." if len(_loose) > 8 else "")
+                + "  (CogniRepo also tightens each one the next time it writes it)",
+            )
+        elif verbose:
+            _ok("Permissions — private state is user-only")
+    except Exception as _exc:  # pylint: disable=broad-except
+        logger.debug("doctor: permissions check failed: %s", _exc)
 
     # ── Check N: AI tool MCP configs (informational, not failures) ───────────
     _tool_checks = [
@@ -3671,6 +3713,7 @@ def _print_help() -> None:
     _row("setup-env",         "(deprecated) Interactive wizard to set and verify API keys")
     _row("org",               "Manage local repository organizations (cross-repo context)")
     _row("org link-repos",   "Declare dependency edge between two repos in org graph")
+    _row("org unlink-repos", "Remove a dependency edge between two repos")
     _row("org graph",        "Print org-level bidirectional dependency graph")
     _row("list",              "List / inspect / stop running watcher daemons")
     _row("install-hooks",      "Install git hooks (commit/checkout/merge/rebase) for incremental reindex")
@@ -4320,6 +4363,9 @@ def _enter_repo_root(args) -> None:
         args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
     if args.command == "seed" and args.path != ".":
         args.path = os.path.abspath(args.path)
+    if args.command == "benchmark" and os.environ.get("COGNIREPO_DIR"):
+        # Keep a relative store such as ../.cognirepo anchored to the caller's directory.
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
     os.chdir(root)
 
 #: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and
@@ -4948,6 +4994,18 @@ def _main():
         "--type", dest="edge_type", default="IMPORTS",
         choices=["IMPORTS", "CALLS_API", "SHARES_SCHEMA"],
         help="Edge kind (default: IMPORTS)",
+    )
+
+    p_org_unlink_repos = org_sub.add_parser(
+        "unlink-repos",
+        help="Remove a dependency edge between two repos in the org graph",
+    )
+    p_org_unlink_repos.add_argument("repo_a", help="Source repo path")
+    p_org_unlink_repos.add_argument("repo_b", help="Destination repo path")
+    p_org_unlink_repos.add_argument(
+        "--type", dest="edge_type", default=None,
+        choices=["IMPORTS", "CALLS_API", "SHARES_SCHEMA"],
+        help="Only remove this edge kind (default: any)",
     )
 
     p_org_graph = org_sub.add_parser("graph", help="Print the org dependency graph")
@@ -5851,6 +5909,19 @@ def _main():
                 f"→ {os.path.basename(os.path.abspath(args.repo_b))} "
                 f"[{args.edge_type}]"
             )
+        elif args.org_command == "unlink-repos":
+            from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            invalidate_org_graph()
+            og = get_org_graph()
+            a, b = os.path.abspath(args.repo_a), os.path.abspath(args.repo_b)
+            edges = og.find_edges(a, b, kind=args.edge_type)
+            if not edges:
+                kind = f" of type {args.edge_type}" if args.edge_type else ""
+                print(f"Error: no edge{kind} between {a} and {b}.", file=sys.stderr)
+                sys.exit(1)
+            og.remove_edges(edges)
+            og.save(removed=edges)
+            print(f"Unlinked {os.path.basename(a)} and {os.path.basename(b)}")
         elif args.org_command == "rewire":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
             from intelligence.indexer.http_call_scanner import wire_cross_service_edges  # pylint: disable=import-outside-toplevel

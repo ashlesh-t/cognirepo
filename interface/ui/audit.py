@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+from core.config.atomic import ensure_private_dir
 from core.redact import drop_secrets
 
 _MAX_BYTES = 1_048_576
@@ -31,7 +32,7 @@ class AuditLog:
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action, **clean}
         line = (json.dumps(record, default=str) + "\n").encode("utf-8")
         with self._lock:
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            ensure_private_dir(os.path.dirname(self.path) or ".")
             self._rotate_if_needed(len(line))
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:

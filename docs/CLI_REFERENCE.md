@@ -94,6 +94,7 @@ cognirepo org list
 cognirepo org link ORG [PATH]
 cognirepo org unlink ORG [PATH]
 cognirepo org link-repos REPO_A REPO_B [--type IMPORTS|CALLS_API|SHARES_SCHEMA]
+cognirepo org unlink-repos REPO_A REPO_B [--type IMPORTS|CALLS_API|SHARES_SCHEMA]
 cognirepo org graph [--json]
 cognirepo org rewire
 cognirepo org project create ORG PROJECT [--description TEXT]
@@ -107,7 +108,8 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `create NAME` | Create a new local organization |
 | `list` | List all local organizations and their member repos |
 | `link ORG [PATH]` / `unlink ORG [PATH]` | Add / remove a repo (default: the current directory) |
-| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). |
+| `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). Linking a second kind between the same two repos keeps the first. |
+| `unlink-repos REPO_A REPO_B` | Remove the edge between two repos, in both stored directions (argument order does not matter). `--type` removes only that edge kind. Exits non-zero if there is no such edge. |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
 | `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
@@ -342,6 +344,10 @@ cognirepo benchmark [OPTIONS]
 |------|---------|-------------|
 | `--json` | `False` | Output raw JSON instead of the report |
 | `--compare` | `False` | Compare with the previous run |
+
+If you set `COGNIREPO_DIR` to a repository's `.cognirepo` directory, the benchmark reads source files and selects golden queries for that repository, even when you run it elsewhere. With any other explicit store name, the benchmark uses the current directory and warns once on stderr. Use `cd` to enter the indexed repository first. Without `COGNIREPO_DIR`, the benchmark uses the current directory as before.
+
+`token_reduction_pct` compares `context_pack` with reading the source files that contain the query keyword. "Source files" means every language CogniRepo indexes (not only Python), minus the directories the indexer skips. When no benchmark query matches any source file, `token_reduction_pct` is `null` (`n/a` in the report) and `token_reduction_note` says why, instead of `0.0`.
 
 ---
 
@@ -601,7 +607,7 @@ cognirepo mcp-setup [OPTIONS]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--target {claude,gemini,cursor,vscode}` | `claude` | Repeatable — pass multiple times to configure more than one target |
-| `--global` | `False` | Also register the server user-wide, not just this project |
+| `--global` | `False` | Also register the server user-wide, not just this project. Supported for `claude`, `gemini` (`~/.gemini/settings.json`) and `cursor` (`~/.cursor/mcp.json`, other servers kept). Not supported for `vscode`: the command says so and writes only the project `.vscode/mcp.json` |
 
 ---
 

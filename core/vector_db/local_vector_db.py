@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 import faiss
 import numpy as np
 
-from core.config.atomic import atomic_write
+from core.config.atomic import atomic_write, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.generation import GenerationStore, link_or_copy
 from core.config.safe_read import (
     StoreUnreadableError, looks_encrypted, quarantine_if_stably_corrupt, read_retry,
@@ -71,7 +71,7 @@ def publish_semantic(index, meta_bytes: bytes, *, keep_index: bool = False) -> N
             faiss.write_index(index, path)
 
     def _meta(path: str) -> None:
-        atomic_write(path, meta_bytes, fsync=False)   # publish() fsyncs the whole group
+        atomic_write(path, meta_bytes, fsync=False, mode=PRIVATE_FILE_MODE)   # publish() fsyncs the whole group
 
     _semantic_store().publish(
         {"semantic.index": _index, "semantic_metadata.json": _meta},

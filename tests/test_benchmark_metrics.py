@@ -211,6 +211,74 @@ class TestLatencyHistogram:
 # outside this repo, which is exactly the condition that exposed the bug.
 
 class TestBenchmarkRepoRootFix:
+    def test_explicit_store_selects_its_own_source_and_golden_queries(self, tmp_path, monkeypatch):
+        from core.config import paths
+        from interface.tools.benchmark import _sample_repo_queries, measure_token_reduction
+
+        caller = tmp_path / "flask"
+        target = tmp_path / "fastapi"
+        for repo in (caller, target):
+            (repo / ".cognirepo").mkdir(parents=True)
+        (target / "deps.py").write_text("def depends(): pass\n", encoding="utf-8")
+        monkeypatch.chdir(caller)
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)  # let the environment select the store
+        monkeypatch.setenv("COGNIREPO_DIR", str(target / ".cognirepo"))
+
+        queries = _sample_repo_queries(1)
+        assert queries == ["Depends dependency injection FastAPI"]
+        with patch("interface.tools.context_pack.context_pack") as pack:
+            pack.return_value = {"token_count": 1}
+            result = measure_token_reduction(queries)
+        assert result["details"][0]["naive_baseline_tokens"] > 0
+        assert pack.call_args.kwargs["repo_root"] == str(target)
+        assert Path.cwd() == caller
+
+    def test_relative_store_survives_chdir_to_enclosing_repo(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from core.config import paths
+        from interface.cli.main import _enter_repo_root
+        from interface.tools.benchmark import _target_repo_root
+
+        repo = tmp_path / "fastapi"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".cognirepo").mkdir()
+        (repo / "src").mkdir()
+        monkeypatch.chdir(repo / "src")
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)
+        monkeypatch.setattr(paths, "_UPWARD_SEARCH", True)
+        monkeypatch.setenv("COGNIREPO_DIR", "../.cognirepo")
+
+        _enter_repo_root(SimpleNamespace(command="benchmark"))
+        assert Path(paths.get_cognirepo_dir()) == repo / ".cognirepo"
+        assert _target_repo_root() == repo
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_cwd_fallback_warning(self, tmp_path, monkeypatch, capsys, override):
+        from core.config import paths
+        from data.memory.circuit_breaker import CircuitOpenError
+        from interface.tools.benchmark import _target_repo_root, run_benchmark
+
+        caller = tmp_path / "flask"
+        caller.mkdir()
+        monkeypatch.chdir(caller)
+        monkeypatch.setattr(paths, "_OVERRIDE_DIR", None)
+        monkeypatch.delenv("COGNIREPO_DIR", raising=False)
+        if override:
+            monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / "storage" / "other_123"))
+
+        # Stop after query selection, before the benchmark touches any retrieval backend.
+        with patch("interface.tools.benchmark.measure_token_reduction") as measure:
+            measure.side_effect = CircuitOpenError("stop")
+            run_benchmark()
+        assert _target_repo_root() == caller
+        assert measure.call_args.args[0][0] == "Flask application factory create_app"
+        lines = capsys.readouterr().err.splitlines()
+        warnings = [line for line in lines if "COGNIREPO_DIR" in line]
+        assert len(warnings) == int(override)
+        if override:
+            assert "cd" in warnings[0]
+
     def test_precision_at_k_finds_own_golden_fixture_with_no_explicit_arg(self):
         """Pre-fix this always returned {"error": "golden file not found"} regardless of cwd,
         because REPO_ROOT (Path(__file__).parent.parent) resolved to .../interface, not the repo
@@ -266,6 +334,7 @@ class TestSampleRepoQueries:
 
         fastapi_dir = tmp_path / "fastapi"
         fastapi_dir.mkdir()
+        monkeypatch.delenv("COGNIREPO_DIR", raising=False)
         monkeypatch.chdir(fastapi_dir)
 
         queries = _sample_repo_queries(5)
@@ -293,3 +362,71 @@ class TestSampleRepoQueries:
         queries = _sample_repo_queries(5)
         assert len(queries) == 5
         assert all(isinstance(q, str) and q for q in queries)
+
+
+# ── #400: the raw-read baselines covered only *.py ────────────────────────────
+
+_FIXTURE_SOURCE = {
+    ".rs": "fn {m}() -> u32 {{\n    // unique marker content for {m}\n    1\n}}\n",
+    ".js": "function {m}() {{\n  // unique marker content for {m}\n  return 1;\n}}\n",
+    ".ts": "export function {m}(): number {{\n  // unique marker content for {m}\n  return 1;\n}}\n",
+    ".go": "package main\n\nfunc {m}() int {{\n\t// unique marker content for {m}\n\treturn 1\n}}\n",
+    ".java": "class A {{\n  int {m}() {{\n    // unique marker content for {m}\n    return 1;\n  }}\n}}\n",
+}
+
+
+class TestTokenReductionOnOtherLanguages:
+    @pytest.mark.parametrize("ext", sorted(_FIXTURE_SOURCE))
+    def test_baselines_read_source_in_every_indexed_language(self, tmp_path, ext):
+        from interface.tools.benchmark import (
+            _read_files_for_query, _source_extensions, _targeted_baseline, measure_token_reduction,
+        )
+        if ext not in _source_extensions():
+            pytest.skip(f"no {ext} grammar installed")
+        marker = "cognirepo_d400_marker_7b2e"
+        (tmp_path / f"lib{ext}").write_text(_FIXTURE_SOURCE[ext].format(m=marker), encoding="utf-8")
+
+        assert _read_files_for_query(marker, tmp_path) > 0
+        assert _targeted_baseline(marker, tmp_path) > 0
+        result = measure_token_reduction([f"{marker} query"])
+        assert result["details"], f"query was skipped for {ext}: no baseline found"
+        assert result["details"][0]["naive_baseline_tokens"] > 0
+        assert result["token_reduction_pct"] is not None
+        assert result["token_reduction_note"] is None
+
+    def test_baselines_skip_the_dirs_the_indexer_skips(self, tmp_path):
+        from interface.tools.benchmark import _read_files_for_query, _targeted_baseline
+
+        marker = "cognirepo_d400_marker_skip"
+        src = "def {m}():\n    return 1  # unique marker content for {m}\n".format(m=marker)
+        (tmp_path / "real.py").write_text(src, encoding="utf-8")
+        vendored = tmp_path / "node_modules" / "dep"
+        vendored.mkdir(parents=True)
+        (vendored / "dep.js").write_text(f"function {marker}() {{ return 1; }}\n" * 50, encoding="utf-8")
+
+        only_real = _read_files_for_query(marker, tmp_path)
+        assert 0 < only_real < 40            # the 50-line vendored copy is not counted
+        assert 0 < _targeted_baseline(marker, tmp_path) < 40
+
+    def test_no_usable_query_reports_not_measured_instead_of_zero(self, tmp_path, capsys):
+        from interface.tools.benchmark import measure_token_reduction, print_report
+
+        (tmp_path / "lib.py").write_text("def other_fn():\n    return 1\n", encoding="utf-8")
+        result = measure_token_reduction(["zzz_no_such_keyword_zzz query"])
+
+        assert result["token_reduction_pct"] is None
+        assert result["token_reduction_vs_targeted_pct"] is None
+        assert "not measured" in result["token_reduction_note"]
+
+        metrics = {
+            "timestamp": "2026-12-18T00:00:00+00:00", "token_reduction_pct": None,
+            "token_reduction_note": result["token_reduction_note"], "symbol_lookup_ms": 1.0,
+            "grep_ms": 1.0, "lookup_speedup_vs_grep_x": 1.0, "cache_speedup_x": 1.0,
+            "memory_recall_at_1": 1.0, "memory_recall_at_3": 1.0, "context_relevance_pct": 1.0,
+            "symbol_hit_rate": 1.0,
+        }
+        capsys.readouterr()
+        print_report(metrics, compare={"token_reduction_pct": 79.8})   # must not raise on None
+        out = capsys.readouterr().out
+        assert "n/a" in out and "not measured" in out
+        assert "0.0%" not in out.split("Token reduction")[1].splitlines()[0]

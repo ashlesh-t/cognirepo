@@ -18,7 +18,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | `retrieve_memory(query, top_k)` | ✅ | `interface/tools/retrieve_memory.py` | FAISS cosine similarity via `SemanticMemory.retrieve()` |
 | `store_memory(text, source)` | ✅ | `interface/tools/store_memory.py` | Embeds + stores to FAISS; logs to episodic |
 | `log_episode(event, metadata)` | ✅ | `data/memory/episodic_memory.py::log_event()` | Append-only JSONL with timestamp chain |
-| `search_docs(query)` | ✅ | `intelligence/retrieval/docs_search.py` | Full-text search over all `.md` files, returns file+line+snippet |
+| `search_docs(query)` | ✅ | `intelligence/retrieval/docs_search.py` | Full-text search over `.md`, `.rst`, and `.txt` docs, relevance-ranked and interleaved across files |
 | `episodic_search(query, limit)` | ✅ | `data/memory/episodic_memory.py::search_episodes()` | BM25Okapi ranked; module-level corpus cache with TTL |
 | `graph_stats()` | ✅ | `interface/server/mcp_server.py` → `KnowledgeGraph.stats()` + `integrity_report()` | Node/edge counts, index freshness, integrity (orphans, dangling_files, swept_at) |
 | `semantic_search_code(query, language, top_k)` | ✅ | `interface/tools/semantic_search_code.py` | FAISS search filtered to code-type entries; language filter optional |
@@ -317,7 +317,7 @@ These were documented here as shipped but no longer exist; they are listed so no
 
 ## 15. Test Coverage
 
-197 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
+204 test files under `tests/test_*.py` (run `venv/bin/python -m pytest tests/ --collect-only -q`
 for the current test-function count). This table is representative, not exhaustive — see
 `tests/` for the full list. This count is checked by `tests/test_docs_sync.py`, which fails if it drifts
 more than 5 files from the real glob count (a small tolerance, so concurrent PRs that each add
@@ -388,3 +388,5 @@ cognirepo org link-repos /path/to/api /path/to/auth --type SHARES_SCHEMA
 | `SHARES_SCHEMA` | ❌ No | Must call `link_repos()` manually |
 | `CHILD_OF` | ✅ Yes | Set via `cognirepo init --parent-repo` |
 | `DISCOVERED` | ✅ Yes | Added by AI agents dynamically via `link_repos()` |
+
+Edges of different kinds between the same two repos coexist (for example `CHILD_OF` and `CALLS_API`, or `IMPORTS` and `CALLS_API`): `org graph --json`, `org_dependencies` and `get_dependencies()` list one entry per kind, and `org unlink-repos --type` removes only that kind. The org graph is a NetworkX `MultiDiGraph` whose edge key is `<kind>:<direction>`. An `org_graph.pkl` written by an earlier version (one edge per pair) is converted when it loads and is rewritten in the new form on the next save.

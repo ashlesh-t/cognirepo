@@ -56,7 +56,7 @@ across sessions, across tools, across time.
 ## When to use CogniRepo
 
 **Most effective on codebases ≥ 15K LOC.** On small repos (< 10K LOC), native file reads
-are fast enough that the MCP tool schema overhead (~3,700 tokens for 36 tools) takes more
+are fast enough that the MCP tool schema overhead (~3,900 tokens for 36 tools) takes more
 than you save. Break-even is roughly 4 tool calls on a medium-sized repo.
 
 **CogniRepo vs. claude-context / similar tools:**
@@ -279,7 +279,7 @@ All 36 tools are available to Claude, Cursor, and any MCP-compatible client.
 | `who_calls(function_name)` | Trace callers + dynamic dispatch fallback | Impact analysis, refactoring |
 | `search_token(word)` | Word-level reverse index across names, docs, comments | Finding where a concept lives |
 | `retrieve_memory(query, top_k=5)` | Semantic similarity search over stored memories | Before answering — pull past context |
-| `search_docs(query)` | Full-text search in all `.md` files | Documentation lookups |
+| `search_docs(query)` | Full-text search across `.md`, `.rst`, and `.txt` docs | Documentation lookups |
 | `semantic_search_code(query, language=None)` | Vector search over code symbols only | Code-specific semantic queries |
 | `subgraph(entity, depth=2)` | Local knowledge graph neighbourhood | Understand symbol relationships |
 | `graph_stats()` | Node/edge count and graph health | Check if graph has data |

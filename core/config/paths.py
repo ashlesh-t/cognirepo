@@ -69,8 +69,9 @@ def get_global_path(subpath: str) -> str:
     Get an absolute path under the global ~/.cognirepo/ directory.
     Creates the parent directory if needed.
     """
+    from core.config.atomic import ensure_private_dir  # pylint: disable=import-outside-toplevel
     full_path = os.path.join(get_global_dir(), subpath)
-    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    ensure_private_dir(os.path.dirname(full_path))   # 0700: what lives here is the user's own (#352)
     return full_path
 
 def get_orgs_path() -> str:
