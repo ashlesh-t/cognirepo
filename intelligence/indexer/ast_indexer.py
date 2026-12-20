@@ -573,6 +573,8 @@ def _ts_docstring(node, source: bytes, ext: str) -> str:
 
 # Ruby callees that are language/runtime machinery rather than user symbols.
 _RUBY_NON_SYMBOL_CALLS = frozenset({"class", "new"})
+_CPP_NAME_WRAPPERS = ("qualified_identifier", "template_function", "template_method")
+_CPP_NAMED_CASTS = frozenset({"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast"})
 
 
 def _fieldless_callee(node):
@@ -596,7 +598,8 @@ def _fieldless_callee(node):
     return None
 
 
-def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
+def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
+                      skip_types: tuple[str, ...] = ()) -> None:
     """Recursively collect function-call names from a tree-sitter subtree.
 
     COGNIREPO-203: the previous cap of 12 was too shallow for real code — a Go method
@@ -630,11 +633,16 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
             or node.child_by_field_name("name")
             or _fieldless_callee(node)  # Swift / Kotlin: no field names
         )
+        if fn is not None and fn.type == "generic_function":  # Rust: Foo::bar::<T>()
+            fn = fn.child_by_field_name("function")
         if fn:
             prop = (
                 fn.child_by_field_name("property")  # JS/TS: obj.prop()
                 or fn.child_by_field_name("field")  # Go selector_expression: obj.Field()
             )
+            if fn.type == "scoped_identifier":  # Rust: Self::g(), a::b::c()
+                # Keep new: Rust constructors are ordinary user-defined functions.
+                prop = fn.child_by_field_name("name")
             if prop is None and fn.type == "navigation_expression":
                 suffix = fn.child_by_field_name("suffix")
                 if suffix is not None:  # Swift: obj.method()
@@ -643,10 +651,16 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
                     last = fn.named_children[-1] if fn.named_children else None
                     prop = last if last is not None and last.type == "identifier" else None
             name_node = prop if prop else fn
-            if name_node.type in ("identifier", "property_identifier", "field_identifier",
-                                  "simple_identifier"):  # simple_identifier: Swift
+            # C++: ns::Box<int>::build<T>() nests scope and template wrappers.
+            while name_node is not None and name_node.type in _CPP_NAME_WRAPPERS:
+                name_node = name_node.child_by_field_name("name")
+            if name_node is not None and name_node.type in (
+                "identifier", "property_identifier", "field_identifier", "simple_identifier"
+            ):
                 method_name = _ts_text(name_node, source)
-                out.append(method_name)
+                # C++ named casts parse as template calls. Still visit their arguments.
+                if fn.type != "template_function" or method_name not in _CPP_NAMED_CASTS:
+                    out.append(method_name)
                 # For Go selector_expression, also record "receiver::method" so
                 # who_calls() can match type-specific receiver calls.
                 if fn.type == "selector_expression":
@@ -681,7 +695,8 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
         if fn is not None and fn.type == "identifier":
             out.append(_ts_text(fn, source))
     for child in node.children:
-        _ts_collect_calls(child, source, out, depth + 1)
+        if child.type not in skip_types:
+            _ts_collect_calls(child, source, out, depth + 1, skip_types)
 
 
 def _ts_decorators(parent_node, source: bytes) -> list[str]:
@@ -929,7 +944,7 @@ def _ts_cpp_function_name(node):
     while declarator is not None and not declarator.is_missing:
         if declarator.type in ("identifier", "field_identifier", "operator_name"):
             return declarator
-        if declarator.type in ("qualified_identifier", "template_function", "template_method"):
+        if declarator.type in _CPP_NAME_WRAPPERS:
             declarator = declarator.child_by_field_name("name")
         elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
             # These grammar nodes wrap the declarator without a named field.
@@ -937,6 +952,22 @@ def _ts_cpp_function_name(node):
         else:
             declarator = declarator.child_by_field_name("declarator")
     return None
+
+
+def _js_field_name(node, source: bytes, lang: str) -> str | None:
+    """Qualify the field with its own class, even inside another class."""
+    # The JavaScript grammar uses "property" and both TypeScript grammars use "name".
+    field = node.child_by_field_name("property" if lang == "javascript" else "name")
+    if field is None or field.is_missing or node.parent.type != "class_body":
+        return None
+    owner = node.parent.parent
+    name = owner.child_by_field_name("name")
+    if name is None and owner.parent.type == "variable_declarator":
+        # const Button = class { ... }
+        name = owner.parent.child_by_field_name("name")
+    if name is None or name.is_missing:
+        return None
+    return f"{_ts_text(name, source)}.{_ts_text(field, source)}"
 
 
 def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] | None" = None) -> None:
@@ -1012,6 +1043,23 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 "bases": _ts_bases(node, source),
                 "faiss_id": -1,
             })
+    elif node.type in ("public_field_definition", "field_definition") and lang in (
+        "typescript", "tsx", "javascript"
+    ):
+        value = node.child_by_field_name("value")
+        if value is not None and value.type in ("arrow_function", "function_expression"):
+            name = _js_field_name(node, source, lang)
+            if name:
+                calls = []
+                # Nested declarations own their calls. Inline callbacks still belong here.
+                _ts_collect_calls(value, source, calls, skip_types=(
+                    "function_declaration", "class_declaration", "class", "abstract_class_declaration",
+                ))
+                out.append(_function_symbol(name, node, calls))
+                # Keep nested definitions, but skip the expression's own internal name.
+                for child in value.named_children:
+                    _walk_ts(child, source, ext, out)
+                return
     # Variable assignment with arrow function: const foo = (x) => ...
     elif node.type in ("lexical_declaration", "variable_declaration"):
         for child in node.children:

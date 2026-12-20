@@ -134,7 +134,7 @@ model as the other services and the same lock rules as the CLI (writers serialis
 
 | Service | `start` | `stop` | `state` |
 |---|---|---|---|
-| `index` | Runs `cognirepo index-repo --changed-only` (git-reported changes only; fixed argv, one run at a time, output kept in `<store>/watchers/ui-index.log`). A **full re-index is not exposed** | `409 not_stoppable` (a run finishes on its own) | `running` \| `idle` |
+| `index` | Runs `cognirepo index-repo --changed-only` (changes since the last index: uncommitted edits plus the files of commits made after the commit recorded by the last successful index; fixed argv, one run at a time, output kept in `<store>/watchers/ui-index.log`). A **full re-index is not exposed** | `409 not_stoppable` (a run finishes on its own) | `running` \| `idle` |
 | `hooks` | Runs `cognirepo install-hooks` (idempotent; your own hook content is kept) | Runs `cognirepo uninstall-hooks` | `installed` \| `not_installed`; `failed`/`not_a_git_repo` outside a git repo |
 
 `index` also reports `progress` (`{done, total}` files processed, while running) and `last_run`

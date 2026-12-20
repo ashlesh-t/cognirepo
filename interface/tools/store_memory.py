@@ -29,6 +29,13 @@ def store_memory(text: str, source: str = "") -> dict:
     Raises ``StoreUnreadableError`` without writing anything if the episodic store cannot be read,
     and ``ConfigUnreadableError`` (a subclass) if ``config.json`` exists but cannot be parsed.
     """
+    if not (text or "").strip():
+        # Blank text is never stored (#535). Return before touching any store: nothing is written.
+        return {
+            "error": "Memory text is empty.",
+            "code": "empty_text",
+            "hint": "Pass the note to remember as `text`, e.g. store_memory(text=\"use blueprints\").",
+        }
     # The backend and encryption settings live in config.json. Writing with defaults when it is
     # unreadable would put the memory in the wrong backend or in plaintext (#498), so refuse first.
     ensure_config_readable(get_path("config.json"))

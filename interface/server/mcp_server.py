@@ -926,6 +926,31 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
 
+        if not results:
+            try:
+                from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+                from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+                _chroma_path = get_path("vector_db/chroma")
+                if chroma_had_prior_memories(_chroma_path):
+                    _chroma_empty = not os.path.exists(os.path.join(_chroma_path, "chroma.sqlite3"))
+                    if not _chroma_empty:
+                        import chromadb as _chromadb  # pylint: disable=import-outside-toplevel
+                        _c = _chromadb.PersistentClient(path=_chroma_path)
+                        _chroma_empty = _c.get_or_create_collection("cognirepo").count() == 0
+                    if _chroma_empty:
+                        results = [{
+                            "warning": (
+                                f"ChromaDB semantic store at {_chroma_path} is missing or empty "
+                                "(0 vectors), although memories were previously stored here."
+                            ),
+                            "hint": (
+                                "Restore vector_db/chroma from backup; without a backup, "
+                                "store memories again with: cognirepo store-memory"
+                            ),
+                        }]
+            except Exception:  # pylint: disable=broad-except
+                pass
+
         try:
             from interface.tools.context_pack import save_query_context  # pylint: disable=import-outside-toplevel
             save_query_context(query, tool="retrieve_memory", repo_root=repo_path)
@@ -1563,12 +1588,17 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         # Search both to catch either case.
         callee_node = f"symbol::{function_name}"
         _real_callee: str | None = None
-        if not g.node_exists(callee_node):
-            # Try resolved real nodes: any node whose last segment matches function_name
-            _candidates = [
-                n for n in g.node_ids()
-                if n.endswith(f"::{function_name}") and not n.startswith("symbol::")
-            ]
+        has_stub = g.node_exists(callee_node)
+        owner, _, member = function_name.rpartition(".")
+        _candidates = []
+        bare_nodes = []
+        if not has_stub or owner:
+            for node in g.node_ids():
+                if node.endswith(f"::{function_name}") and not node.startswith("symbol::"):
+                    _candidates.append(node)
+                elif owner and member and node.endswith(f"::{member}"):
+                    bare_nodes.append(node)
+        if not has_stub:
             if _candidates:
                 _real_callee = _candidates[0]
             else:
@@ -1641,6 +1671,20 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
                 if caller["caller"] not in resolved_ids:
                     caller.pop("source")
                     caller["found_via"] = "ambiguous_name"
+                    possible_callers.append(caller)
+
+        # JS/TS calls such as this.onClick() are indexed without the receiver.
+        # The bare name may still be a stub or resolve to a same-named function.
+        js_extensions = (".js", ".jsx", ".ts", ".tsx")
+        target_files = (g.node_attrs(n).get("file", "") for n in _candidates)
+        if bare_nodes and any(f.endswith(js_extensions) and f not in _gone for f in target_files):
+            seen = {c["caller"] for c in result + possible_callers}
+            for node in bare_nodes:
+                for caller in _collect_callers(node, "name_only"):
+                    if caller["caller"] in seen or not caller["file"].endswith(js_extensions):
+                        continue
+                    seen.add(caller["caller"])
+                    caller["found_via"] = caller.pop("source")
                     possible_callers.append(caller)
 
         if len(result) <= 2:
