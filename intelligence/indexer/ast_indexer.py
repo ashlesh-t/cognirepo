@@ -315,6 +315,7 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
+    "cpp": frozenset({"alias_declaration", "type_definition"}),
     "rust": frozenset({"trait_item", "enum_item", "union_item"}),
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
@@ -940,9 +941,15 @@ def _ts_cpp_function_name(node):
         # In particular, a constructor would otherwise share its class's graph ID.
         return None
 
-    declarator = node.child_by_field_name("declarator")
+    return _ts_cpp_declarator_name(
+        node.child_by_field_name("declarator"), ("identifier", "field_identifier", "operator_name")
+    )
+
+
+def _ts_cpp_declarator_name(declarator, name_types):
+    """Follow only the declarator chain, not parameter names or array bounds."""
     while declarator is not None and not declarator.is_missing:
-        if declarator.type in ("identifier", "field_identifier", "operator_name"):
+        if declarator.type in name_types:
             return declarator
         if declarator.type in _CPP_NAME_WRAPPERS:
             declarator = declarator.child_by_field_name("name")
@@ -952,6 +959,24 @@ def _ts_cpp_function_name(node):
         else:
             declarator = declarator.child_by_field_name("declarator")
     return None
+
+
+def _ts_class_names(node, source: bytes, lang: str):
+    """Yield the names introduced by a class or type declaration."""
+    if lang == "cpp" and node.type == "type_definition":
+        # A single typedef can declare several names, e.g. typedef int A, *B.
+        for declarator in node.children_by_field_name("declarator"):
+            name = _ts_cpp_declarator_name(declarator, ("type_identifier",))
+            if name is not None:
+                yield _ts_text(name, source)
+        return
+
+    name = node.child_by_field_name("name")
+    if name is not None and not name.is_missing:
+        yield _ts_text(name, source)
+    elif node.type == "companion_object":
+        # Kotlin's implicit name for an unnamed companion object, qualified by its class
+        yield _owner_qualified(node, source, lang, "Companion")
 
 
 def _js_field_name(node, source: bytes, lang: str) -> str | None:
@@ -1023,12 +1048,9 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 span=(name_node, node) if is_cpp_definition else None,
             ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
-        name_node = node.child_by_field_name("name")
-        cls_name = _ts_text(name_node, source) if name_node and not name_node.is_missing else None
-        if cls_name is None and node.type == "companion_object":
-            # Kotlin's implicit name for an unnamed companion object, qualified by its class
-            cls_name = _owner_qualified(node, source, lang, "Companion")
-        if cls_name:
+        for cls_name in _ts_class_names(node, source, lang):
+            if not cls_name:
+                continue
             cls_decs = _parent_decs or []
             out.append({
                 "name": cls_name,
