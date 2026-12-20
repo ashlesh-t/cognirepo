@@ -753,10 +753,22 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _fail(f"ChromaDB (semantic text) — {exc}", "Run: pip install chromadb")
             issues += 1
     else:
-        _warn(
-            "ChromaDB (semantic text) — not found (0 vectors)",
-            "Run: cognirepo init  to create the collection",
-        )
+        _prior_memories = False
+        try:
+            from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+            _prior_memories = chroma_had_prior_memories(_chroma_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        if _prior_memories:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors; store is missing after memories were previously stored)",
+                "Restore vector_db/chroma from backup or re-seed with: cognirepo seed",
+            )
+        else:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors)",
+                "Run: cognirepo init  to create the collection",
+            )
 
     # ── Check 3: Knowledge graph ──────────────────────────────────────────────
     try:
