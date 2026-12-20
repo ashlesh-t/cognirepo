@@ -156,6 +156,26 @@ class TestGitRepo:
         handler.on_modified(FileModifiedEvent(str(repo / ".gitignore")))
         assert _removed_paths(indexer) == ["generated.py"]
 
+    def test_a_git_info_exclude_change_removes_the_indexed_files_it_now_ignores(self, repo):
+        _write(repo / "local_notes.py")
+        handler, indexer = _make_handler(repo, indexed=["app.py", "local_notes.py"])
+        exclude = repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("local_notes.py\n", encoding="utf-8")
+        handler.on_modified(FileModifiedEvent(str(exclude)))
+        assert _removed_paths(indexer) == ["local_notes.py"]
+
+    def test_catch_up_removes_indexed_files_that_are_now_ignored(self, repo):
+        """Ignore rules changed while no watcher ran: the start-up scan drops those files too."""
+        _write(repo / "generated.py")
+        rel = os.path.join("node_modules", "pkg", "util.py")
+        _write(repo / rel)
+        handler, indexer = _make_handler(repo, indexed=["app.py", "generated.py", rel])
+        (repo / ".gitignore").write_text("build/\ngenerated.py\n", encoding="utf-8")
+        file_watcher.catch_up(handler)
+        assert set(_removed_paths(indexer)) == {"generated.py", rel}
+        assert "app.py" not in _removed_paths(indexer)
+
     def test_one_git_call_per_batch(self, repo, monkeypatch):
         """A burst of events asks git once for the whole batch, not once per file."""
         calls = []
@@ -168,6 +188,37 @@ class TestGitRepo:
         assert _wait_until(lambda: len(calls) >= 1 and handler._consumer is None)
         assert len(calls) == 1 and len(calls[0]) == 4
         assert _indexed_paths(indexer) == ["new_module.py"]
+
+
+@pytest.fixture
+def repo_with_submodule(repo, tmp_path):
+    """*repo* plus a submodule at sub/ whose own .gitignore ignores out/."""
+    sub = tmp_path / "subrepo"
+    sub.mkdir()
+    _git(sub, "init", "-q")
+    (sub / ".gitignore").write_text("out/\n", encoding="utf-8")
+    _write(sub / "lib.py")
+    _git(sub, "add", "-A")
+    _git(sub, "commit", "-qm", "init")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+    _git(repo, "commit", "-qm", "add submodule")
+    return repo
+
+
+class TestSubmodules:
+    def test_a_path_inside_a_submodule_does_not_break_the_batch(self, repo_with_submodule):
+        """git check-ignore exits 128 for a path inside a submodule; the rest of the batch still counts."""
+        paths = ["app.py", "build/x.py", "sub/lib.py", "sub/new.py", "sub/out/gen.py"]
+        assert file_watcher._git_ignored(str(repo_with_submodule), paths) == {"build/x.py", "sub/out/gen.py"}
+
+    def test_the_watcher_indexes_submodule_files_and_skips_their_ignored_output(self, repo_with_submodule):
+        root = repo_with_submodule
+        handler, indexer = _make_handler(root, debounce_ms=100)
+        handler.on_created(FileCreatedEvent(_write(root / "sub" / "new.py")))
+        handler.on_created(FileCreatedEvent(_write(root / "sub" / "out" / "gen.py")))
+        handler.on_created(FileCreatedEvent(_write(root / "build" / "lib" / "app.py")))
+        assert _wait_until(lambda: handler._consumer is None and indexer.index_file.called)
+        assert _indexed_paths(indexer) == [os.path.join("sub", "new.py")]
 
 
 class TestNotAGitRepo:

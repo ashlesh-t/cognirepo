@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -178,13 +179,13 @@ class RepoFileHandler(FileSystemEventHandler):
     def _queue_change(self, abs_path: str) -> None:
         """Queue a created/modified/moved-in path, unless ``index-repo`` would skip it.
 
-        A ``.gitignore`` change re-checks the indexed files instead. A path under a skip dir
+        A ``.gitignore`` or ``.git/info/exclude`` change re-checks the indexed files instead. A path under a skip dir
         (``node_modules/``, ``venv/``, ...) is never queued for indexing, so an ``npm install``
         does not flood the queue; if it is already indexed it is removed. Paths git ignores are
         dropped later, per batch, with one ``git check-ignore`` call (see ``_drop_ignored``).
         """
-        if os.path.basename(abs_path) == ".gitignore":
-            self._remove_newly_ignored()
+        if os.path.basename(abs_path) == ".gitignore" or self._is_info_exclude(abs_path):
+            self._remove_unwanted_indexed()
             return
         if not is_supported(Path(abs_path)):
             return
@@ -196,6 +197,10 @@ class RepoFileHandler(FileSystemEventHandler):
 
     def _rel(self, abs_path: str) -> str:
         return os.path.relpath(abs_path, self.repo_root)
+
+    def _is_info_exclude(self, abs_path: str) -> bool:
+        """True for this repo's ``.git/info/exclude``, the per-clone ignore file."""
+        return Path(self._rel(abs_path)).parts == (".git", "info", "exclude")
 
     def _in_skip_dir(self, abs_path: str) -> bool:
         """True when a directory in the path (not the file name) is a skip dir, like ``_filter_skip_dirs``.
@@ -210,36 +215,47 @@ class RepoFileHandler(FileSystemEventHandler):
         return self._rel(abs_path) in self.indexer.index_data.get("files", {})
 
     def _drop_ignored(self, pending: dict[str, str]) -> dict[str, str]:
-        """Drop the "reindex" paths git ignores, with one ``git check-ignore`` call for the whole batch.
+        """Drop the "reindex" paths ``index-repo`` would skip: skip dirs, and paths git ignores (one
+        ``git check-ignore`` call for the whole batch). The catch-up scan queues paths directly, so
+        the skip-dir rule is applied here too, not only in the event handlers.
 
-        An ignored path that is already indexed (it was indexed before it became ignored) turns into
-        a "remove", so it is tombstoned like a deleted file. Not a git repo: *pending* as it is.
+        A dropped path that is already indexed (it was indexed before it became ignored) turns into
+        a "remove", so it is tombstoned like a deleted file.
         """
-        if not self._is_git:
-            return pending
         candidates = [path for path, action in pending.items() if action == "reindex"]
-        ignored = _git_ignored(self.repo_root, [self._rel(path) for path in candidates])
-        if not ignored:
+        unwanted = {path for path in candidates if self._in_skip_dir(path)}
+        if self._is_git:
+            ignored = _git_ignored(self.repo_root, [self._rel(p) for p in candidates if p not in unwanted]) or set()
+            unwanted |= {p for p in candidates if self._rel(p).replace(os.sep, "/") in ignored}
+        if not unwanted:
             return pending
         kept = dict(pending)
         for path in candidates:
-            if self._rel(path).replace(os.sep, "/") in ignored:
+            if path in unwanted:
                 if self._is_indexed(path):
                     kept[path] = "remove"
                 else:
                     del kept[path]
         dropped = len(pending) - len(kept)
         if dropped:
-            log.debug("watcher: skipped %d gitignored path(s)", dropped)
+            log.debug("watcher: skipped %d ignored or skip-dir path(s)", dropped)
         return kept
 
-    def _remove_newly_ignored(self) -> None:
-        """After a ``.gitignore`` change, queue a remove for every indexed file git now ignores."""
-        if not self._is_git:
-            return
+    def _remove_unwanted_indexed(self) -> int:
+        """Queue a remove for every indexed file ``index-repo`` would skip now; returns how many.
+
+        Runs after a ``.gitignore`` / ``.git/info/exclude`` change and in the catch-up scan:
+        indexed files under a skip dir, and (in a git repo) indexed files git now ignores, asked
+        with one ``git check-ignore`` call.
+        """
         indexed = list(self.indexer.index_data.get("files", {}))
-        for rel in sorted(_git_ignored(self.repo_root, indexed) or ()):
+        unwanted = {rel for rel in indexed if self._in_skip_dir(os.path.join(self.repo_root, rel))}
+        if self._is_git:
+            ignored = _git_ignored(self.repo_root, [rel for rel in indexed if rel not in unwanted]) or set()
+            unwanted |= {rel for rel in indexed if rel.replace(os.sep, "/") in ignored}
+        for rel in sorted(unwanted):
             self._queue("remove", os.path.join(self.repo_root, rel))
+        return len(unwanted)
 
     # ── debounce / batching ───────────────────────────────────────────────────
 
@@ -723,23 +739,40 @@ def _git_ignored(repo_root: str, rel_paths: list[str]) -> set[str] | None:
     """The subset of *rel_paths* (as ``/``-separated paths) that git ignores, in one ``git check-ignore`` call.
 
     Tracked files are never reported, even inside an ignored directory: ``index-repo`` indexes them
-    too (it reads ``git ls-files``). Not a git repo, git missing or an error: ``None``.
+    too (it reads ``git ls-files``). ``git check-ignore`` refuses the whole batch (exit 128) when one
+    path is inside a submodule, so those paths are asked inside the submodule instead, against its
+    own ignore rules; the rest of the batch is asked again here. Not a git repo, git missing or
+    another error: ``None``.
     """
     import subprocess  # pylint: disable=import-outside-toplevel
-    if not rel_paths:
-        return set()
-    stdin = "\0".join(p.replace(os.sep, "/") for p in rel_paths) + "\0"
-    try:
-        proc = subprocess.run(
-            ["git", "check-ignore", "-z", "--stdin"],
-            cwd=repo_root, input=stdin.encode("utf-8", "surrogateescape"),
-            capture_output=True, timeout=15, check=False,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode not in (0, 1):     # 0: some ignored, 1: none ignored, 128: not a git repo
-        return None
-    return {p for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if p}
+    paths = [p.replace(os.sep, "/") for p in rel_paths]
+    ignored: set[str] = set()
+    while paths:
+        try:
+            proc = subprocess.run(
+                ["git", "check-ignore", "-z", "--stdin"],
+                cwd=repo_root, input=("\0".join(paths) + "\0").encode("utf-8", "surrogateescape"),
+                capture_output=True, timeout=15, check=False,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode in (0, 1):     # 0: some ignored, 1: none ignored
+            ignored |= {p for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if p}
+            return ignored
+        submodule = _SUBMODULE_ERROR.search(proc.stderr.decode("utf-8", "surrogateescape"))
+        if submodule is None:             # 128 for another reason, e.g. not a git repo
+            return None
+        prefix = submodule.group(1).rstrip("/") + "/"
+        inside = [p[len(prefix):] for p in paths if p.startswith(prefix)]
+        if not inside:                    # the error names a path we did not send: give up safely
+            return None
+        paths = [p for p in paths if not p.startswith(prefix)]
+        ignored |= {prefix + p for p in _git_ignored(os.path.join(repo_root, prefix), inside) or ()}
+    return ignored
+
+
+# git check-ignore: "fatal: Pathspec 'sub/a.py' is in submodule 'sub'"
+_SUBMODULE_ERROR = re.compile(r"is in submodule '([^']+)'")
 
 
 def _parse_ts(value: str) -> float | None:
@@ -812,9 +845,12 @@ def catch_up(handler: RepoFileHandler) -> int:
         handler._queue("reindex", path)  # pylint: disable=protected-access
     for path in removed:
         handler._queue("remove", path)  # pylint: disable=protected-access
-    if changed or removed:
-        log.info("watcher catch-up: %d changed, %d removed since the last index", len(changed), len(removed))
-    return len(changed) + len(removed)
+    # Indexed files that are ignored now (ignore rules changed while nothing was watching) go too (#449).
+    unwanted = handler._remove_unwanted_indexed()  # pylint: disable=protected-access
+    if changed or removed or unwanted:
+        log.info("watcher catch-up: %d changed, %d removed, %d now ignored since the last index",
+                 len(changed), len(removed), unwanted)
+    return len(changed) + len(removed) + unwanted
 
 
 def create_watcher(

@@ -140,7 +140,7 @@ All tools are registered via `FastMCP` and exposed over stdio transport.
 | Re-index on file modify/create | ✅ | `_handle_modified()` |
 | Remove stale data on file delete | ✅ | `_remove()` — cleans FAISS, graph, marks episodic stale |
 | Handle file rename | ✅ | Delete old + create new |
-| Index only what `index-repo` would | ✅ | Gitignored paths (one `git check-ignore` per batch) and skip dirs (`node_modules/`, `venv/`, ...) are never indexed; an indexed file that becomes ignored, or a `.gitignore` edit that ignores it, removes it. Untracked files git does not ignore are indexed (#449) |
+| Index only what `index-repo` would | ✅ | Gitignored paths (one `git check-ignore` per batch) and skip dirs (`node_modules/`, `venv/`, ...) are never indexed; an indexed file that becomes ignored (a move, a `.gitignore` or `.git/info/exclude` edit, or found by the start-up catch-up scan) is removed; submodule paths use the submodule's ignore rules. Untracked files git does not ignore are indexed (#449) |
 | Debouncing (avoid double-index) | ✅ | 0.5s settle time per file |
 | KnowledgeGraph cleanup on delete | ✅ | `remove_file_nodes()` |
 | FAISS vector removal on delete | ✅ | `remove_ids()` via stored chunk IDs |
