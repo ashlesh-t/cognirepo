@@ -125,6 +125,12 @@ def _exit_store_unreadable(exc: StoreUnreadableError) -> None:
     sys.exit(1)
 
 
+def _exit_empty_text(what: str, example: str) -> None:
+    """Usage error (exit 2): empty text is never stored or searched; nothing was written."""
+    print(f"cognirepo: {what} is empty. Run: {example}", file=sys.stderr)
+    sys.exit(2)
+
+
 def _direct_store(text, source, global_scope=False):
     """Call store_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
@@ -2474,8 +2480,9 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
     from core.security.migrate import migrate  # pylint: disable=import-outside-toplevel
     enabled = get_storage_config()[0]
     if not decrypt and not enabled:
-        print("storage.encrypt is off in .cognirepo/config.json — turn it on first, otherwise the "
-              "next save would write these stores back as plaintext.")
+        print("storage.encrypt is off in .cognirepo/config.json, so the next save would write these stores "
+              'back as plaintext. Set "storage": {"encrypt": true} in that file (see docs/CONFIGURATION.md), '
+              "then run: cognirepo encrypt-stores")
         return 1
     if decrypt and enabled:
         print("note: storage.encrypt is still on, so the next save will re-encrypt these stores.")
@@ -2727,7 +2734,8 @@ def _enter_index_target(args) -> "str | None":
     """
     target = os.path.abspath(args.path)
     if not os.path.isdir(target):
-        print(f"Error: index-repo: not a directory: {args.path}", file=sys.stderr)
+        print(f"Error: index-repo: not a directory: {target}. "
+              "Run: cognirepo index-repo . (inside your repo) or cognirepo index-repo /path/to/repo", file=sys.stderr)
         _remove_lock_file(args.remove_lock)
         sys.exit(1)
     if os.path.samefile(target, os.getcwd()):
@@ -3850,7 +3858,7 @@ def _cmd_repos(args) -> int:
     if cmd == "add":
         path = os.path.abspath(args.path)
         if not os.path.isdir(path):
-            print(f"repos add: not a directory: {path}", file=sys.stderr)
+            print(f"repos add: not a directory: {path}. Run: cognirepo repos add /path/to/repo", file=sys.stderr)
             return 1
         path = repo_registry.root_of(path)
         if not repo_registry.is_initialised(path):
@@ -6147,12 +6155,16 @@ def _main():
     # ── routable commands ─────────────────────────────────────────────────
     if True:
         if args.command == "store-memory":
+            if not (args.text or "").strip():
+                _exit_empty_text("Memory text", 'cognirepo store-memory "your note"')
             try:
                 _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
             except StoreUnreadableError as exc:
                 _exit_store_unreadable(exc)
 
         elif args.command == "retrieve-memory":
+            if not (args.query or "").strip():
+                _exit_empty_text("Search query", 'cognirepo retrieve-memory "what you are looking for"')
             results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
             _print_results(results)
             if not results:

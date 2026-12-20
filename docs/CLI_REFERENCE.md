@@ -192,7 +192,7 @@ cognirepo store-memory TEXT [OPTIONS]
 
 | Arg | Description |
 |-----|-------------|
-| `TEXT` | Memory text to store |
+| `TEXT` | Memory text to store. Empty or whitespace-only text is rejected with exit `2` and nothing is written |
 | `--source TEXT` | Source label (e.g., "debug", "decision") |
 | `--global` | Save to the global user store (~/.cognirepo/) |
 
@@ -208,7 +208,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 
 | Arg | Description |
 |-----|-------------|
-| `QUERY` | Natural language search query |
+| `QUERY` | Natural language search query. An empty or whitespace-only query is rejected with exit `2` |
 | `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
 
