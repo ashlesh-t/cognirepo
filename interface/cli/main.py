@@ -733,18 +733,42 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _client = _chromadb.PersistentClient(path=_chroma_path)
             _col = _client.get_or_create_collection("cognirepo")
             _chroma_count = _col.count()
-            _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
-            _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
+            _prior_memories = False
+            try:
+                from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+                _prior_memories = chroma_had_prior_memories(_chroma_path)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            if _chroma_count == 0 and _prior_memories:
+                _warn(
+                    "ChromaDB (semantic text) — 0 vectors (store was missing or emptied after memories were previously stored)",
+                    "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+                )
+            else:
+                _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
+                _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
             if verbose:
                 print(f"       {os.path.abspath(_chroma_path)}")
         except Exception as exc:  # pylint: disable=broad-except
             _fail(f"ChromaDB (semantic text) — {exc}", "Run: pip install chromadb")
             issues += 1
     else:
-        _warn(
-            "ChromaDB (semantic text) — not found (0 vectors)",
-            "Run: cognirepo init  to create the collection",
-        )
+        _prior_memories = False
+        try:
+            from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+            _prior_memories = chroma_had_prior_memories(_chroma_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        if _prior_memories:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors; store is missing after memories were previously stored)",
+                "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+            )
+        else:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors)",
+                "Run: cognirepo init  to create the collection",
+            )
 
     # ── Check 3: Knowledge graph ──────────────────────────────────────────────
     try:
