@@ -99,6 +99,8 @@ def test_missing_and_subsequently_empty_chroma_store_warns_every_open(
     assert adapter1.store_was_missing is True
     assert "Warning:" in err1
     assert "missing" in err1.lower()
+    assert "cognirepo store-memory" in err1
+    assert "cognirepo seed" not in err1
 
     # Simulate chroma.sqlite3 having been created empty by the first open
     (store_path / "chroma.sqlite3").write_bytes(b"")
@@ -109,6 +111,8 @@ def test_missing_and_subsequently_empty_chroma_store_warns_every_open(
     assert adapter2.store_was_missing is True
     assert "Warning:" in err2
     assert "empty" in err2.lower()
+    assert "cognirepo store-memory" in err2
+    assert "cognirepo seed" not in err2
 
 
 def test_intentional_delete_emptying_store_clears_marker(
@@ -159,12 +163,16 @@ def test_doctor_warns_when_chroma_empty_or_missing_after_prior_memories(
         missing_dir_out = capsys.readouterr().out
         assert "store is missing after memories were previously stored" in missing_dir_out
         assert "Restore vector_db/chroma from backup" in missing_dir_out
+        assert "cognirepo store-memory" in missing_dir_out
+        assert "cognirepo seed" not in missing_dir_out
 
         # Case 2: empty chroma directory WITH marker -> must warn about lost memories
         chroma_dir.mkdir(parents=True, exist_ok=True)
         _cmd_doctor(verbose=False)
         empty_dir_out = capsys.readouterr().out
         assert "was missing or emptied" in empty_dir_out
+        assert "cognirepo store-memory" in empty_dir_out
+        assert "cognirepo seed" not in empty_dir_out
 
         # Case 3: fresh repo without marker -> no lost-memories warning
         Path(chroma_marker_path(str(chroma_dir))).unlink()

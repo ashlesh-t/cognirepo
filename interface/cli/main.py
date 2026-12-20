@@ -742,7 +742,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             if _chroma_count == 0 and _prior_memories:
                 _warn(
                     "ChromaDB (semantic text) — 0 vectors (store was missing or emptied after memories were previously stored)",
-                    "Restore vector_db/chroma from backup or re-seed with: cognirepo seed",
+                    "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
                 )
             else:
                 _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
@@ -762,7 +762,7 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         if _prior_memories:
             _warn(
                 "ChromaDB (semantic text) — not found (0 vectors; store is missing after memories were previously stored)",
-                "Restore vector_db/chroma from backup or re-seed with: cognirepo seed",
+                "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
             )
         else:
             _warn(

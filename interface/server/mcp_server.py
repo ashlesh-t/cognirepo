@@ -943,7 +943,10 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
                                 f"ChromaDB semantic store at {_chroma_path} is missing or empty "
                                 "(0 vectors), although memories were previously stored here."
                             ),
-                            "hint": "Restore vector_db/chroma from backup or re-seed with: cognirepo seed",
+                            "hint": (
+                                "Restore vector_db/chroma from backup; without a backup, "
+                                "store memories again with: cognirepo store-memory"
+                            ),
                         }]
             except Exception:  # pylint: disable=broad-except
                 pass

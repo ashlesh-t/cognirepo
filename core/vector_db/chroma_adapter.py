@@ -166,13 +166,15 @@ class ChromaDBAdapter(VectorStorageAdapter):
             msg = (
                 f"Warning: ChromaDB semantic store at {self._path} was missing and is being "
                 "recreated empty, although memories were previously stored here. "
-                "Restore vector_db/chroma from backup or re-seed with 'cognirepo seed'."
+                "Restore vector_db/chroma from backup; without a backup, memories must be "
+                "stored again with 'cognirepo store-memory'."
             )
         else:
             msg = (
                 f"Warning: ChromaDB semantic store at {self._path} is empty (0 vectors), "
                 "although memories were previously stored here. "
-                "Restore vector_db/chroma from backup or re-seed with 'cognirepo seed'."
+                "Restore vector_db/chroma from backup; without a backup, memories must be "
+                "stored again with 'cognirepo store-memory'."
             )
         self.store_warning = msg
         log.warning(msg)
