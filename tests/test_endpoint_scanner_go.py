@@ -120,3 +120,34 @@ def test_go_122_method_patterns():
         ("GET", "/users/{id}", "getUser"),
         ("ANY", "/healthz", "health"),
     ]
+
+
+def test_echo_handler_comes_before_route_middleware():
+    src = (
+        'import "github.com/labstack/echo/v4"\n'
+        'e.GET("/admin", adminHandler, AuthRequired())\n'
+        'g.POST("/orders", h.CreateOrder, middleware.Logger(), audit)\n'
+    )
+    routes = _scan_go(src, "routes.go")
+    assert [(e["method"], e["path_pattern"], e["function"]) for e in routes] == [
+        ("GET", "/admin", "adminHandler"),
+        ("POST", "/orders", "CreateOrder"),
+    ]
+    assert {e["framework"] for e in routes} == {"echo"}
+
+
+def test_handler_factories_name_the_factory_not_its_dependency():
+    src = (
+        'r.HandleFunc("/users", listUsers(db)).Methods("GET")\n'
+        'r.GET("/x", h.List(cfg))\n'
+        'mux.Handle("/metrics", promhttp.Handler())\n'
+        'mux.Handle("/slow", http.TimeoutHandler(slowHandler, 2*time.Second, "timeout"))\n'
+        'mux.Handle("/auth", auth(&apiHandler{db: db}))\n'
+    )
+    assert _routes(src) == [
+        ("GET", "/users", "listUsers"),
+        ("GET", "/x", "List"),
+        ("ANY", "/metrics", "Handler"),
+        ("ANY", "/slow", "slowHandler"),
+        ("ANY", "/auth", "apiHandler"),
+    ]

@@ -77,6 +77,8 @@ def _detect_framework(lines: list[str], ext: str) -> str:
             return "django"
         return "python"
     if ext == ".go":
+        if "labstack/echo" in joined:
+            return "echo"
         if "gin" in joined.lower():
             return "gin"
         if "chi" in joined.lower():
@@ -156,9 +158,10 @@ def _scan_go(source: str, rel_path: str) -> list[dict]:
             method, pattern_verb, path_pattern = m.group(1), m.group(2), m.group(3)
             args = _go_call_args(line, m.end())
             is_mux = method.lower() in ("handle", "handlefunc")
-            # net/http and gorilla/mux take one handler right after the path; gin/echo/chi
-            # put middleware first and the handler last.
-            fn_name = _go_handler_name(args[0] if is_mux else args[-1]) if args else "unknown"
+            # net/http, gorilla/mux and echo (GET(path, handler, middleware...)) take the
+            # handler right after the path; gin and chi put middleware first, the handler last.
+            handler_first = is_mux or framework == "echo"
+            fn_name = _go_handler_name(args[0] if handler_first else args[-1]) if args else "unknown"
             if pattern_verb:
                 methods = [pattern_verb]
             elif is_mux:
@@ -255,13 +258,20 @@ def _go_call_args(line: str, path_end: int) -> list[str]:
     return args
 
 
+# Calls that wrap a handler and return one: http.HandlerFunc(f), http.StripPrefix("/s/", h),
+# gin.WrapH(h), gin.WrapF(f), http.TimeoutHandler(h, d, msg). Value: which argument is the handler.
+_GO_HANDLER_WRAPPERS = {"HandlerFunc": -1, "StripPrefix": -1, "WrapH": -1, "WrapF": -1, "TimeoutHandler": 0}
+
+
 def _go_handler_name(arg: str) -> str:
     """Name of the handler function an argument refers to.
 
-    ``svc.addToCartHandler`` -> ``addToCartHandler``; wrapper calls are unwrapped to their
-    last argument, so ``http.HandlerFunc(foo)`` and ``auth(http.HandlerFunc(foo))`` give
-    ``foo`` and ``http.StripPrefix("/s/", fs)`` gives ``fs``. Inline ``func`` literals and
-    anything else that names no function give ``unknown``.
+    ``svc.addToCartHandler`` -> ``addToCartHandler``. Known wrappers are unwrapped
+    (``http.HandlerFunc(foo)`` -> ``foo``, ``http.StripPrefix("/s/", fs)`` -> ``fs``), and so is
+    any call whose argument is itself a call, such as middleware
+    ``auth(http.HandlerFunc(foo))`` -> ``foo`` and ``auth(&apiHandler{})`` -> ``apiHandler``. Any other call is a handler factory and names
+    itself: ``listUsers(db)`` -> ``listUsers``, ``h.List(cfg)`` -> ``List``. Inline ``func``
+    literals and anything else that names no function give ``unknown``.
     """
     for _ in range(8):  # wrappers nest a few levels at most
         arg = arg.strip()
@@ -272,11 +282,17 @@ def _go_handler_name(arg: str) -> str:
         call = re.match(r"([\w.]+)\s*\(", arg)
         if not call:
             break
+        name = call.group(1).rsplit(".", 1)[-1]
         inner, _ = _go_split_args(arg[call.end():])
-        if not inner:
-            # A call with no arguments, e.g. a handler factory: name the factory.
-            return call.group(1).rsplit(".", 1)[-1]
-        arg = inner[-1]
+        if name in _GO_HANDLER_WRAPPERS and inner:
+            idx = _GO_HANDLER_WRAPPERS[name]
+            arg = inner[idx] if -len(inner) <= idx < len(inner) else inner[-1]
+            continue
+        nested = [a for a in inner if re.match(r"&?\s*[\w.]+\s*[({]", a.strip())]
+        if not nested:
+            # A factory such as listUsers(db) or promhttp.Handler(): name the factory.
+            return name
+        arg = nested[-1]
     m = re.fullmatch(r"([\w.]+)(?:\{.*)?", arg.strip())
     return m.group(1).rsplit(".", 1)[-1] if m else "unknown"
 
