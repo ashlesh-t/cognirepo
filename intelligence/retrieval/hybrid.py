@@ -337,6 +337,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         # 6b. independence grouping (COGNIREPO-501) — annotates component_id in place,
         # never reorders or rescores; strips its own internal "_symbol" field when done.
+        # Keys under which these hits are recorded: taken BEFORE 6b strips "_symbol", and
+        # identical to the key _behaviour_score() looks up (#383).
+        behaviour_keys = [self._behaviour_key(c) for c in top]
         top = self._annotate_independence_groups(top)
 
         # 7. record query for user-behaviour profiling (never breaks retrieval)
@@ -344,7 +347,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
             self.behaviour.record_query(
                 query_id=str(abs(hash(query))),
                 query_text=query,
-                retrieved_symbols=[c.get("source", "") for c in top],
+                retrieved_symbols=behaviour_keys,
                 faiss_rows=None,
             )
             self.behaviour.save()
@@ -524,17 +527,23 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         all_counts: dict[str, dict],
     ) -> list[dict]:
         max_count = max((v["hit_count"] for v in all_counts.values()), default=0.0)
+        parts = [
+            (self._graph_score(c, query_entities),
+             self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days))
+            for c in candidates
+        ]
+        # Cold start is decided for the whole batch: mixing the cold formula (no signal) with the
+        # warm one (some signal) let an unhit symbol outrank a hit one at equal similarity (#383).
+        cold_batch = all(g == 0.0 and b == 0.0 for g, b in parts)
         scored = []
-        for c in candidates:
+        for c, (g_score, b_score) in zip(candidates, parts):
             v_score = c.get("vector_score", 0.0)
-            g_score = self._graph_score(c, query_entities)
-            b_score = self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days)
             importance = c.get("importance", 0.5)
             # Cold-graph renormalization: when graph and behaviour are both zero
             # (fresh index, no behaviour history), blend vector similarity with
             # importance so explicitly stored memories (importance≈0.88) rank above
             # auto-ingested doc chunks (importance=0.6) even when vector scores are close.
-            if g_score == 0.0 and b_score == 0.0:
+            if cold_batch:
                 final = v_score * 0.7 + importance * 0.3
             else:
                 # Warm path: standard weighted formula + importance as a small boost.
@@ -744,6 +753,11 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         return 0.5 ** (age_days / half_life_days)
 
     @staticmethod
+    def _behaviour_key(candidate: dict) -> str:
+        """Key a result's hits are recorded and looked up under: the graph node id, else text."""
+        return candidate.get("_symbol") or candidate.get("text", "")[:80]
+
+    @staticmethod
     def _behaviour_score(
         candidate: dict,
         all_counts: dict[str, dict],
@@ -757,7 +771,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         if max_count <= 0:
             return 0.0
         # use _symbol node id if available, else text as fallback key
-        sym_id = candidate.get("_symbol") or candidate.get("text", "")[:80]
+        sym_id = HybridRetriever._behaviour_key(candidate)
         entry = all_counts.get(sym_id) or {}
         raw = entry.get("hit_count", 0.0)
         base = math.log(1.0 + raw) / math.log(1.0 + max_count)
