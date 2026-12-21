@@ -85,3 +85,62 @@ def test_cli_prints_the_warning_on_stderr_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(flask / ".cognirepo"))
     cli_main._warn_if_foreign_store(_index(flask, *FLASK_FILES))  # pylint: disable=protected-access
     assert capsys.readouterr() == ("", "")
+
+
+def test_moved_repo_indexed_from_a_subdirectory_does_not_warn(tmp_path):
+    # `cognirepo index-repo src` recorded <old>/flask/src with paths relative to it.
+    moved = _repo(tmp_path / "new-home" / "flask", *FLASK_FILES)
+    old_src = tmp_path / "old-home" / "flask" / "src"  # no longer exists
+    index = _index(old_src, "flask/app.py", "flask/helpers.py", "flask/cli.py")
+    assert foreign_store_warning(index, str(moved / ".cognirepo")) is None
+
+
+def test_copied_subdirectory_index_still_warns(tmp_path):
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "src/main.py")  # has a src/ too, but no flask/
+    index = _index(flask / "src", "flask/app.py", "flask/helpers.py", "flask/cli.py")
+    assert foreign_store_warning(index, str(other / ".cognirepo"))
+
+
+class _FakeGraph:
+    def __init__(self):
+        self.calls = 0
+
+    def remove_code_nodes(self):
+        self.calls += 1
+        return 7
+
+
+def _store_with_index(monkeypatch, tmp_path, store_dir, index):
+    import json
+
+    index_file = tmp_path / "ast_index.json"
+    index_file.write_text(json.dumps(index), encoding="utf-8")
+    monkeypatch.setattr(
+        "intelligence.indexer.ast_indexer._group_paths",
+        lambda: (str(index_file), "", ""),
+    )
+    monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(store_dir))
+
+
+def test_full_index_drops_the_code_graph_of_a_copied_store(tmp_path, monkeypatch, capsys):
+    from interface.cli import main as cli_main
+
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "main.py")
+    _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
+    kg = _FakeGraph()
+    assert cli_main._drop_foreign_code_graph(kg) == 7  # pylint: disable=protected-access
+    assert kg.calls == 1
+    err = capsys.readouterr().err
+    assert str(flask) in err and "Memories and learnings" in err
+
+
+def test_full_index_keeps_the_graph_of_this_repo(tmp_path, monkeypatch):
+    from interface.cli import main as cli_main
+
+    repo = _repo(tmp_path / "repo", *FLASK_FILES)
+    _store_with_index(monkeypatch, tmp_path, repo / ".cognirepo", _index(repo, *FLASK_FILES))
+    kg = _FakeGraph()
+    assert cli_main._drop_foreign_code_graph(kg) == 0  # pylint: disable=protected-access
+    assert kg.calls == 0

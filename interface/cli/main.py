@@ -681,6 +681,35 @@ def _warn_if_foreign_store(index_data: dict) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
+def _drop_foreign_code_graph(kg) -> int:
+    """Before a full index, drop the code graph a copied `.cognirepo/` brought along (#558).
+
+    A fresh indexer does not know the old store's files, so it never removes their graph
+    nodes; without this, `who_calls`/`subgraph` keep naming the other repo's files after
+    the rebuild. Memories, episodes and learnings are not code nodes and are kept.
+    Returns the number of removed nodes.
+    """
+    from intelligence.indexer.ast_indexer import _group_paths  # pylint: disable=import-outside-toplevel,protected-access
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    try:
+        with open(_group_paths()[0], encoding="utf-8") as fh:
+            old_index = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(old_index, dict) or not foreign_store_warning(old_index, get_cognirepo_dir()):
+        return 0
+    removed = kg.remove_code_nodes()
+    if removed:
+        print(
+            f"  This .cognirepo/ was indexed in {old_index.get('repo_root')}: removed its code "
+            f"graph ({removed} nodes) before rebuilding. Memories and learnings copied with it "
+            "are kept; delete .cognirepo/ and run cognirepo init for a clean store.",
+            file=sys.stderr,
+        )
+    return removed
+
+
 def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: bool = False) -> int:
     """
     Run system health checks. Returns exit code 0 (all pass) or 1 (any fail).
@@ -2954,6 +2983,7 @@ def _direct_index(path, embed: bool = True, skip_graph: bool | None = None, tier
     from core.config.graph_mode import graph_disabled  # pylint: disable=import-outside-toplevel
     if auto and skip_graph is None and graph_disabled():
         skip_graph = True
+    _drop_foreign_code_graph(kg)
     from data.graph.journal import JournalBusy  # pylint: disable=import-outside-toplevel
     try:
         summary = indexer.index_repo(abs_path, embed=embed, skip_graph=skip_graph, tier=tier)

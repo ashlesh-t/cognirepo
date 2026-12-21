@@ -36,12 +36,33 @@ def foreign_store_warning(index_data: dict, cognirepo_dir: str) -> str | None:
         return None  # this repo, or a subdirectory of it indexed with `index-repo <dir>`
 
     sample = sorted(files)[:_SAMPLE]
-    present = sum(1 for rel in sample if os.path.exists(os.path.join(here, rel)))
+    present = max(
+        sum(1 for rel in sample if os.path.exists(os.path.join(base, rel)))
+        for base in _moved_roots(here, indexed)
+    )
     if present * 2 >= len(sample):
         return None  # the repo was moved: its files are still here
     return (
         f"This .cognirepo/ was indexed in {recorded}, and {len(sample) - present} of "
         f"{len(sample)} indexed files checked are not in {here}. It looks copied from "
         "another repository, so results may name files that do not exist here. "
-        "Run: cognirepo index-repo . to rebuild it for this repository."
+        "Run: cognirepo index-repo . to rebuild the index and code graph for this "
+        "repository (memories and learnings copied with the store are kept)."
     )
+
+
+def _moved_roots(here: str, indexed: str) -> list[str]:
+    """Where the indexed directory would be now if the repo was moved to *here*.
+
+    `index-repo <subdir>` records the subdirectory and stores paths relative to it, so
+    after a move the files sit under a trailing part of the recorded path: an index of
+    `/old/repo/src` moved to `/new/repo` is looked up in `/new/repo` and `/new/repo/src`
+    (and deeper tails, while those directories exist).
+    """
+    roots = [here]
+    parts = [p for p in indexed.split(os.sep) if p]
+    for depth in range(1, len(parts)):
+        candidate = os.path.join(here, *parts[-depth:])
+        if os.path.isdir(candidate):
+            roots.append(candidate)
+    return roots
