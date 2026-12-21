@@ -211,6 +211,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 | `QUERY` | Natural language search query. An empty or whitespace-only query is rejected with exit `2` |
 | `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
+| `--include-archived` | Also list memories that `prune --archive` moved to `.cognirepo/archive/`, after the live results and marked `archived: yes`. They have no vectors any more, so up to `--top-k` of them are matched by the words they share with the query. Encrypted archives are decrypted as usual. Cannot be combined with `--global` (exit `2`) |
 
 ---
 
@@ -267,7 +268,7 @@ cognirepo prune [OPTIONS]
 
 The memory store is read, scored and rewritten under one store lock, copying vectors from the existing FAISS index (no
 embedding model needed), so concurrent `store_memory` calls are not lost. It works with `storage.encrypt` on, and archives are
-encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
+encrypted too. `retrieve-memory --include-archived` searches archived entries again. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
 
 ---
 

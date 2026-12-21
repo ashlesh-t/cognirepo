@@ -69,6 +69,8 @@ def _print_results(results):
                 print(r.get("text", r))
                 if "importance" in r:
                     print("  importance:", r["importance"])
+                if r.get("archived"):
+                    print("  archived: yes (moved out by prune --archive)")
             else:
                 print(r)
     else:
@@ -144,7 +146,7 @@ def _direct_store(text, source, global_scope=False):
     return store_memory(text, source)
 
 
-def _direct_retrieve(query, top_k, global_scope=False):
+def _direct_retrieve(query, top_k, global_scope=False, include_archived=False):
     """Call retrieve_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
     if global_scope:
@@ -162,7 +164,7 @@ def _direct_retrieve(query, top_k, global_scope=False):
         return results[:top_k]
     from interface.tools.retrieve_memory import retrieve_memory  # pylint: disable=import-outside-toplevel
     record_action("retrieve")
-    return retrieve_memory(query, top_k)
+    return retrieve_memory(query, top_k, include_archived=include_archived)
 
 
 def _direct_search(query):
@@ -4567,6 +4569,9 @@ def _main():
                        help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
+    p_ret.add_argument("--include-archived", action="store_true",
+                       help="Also list memories moved out by `prune --archive` (keyword match, "
+                            "marked archived)")
 
     # user-prefs
     p_prefs = sub.add_parser("user-prefs", help="View/set global user preferences (~/.cognirepo/)")
@@ -6156,7 +6161,12 @@ def _main():
         elif args.command == "retrieve-memory":
             if not (args.query or "").strip():
                 _exit_empty_text("Search query", 'cognirepo retrieve-memory "what you are looking for"')
-            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
+            if getattr(args, "global_scope", False) and getattr(args, "include_archived", False):
+                print("--include-archived searches the project store's archive; it cannot be "
+                      "combined with --global", file=sys.stderr)
+                sys.exit(2)
+            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False),
+                                       getattr(args, "include_archived", False))
             _print_results(results)
             if not results:
                 _maybe_tip_index_repo()
