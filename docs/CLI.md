@@ -60,10 +60,10 @@ Override for one query: `/model set <model-id>` before asking.
 
 QUICK-tier queries are answered without any API call:
 
-1. **Pattern matcher** — `try_local_resolve()` handles: `lookup_symbol`, `who_calls`, `list_files`, `graph_stats`, history queries
-2. **Docs index** — FAISS-indexed CogniRepo `.md` files answer "how do I…" questions
+**Pattern matcher** — `try_local_resolve()` handles: `lookup_symbol`, `who_calls`, `list_files`, `graph_stats`, history queries.
+How-to questions about CogniRepo itself are not answered locally; see `docs/CLI_REFERENCE.md`.
 
-If neither source has a confident answer (score < 0.6), the query is promoted to STANDARD.
+If the matcher has no answer, the query is promoted to STANDARD.
 
 ---
 

@@ -580,7 +580,9 @@ is to give the AI agent you already use better context (the MCP tools), not to b
 | `list files` | the AST index |
 | `graph stats`, `how many nodes` | the knowledge graph |
 | `recent history`, `what did I do` | episodic memory |
-| how to use CogniRepo | the embedded docs index |
+
+`ask` does not answer how-to questions about CogniRepo itself, such as "how do I install cognirepo": see this README
+and [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md).
 
 ```bash
 cognirepo ask "where is verify_token defined?"
