@@ -31,3 +31,26 @@ def test_cpp_call_names(body, expected):
     symbols = _extract_symbols_ts(tree, source, ".cpp")
     caller = next(s for s in symbols if s["name"] == "f")
     assert caller["calls"] == expected
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cpp_loop_condition_preserves_later_functions(wrapped):
+    """A declaration in a for condition must not swallow the next definition (#550)."""
+    source = b"""namespace outer {
+ABSL_NAMESPACE_BEGIN
+namespace inner {
+const char* First(const char* p) {
+  for (; const char* dp = strchr(k, *p); ++p) {}
+  return p;
+}
+bool Second() { return true; }
+}
+ABSL_NAMESPACE_END
+}
+"""
+    if not wrapped:
+        source = source.replace(b"ABSL_NAMESPACE_BEGIN", b"").replace(b"ABSL_NAMESPACE_END", b"")
+    tree = Parser(_get_language(".cpp")).parse(source)
+    symbols = _extract_symbols_ts(tree, source, ".cpp")
+    assert [(s["name"], s["start_line"]) for s in symbols] == [("First", 4), ("Second", 8)]
+    assert symbols[0]["calls"] == ["strchr"]
