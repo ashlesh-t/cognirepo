@@ -8,21 +8,15 @@
 tools/dependency_graph.py — expose import/dependency relationships in a
 Claude-friendly format.
 
-Strategy:
-  1. Walk the AST index to find all symbols defined in `module`.
-  2. For each symbol, look up its `calls` list (from ast_index.json).
-  3. Cross-reference each callee against the reverse_index to find which
-     files define that callee → those files are "imports" of `module`.
-  4. For "imported_by": find all other files whose symbols call anything
-     defined in `module`.
-  5. Repeat transitively up to `depth` hops.
+Python uses the indexer's file-to-file IMPORTS edges in both directions.
+Other languages retain the existing call-name heuristic.
 """
 from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
 
-from data.graph.knowledge_graph import KnowledgeGraph
+from data.graph.knowledge_graph import EdgeType, KnowledgeGraph
 from intelligence.indexer.ast_indexer import ASTIndexer
 
 
@@ -33,8 +27,24 @@ def _load_indexer() -> ASTIndexer:
     return indexer
 
 
+def _python_import_neighbors(module: str, indexer: ASTIndexer, *, incoming: bool) -> list[str]:
+    graph = indexer.graph
+    files = indexer.index_data.get("files", {})
+    neighbors = graph.predecessors(module) if incoming else graph.successors(module)
+    result = set()
+    for other in neighbors:
+        if other == module or other not in files or not other.endswith(".py"):
+            continue
+        src, dst = (other, module) if incoming else (module, other)
+        if (graph.edge_data(src, dst) or {}).get("rel") == EdgeType.IMPORTS:
+            result.add(other)
+    return sorted(result)
+
+
 def _direct_imports(module: str, indexer: ASTIndexer) -> list[str]:
-    """Files that `module` imports (its symbols call symbols defined in them)."""
+    """Files that the module imports."""
+    if module.endswith(".py"):
+        return _python_import_neighbors(module, indexer, incoming=False)
     file_data = indexer.index_data.get("files", {}).get(module, {})
     if not file_data:
         return []
@@ -53,7 +63,9 @@ def _direct_imports(module: str, indexer: ASTIndexer) -> list[str]:
 
 
 def _direct_imported_by(module: str, indexer: ASTIndexer) -> list[str]:
-    """Files that import `module` (their symbols call symbols defined in module)."""
+    """Files that import the module."""
+    if module.endswith(".py"):
+        return _python_import_neighbors(module, indexer, incoming=True)
     file_data = indexer.index_data.get("files", {}).get(module, {})
     if not file_data:
         return []

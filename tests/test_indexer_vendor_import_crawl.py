@@ -69,3 +69,21 @@ def test_index_file_skips_vendor_and_third_party_paths() -> None:
     indexer = ASTIndexer.__new__(ASTIndexer)
     for rel in ("vendor/lib.py", "_vendor/mod.py", "third_party/pkg.py"):
         assert indexer.index_file(rel) == {}
+
+
+def test_relative_imports_resolve_from_the_importing_package(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "src/cli.py", "src/pkg/cli.py", "src/pkg/sub/__init__.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert resolve(".cli", "src/pkg/__main__.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve("..cli", "src/pkg/sub/entry.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve(".sub", "src/pkg/__main__.py", str(tmp_path)) == "src/pkg/sub/__init__.py"
+    assert resolve("..cli", "src/pkg/__main__.py", str(tmp_path)) is None
+    assert resolve(".cli", "main.py", str(tmp_path)) is None
+    assert resolve(".missing", "src/pkg/__main__.py", str(tmp_path)) is None
+    assert resolve(".cli", "src/pkg/__main__.py", str(tmp_path), tracked_files={"cli.py"}) is None
+    # Non-relative resolution retains the existing repository-root behavior.
+    assert resolve("cli", "src/pkg/__main__.py", str(tmp_path)) == "cli.py"

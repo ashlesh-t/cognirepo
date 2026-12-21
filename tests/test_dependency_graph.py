@@ -49,72 +49,72 @@ class TestDependencyGraph:
 
     def test_direct_imports(self):
         files = {
-            "auth.py": {"symbols": [
+            "auth.js": {"symbols": [
                 {"name": "verify_token", "start_line": 1, "calls": ["decode_jwt"]},
             ]},
-            "jwt.py": {"symbols": [
+            "jwt.js": {"symbols": [
                 {"name": "decode_jwt", "start_line": 5, "calls": []},
             ]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "auth.py", direction="imports")
-        assert "jwt.py" in result["imports"]
-        assert result["module"] == "auth.py"
+        result = self._run(indexer, "auth.js", direction="imports")
+        assert "jwt.js" in result["imports"]
+        assert result["module"] == "auth.js"
 
     def test_imported_by(self):
         files = {
-            "auth.py": {"symbols": [
+            "auth.js": {"symbols": [
                 {"name": "login", "start_line": 1, "calls": []},
             ]},
-            "api.py": {"symbols": [
+            "api.js": {"symbols": [
                 {"name": "handle_request", "start_line": 1, "calls": ["login"]},
             ]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "auth.py", direction="imported_by")
-        assert "api.py" in result["imported_by"]
+        result = self._run(indexer, "auth.js", direction="imported_by")
+        assert "api.js" in result["imported_by"]
 
     def test_direction_imports_only(self):
         files = {
-            "a.py": {"symbols": [{"name": "f", "start_line": 1, "calls": ["g"]}]},
-            "b.py": {"symbols": [{"name": "g", "start_line": 1, "calls": []}]},
+            "a.js": {"symbols": [{"name": "f", "start_line": 1, "calls": ["g"]}]},
+            "b.js": {"symbols": [{"name": "g", "start_line": 1, "calls": []}]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "a.py", direction="imports")
+        result = self._run(indexer, "a.js", direction="imports")
         assert "imports" in result
         assert "imported_by" in result
         assert result["imported_by"] == []
 
     def test_direction_imported_by_only(self):
         files = {
-            "a.py": {"symbols": [{"name": "f", "start_line": 1, "calls": ["g"]}]},
-            "b.py": {"symbols": [{"name": "g", "start_line": 1, "calls": []}]},
+            "a.js": {"symbols": [{"name": "f", "start_line": 1, "calls": ["g"]}]},
+            "b.js": {"symbols": [{"name": "g", "start_line": 1, "calls": []}]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "b.py", direction="imported_by")
+        result = self._run(indexer, "b.js", direction="imported_by")
         assert "imported_by" in result
-        assert "a.py" in result["imported_by"]
+        assert "a.js" in result["imported_by"]
         assert result["imports"] == []
 
     def test_transitive_depth_1_no_transitive(self):
         files = {
-            "a.py": {"symbols": [{"name": "fa", "start_line": 1, "calls": ["fb"]}]},
-            "b.py": {"symbols": [{"name": "fb", "start_line": 1, "calls": ["fc"]}]},
-            "c.py": {"symbols": [{"name": "fc", "start_line": 1, "calls": []}]},
+            "a.js": {"symbols": [{"name": "fa", "start_line": 1, "calls": ["fb"]}]},
+            "b.js": {"symbols": [{"name": "fb", "start_line": 1, "calls": ["fc"]}]},
+            "c.js": {"symbols": [{"name": "fc", "start_line": 1, "calls": []}]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "a.py", direction="imports", depth=1)
+        result = self._run(indexer, "a.js", direction="imports", depth=1)
         assert result["transitive_imports"] == []
 
     def test_transitive_depth_2(self):
         files = {
-            "a.py": {"symbols": [{"name": "fa", "start_line": 1, "calls": ["fb"]}]},
-            "b.py": {"symbols": [{"name": "fb", "start_line": 1, "calls": ["fc"]}]},
-            "c.py": {"symbols": [{"name": "fc", "start_line": 1, "calls": []}]},
+            "a.js": {"symbols": [{"name": "fa", "start_line": 1, "calls": ["fb"]}]},
+            "b.js": {"symbols": [{"name": "fb", "start_line": 1, "calls": ["fc"]}]},
+            "c.js": {"symbols": [{"name": "fc", "start_line": 1, "calls": []}]},
         }
         indexer = _make_indexer(files)
-        result = self._run(indexer, "a.py", direction="imports", depth=3)
-        assert "b.py" in result["transitive_imports"] or "c.py" in result["transitive_imports"]
+        result = self._run(indexer, "a.js", direction="imports", depth=3)
+        assert "b.js" in result["transitive_imports"] or "c.js" in result["transitive_imports"]
 
     def test_invalid_direction_returns_error(self):
         indexer = _make_indexer({"a.py": {"symbols": []}})
@@ -132,3 +132,64 @@ class TestDependencyGraph:
         indexer = _make_indexer(files)
         result = self._run(indexer, "a.py", depth=2)
         assert result["depth"] == 2
+
+
+    def test_python_uses_import_edges_not_call_names(self):
+        files = {
+            "src/pkg/__main__.py": {"symbols": []},
+            "src/pkg/cli.py": {"symbols": [
+                {"name": "main", "start_line": 1, "calls": ["create_app"]},
+            ]},
+            "src/pkg/app.py": {"symbols": []},
+            "examples/decoy.py": {"symbols": [
+                {"name": "create_app", "start_line": 1, "calls": ["main"]},
+            ]},
+        }
+        indexer = _make_indexer(files)
+        edges = {
+            ("src/pkg/__main__.py", "src/pkg/cli.py"): {"rel": "IMPORTS"},
+            ("src/pkg/cli.py", "src/pkg/app.py"): {"rel": "IMPORTS"},
+            ("src/pkg/cli.py", "examples/decoy.py"): {"rel": "CALLS"},
+            ("src/pkg/cli.py", "unindexed.py"): {"rel": "IMPORTS"},
+        }
+        indexer.graph.successors.side_effect = lambda node: [b for a, b in edges if a == node]
+        indexer.graph.predecessors.side_effect = lambda node: [a for a, b in edges if b == node]
+        indexer.graph.edge_data.side_effect = lambda a, b: edges.get((a, b))
+        assert self._run(indexer, "src/pkg/__main__.py", direction="imports", depth=1)["imports"] == [
+            "src/pkg/cli.py",
+        ]
+        result = self._run(indexer, "src/pkg/cli.py")
+        assert result["imports"] == ["src/pkg/app.py"]
+        assert result["imported_by"] == ["src/pkg/__main__.py"]
+        reverse = self._run(indexer, "src/pkg/cli.py", direction="imported_by")
+        assert reverse["imports"] == []
+        assert reverse["imported_by"] == ["src/pkg/__main__.py"]
+
+
+def test_indexed_python_imports_end_to_end(tmp_path, monkeypatch):
+    from data.graph.knowledge_graph import KnowledgeGraph
+    from intelligence.indexer.ast_indexer import ASTIndexer
+    from interface.tools.dependency_graph import dependency_graph
+
+    monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / "store"))
+    root = tmp_path / "project"
+    files = {
+        "cli.py": "def main(): pass\n",
+        "src/pkg/__init__.py": "",
+        "src/pkg/__main__.py": "from .cli import main\n",
+        "src/pkg/cli.py": "def main(): pass\n",
+        "examples/decoy.py": "def run(): main()\n",
+    }
+    for name, source in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    indexer = ASTIndexer(graph=KnowledgeGraph())
+    indexer.index_repo(str(root), embed=False, skip_graph=False)
+    with patch("interface.tools.dependency_graph._load_indexer", return_value=indexer):
+        assert dependency_graph("src/pkg/__main__.py", "imports", 1)["imports"] == [
+            "src/pkg/cli.py",
+        ]
+        assert dependency_graph("src/pkg/cli.py", "imported_by", 1)["imported_by"] == [
+            "src/pkg/__main__.py",
+        ]

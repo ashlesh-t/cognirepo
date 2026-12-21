@@ -382,6 +382,8 @@ Entries are returned as stored (no `score` or `timestamp` field); chained entrie
 
 Return import/dependency graph for a specific module. `direction` is `"imports"`, `"imported_by"` or `"both"`; `depth` is the transitive traversal depth (1 = direct only). `repo_path` (optional, absolute) targets another repository.
 
+For Python, this reads local import edges from the index, not call-name matches. Build the index with graph generation enabled; rebuild older indexes to pick up corrected relative-import edges.
+
 **Input:**
 ```json
 { "module": "retrieval/hybrid.py", "direction": "both", "depth": 2 }

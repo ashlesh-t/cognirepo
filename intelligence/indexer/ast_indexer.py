@@ -1146,16 +1146,26 @@ def _resolve_import_to_file(
     if the resolved path sits under a skipped dependency directory (e.g.
     ``vendor/``, ``_vendor/``, ``third_party/``).
     """
-    # Strip leading dots from relative imports
     module_clean = module.lstrip(".")
     if not module_clean:
         return None
 
     active_skip = _effective_skip_dirs(git_tracked=True) if skip_dirs is None else skip_dirs
     parts = module_clean.split(".")
+    level = len(module) - len(module_clean)
+    if level:
+        package = current_file.replace("\\", "/").split("/")[:-1]
+        # In the usual src layout, src is the import root, not a package.
+        source_root_depth = int(
+            bool(package) and package[0] == "src"
+            and not os.path.isfile(os.path.join(repo_root, "src", "__init__.py"))
+        )
+        if level > len(package) - source_root_depth:
+            return None
+        parts = package[:len(package) - level + 1] + parts
     candidates = [
-        os.path.join(*parts) + ".py",
-        os.path.join(*parts, "__init__.py"),
+        "/".join(parts) + ".py",
+        "/".join([*parts, "__init__.py"]),
     ]
     for candidate in candidates:
         norm_candidate = candidate.replace("\\", "/")
