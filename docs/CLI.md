@@ -47,7 +47,7 @@ Every query is automatically classified into a tier:
 
 | Tier | Score | Provider | Model | Use case |
 |---|---|---|---|---|
-| **QUICK** | ≤ 2 | local | local-resolver | Docs lookups, symbol finds — zero-API |
+| **QUICK** | ≤ 2 | local | local-resolver | Symbol finds, callers, file lists — zero-API |
 | **STANDARD** | ≤ 4 | anthropic | claude-haiku-4-5 | Factual, single-entity |
 | **COMPLEX** | ≤ 9 | anthropic | claude-sonnet-4-6 | Moderate reasoning |
 | **EXPERT** | > 9 | anthropic | claude-opus-4-6 | Cross-file, architectural |
