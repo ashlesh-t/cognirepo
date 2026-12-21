@@ -1120,6 +1120,7 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
                     "alias": node.module.split(".")[-1],
                     "line": node.lineno,
                     "relative": (node.level or 0) > 0,
+                    "names": [item.name for item in node.names if item.name != "*"],
                 })
             elif node.level:
                 # bare relative: `from . import X, Y` — emit one entry per name
@@ -2496,8 +2497,20 @@ class ASTIndexer:
                         _target = _resolve_import_to_file(
                             imp["module"], rel_path, _repo_root
                         )
-                        if _target:
-                            target_node = make_node_id("FILE", _target)
+                        targets = [_target] if _target else []
+                        # A from-import can name submodules as well as package attributes.
+                        # Never guess a relative package from the repository root.
+                        if not imp["relative"] and imp.get("names") and (
+                            not _target or os.path.basename(_target) == "__init__.py"
+                        ):
+                            for name in imp["names"]:
+                                child = _resolve_import_to_file(
+                                    f"{imp['module']}.{name}", rel_path, _repo_root
+                                )
+                                if child and child != rel_path:
+                                    targets.append(child)
+                        for target in targets:
+                            target_node = make_node_id("FILE", target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
                 except (SyntaxError, OSError):
