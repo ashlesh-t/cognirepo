@@ -241,10 +241,20 @@ class TestGraphPrune:
 
 
 class TestAggressiveRunsOnce:
-    def test_aggressive_threshold_prunes_more_than_the_default(self):
-        # Pruning removes entries scoring below the threshold, so a higher
-        # threshold removes more. --aggressive must stay above the default.
-        assert prune_memory.AGGRESSIVE_THRESHOLD > prune_memory.DEFAULT_THRESHOLD
+    def test_aggressive_threshold_prunes_more_than_the_default(self, monkeypatch):
+        # Scores 0.10 / 0.20 / 0.40: the default (0.15) drops only 0.10,
+        # while --aggressive (0.30) also drops 0.20 and keeps 0.40.
+        entries = [{"score": 0.10}, {"score": 0.20}, {"score": 0.40}]
+        monkeypatch.setattr(prune_memory, "_final_score", lambda e: e["score"])
+        _, default_drop, _ = prune_memory._score_entries(
+            entries, prune_memory.DEFAULT_THRESHOLD
+        )
+        keep, aggressive_drop, _ = prune_memory._score_entries(
+            entries, prune_memory.AGGRESSIVE_THRESHOLD
+        )
+        assert [i for i, _ in default_drop] == [0]
+        assert [i for i, _ in aggressive_drop] == [0, 1]
+        assert [i for i, _ in keep] == [2]
 
     def test_one_prune_at_the_chosen_threshold(self, isolated_cognirepo, monkeypatch):
         from interface.cli import main as cli
