@@ -41,10 +41,18 @@ _PY_DJANGO = re.compile(
 )
 
 # Go: r.GET("/users/:id", handler) or router.Get("/users/{id}", handler)
+# Go: gin/echo/chi verbs (router.GET("/p", h), r.Get("/p", h)), net/http and gorilla/mux
+# (mux.Handle("/p", h), r.HandleFunc(prefix+"/p", h).Methods(http.MethodPost)). A leading
+# `prefix +` chain before the literal is skipped (#551). Only literals starting with "/" are
+# routes, so r.Header.Get("referer") or Query().Get("page") are not.
 _GO_ROUTER = re.compile(
-    r'\.\s*(GET|POST|PUT|DELETE|PATCH|Head|Options|Handle)\(\s*"([^"]+)"',
+    r'\.\s*(GET|POST|PUT|DELETE|PATCH|Head|Options|HandleFunc|Handle)\(\s*'
+    r'(?:[\w.]+\s*\+\s*)*"(/[^"]*)"\s*(?:,\s*([\w.]+))?',
     re.IGNORECASE,
 )
+# gorilla/mux: .Methods(http.MethodPost, "GET")
+_GO_METHODS = re.compile(r'\.\s*Methods\(([^)]*)\)')
+_GO_METHOD_ARG = re.compile(r'http\.Method(\w+)|"(\w+)"')
 
 # JS/TS: app.get("/path", handler) or fastify.get("/path", handler)
 _JS_EXPRESS = re.compile(
@@ -144,17 +152,24 @@ def _scan_go(source: str, rel_path: str) -> list[dict]:
     for i, line in enumerate(lines, 1):
         m = _GO_ROUTER.search(line)
         if m:
-            method, path_pattern = m.group(1), m.group(2)
-            # Handler is the last identifier before closing paren
-            fn_name = _extract_go_handler(line)
-            endpoints.append({
-                "method": _normalize_method(method),
-                "path_pattern": path_pattern,
-                "function": fn_name,
-                "file": rel_path,
-                "line": i,
-                "framework": framework,
-            })
+            method, path_pattern, handler = m.group(1), m.group(2), m.group(3)
+            fn_name = handler.rsplit(".", 1)[-1] if handler else _extract_go_handler(line)
+            if method.lower() in ("handle", "handlefunc"):
+                # gorilla/mux takes the verbs from a chained .Methods(...); without it any verb matches.
+                tail = _GO_METHODS.search(line, m.end())
+                methods = [a or b for a, b in _GO_METHOD_ARG.findall(tail.group(1))] if tail else []
+                methods = methods or ["ANY"]
+            else:
+                methods = [method]
+            for verb in methods:
+                endpoints.append({
+                    "method": _normalize_method(verb),
+                    "path_pattern": path_pattern,
+                    "function": fn_name,
+                    "file": rel_path,
+                    "line": i,
+                    "framework": framework,
+                })
     return endpoints
 
 
