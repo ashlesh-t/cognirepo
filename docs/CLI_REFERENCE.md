@@ -55,13 +55,13 @@ cognirepo index-repo [PATH] [OPTIONS]
 | `--daemon`, `-d` | `False` | Run the watcher as a background daemon: a fresh detached `watch --foreground` process (~100 MB), not a fork of this one, so it does not carry the indexing run's embedder/FAISS/AST heap |
 | `--no-embed` | `False` | Skip FAISS embedding (AST/symbol index + graph only). The post-commit hook passes it so a commit never loads the embedding model; vectors for those files catch up on the next full index |
 | `--files FILE…` | — | Re-index only these files (used by the post-commit hook). Persists the graph **and** the AST index, FAISS vectors and manifest, so `lookup_symbol` sees the change from any process (COGNIREPO-154). Same complete-graph guard as `--changed-only`. In a repo whose graph was disabled with `--no-graph` (`indexing.graph_disabled`) it updates the AST index, FAISS and manifest only and writes no graph files |
-| `--changed-only` | `False` | Auto-detect changed files via git and reindex. Like `--files` it only updates an existing **complete** graph: if the graph is missing, quarantined or a fragment it exits `2` without saving and tells you to run a full `cognirepo index-repo .` once (COGNIREPO-122). A deliberately graph-less repo (`indexing.graph_disabled`, set by `--no-graph`) is not "incomplete": the AST index still updates and no graph is written. File extensions come from `language_registry` (installed grammars). If git cannot list changes (not a repo, no commits, git missing) it exits `1` and indexes nothing (COGNIREPO-155) |
+| `--changed-only` | `False` | Re-index everything changed since the last index: uncommitted edits (`git diff --name-only HEAD` + untracked files) **and** every file touched by commits made after the commit recorded by the last successful index (`index/last_indexed.json`'s `commit_sha`; fallback `index/manifest.json`'s `git_commit` for stores without one). With no source-file changes in the working tree and no usable recorded commit — never indexed, or the recorded commit no longer resolves or is not an ancestor of `HEAD` (e.g. after a rebase) — it falls back to the last commit (`HEAD~1..HEAD`, the root commit's files when `HEAD~1` does not exist). A clean tree already at the recorded commit indexes nothing. Paths are resolved relative to the indexed directory (so a subdirectory target works inside a larger git repo), and renames list both old and new paths so the old path is tombstoned. This is what makes it work as a post-commit reindex: right after `git commit` the working tree is clean, but the committed files are still indexed. Like `--files` it only updates an existing **complete** graph: if the graph is missing, quarantined or a fragment it exits `2` without saving and tells you to run a full `cognirepo index-repo .` once (COGNIREPO-122). A deliberately graph-less repo (`indexing.graph_disabled`, set by `--no-graph`) is not "incomplete": the AST index still updates and no graph is written. File extensions come from `language_registry` (installed grammars). If git cannot list changes (not a repo, no commits, git missing) it exits `1` and indexes nothing (COGNIREPO-155) |
 | `--no-graph` | `False` | Disable knowledge-graph building entirely (for very large repos). Repos over 10k files get a lightweight graph by default. Persisted as `indexing.graph_disabled`; incremental runs and the watcher honour it, and the background Tier 2 pass is launched with the same flag. A full run without `--no-graph` clears it |
 | `--auto` | `False` | Internal: marks an unattended full run (the installed git hooks pass it when more than 1000 files changed) so it keeps a persisted `indexing.graph_disabled` choice instead of turning the graph back on. An explicit full run without `--no-graph` still enables the graph |
 | `--tier {1,2,all}` | auto | `1`: high-weight files only (fast bootstrap, the rest is queued); `2`: resume the queued background pass; `all`: full index regardless of size |
 | `--remove-lock LOCK_PATH` | — | Delete the file at `LOCK_PATH` after indexing (used by the background reindex to release its lock) |
 
-**Failures are reported, not swallowed.** If indexing a file raises during `--files` / `--changed-only`, the rest of the batch is still saved, the failed files are listed on stderr and the command exits `1` (`--changed-only` then does not record the commit as indexed). If the embedding model cannot run (`fastembed` missing, model not downloadable, out of memory) the file is still indexed — AST and graph are updated and its symbols simply have no vector, as with `--no-embed` — and one warning is logged. (Before this, such a failure removed the file's graph nodes and saved the loss while printing `Re-indexed 0 changed file(s)`.)
+**Failures are reported, not swallowed.** If indexing a file raises during `--files` / `--changed-only`, the rest of the batch is still saved, the failed files are listed on stderr and the command exits `1` (`--changed-only` then does not record the commit in `index/last_indexed.json`). If the embedding model cannot run (`fastembed` missing, model not downloadable, out of memory) the file is still indexed — AST and graph are updated and its symbols simply have no vector, as with `--no-embed` — and one warning is logged. (Before this, such a failure removed the file's graph nodes and saved the loss while printing `Re-indexed 0 changed file(s)`.)
 
 `cognirepo install-hooks` writes a post-commit hook that runs `index-repo --files <changed> --no-watch --no-embed` (more than 1000 changed files runs a full `index-repo .` instead). Its extension filter is generated from `language_registry` (every mapped extension). The hook logs to `.cognirepo/hook.log` (rotated at 256 KiB) and records its last outcome in `.cognirepo/hook.last` (`ts`/`exit`/`files`); `doctor` and `get_session_brief` report a failed run. Re-run `install-hooks` after upgrading — it replaces an outdated cognirepo block in place and leaves your own hook lines alone.
 
@@ -192,7 +192,7 @@ cognirepo store-memory TEXT [OPTIONS]
 
 | Arg | Description |
 |-----|-------------|
-| `TEXT` | Memory text to store |
+| `TEXT` | Memory text to store. Empty or whitespace-only text is rejected with exit `2` and nothing is written |
 | `--source TEXT` | Source label (e.g., "debug", "decision") |
 | `--global` | Save to the global user store (~/.cognirepo/) |
 
@@ -208,7 +208,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 
 | Arg | Description |
 |-----|-------------|
-| `QUERY` | Natural language search query |
+| `QUERY` | Natural language search query. An empty or whitespace-only query is rejected with exit `2` |
 | `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
 
@@ -344,6 +344,8 @@ cognirepo benchmark [OPTIONS]
 |------|---------|-------------|
 | `--json` | `False` | Output raw JSON instead of the report |
 | `--compare` | `False` | Compare with the previous run |
+
+If you set `COGNIREPO_DIR` to a repository's `.cognirepo` directory, the benchmark reads source files and selects golden queries for that repository, even when you run it elsewhere. With any other explicit store name, the benchmark uses the current directory and warns once on stderr. Use `cd` to enter the indexed repository first. Without `COGNIREPO_DIR`, the benchmark uses the current directory as before.
 
 `token_reduction_pct` compares `context_pack` with reading the source files that contain the query keyword. "Source files" means every language CogniRepo indexes (not only Python), minus the directories the indexer skips. When no benchmark query matches any source file, `token_reduction_pct` is `null` (`n/a` in the report) and `token_reduction_note` says why, instead of `0.0`.
 
