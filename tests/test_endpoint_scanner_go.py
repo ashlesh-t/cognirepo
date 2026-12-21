@@ -68,3 +68,55 @@ def test_verb_routers_still_work():
         ("POST", "/orders", "createOrder"),
         ("GET", "/users/{id}", "getUser"),
     ]
+
+
+def test_gin_middleware_before_the_handler_is_skipped():
+    src = (
+        'r.GET("/admin", AuthRequired(), adminHandler)\n'
+        'authorized.POST("/login", gin.BasicAuth(accounts), h.Login)\n'
+    )
+    assert _routes(src) == [
+        ("GET", "/admin", "adminHandler"),
+        ("POST", "/login", "Login"),
+    ]
+
+
+def test_wrapper_calls_are_unwrapped():
+    src = (
+        'mux.Handle("/x", http.HandlerFunc(foo))\n'
+        'mux.Handle("/y", logging(auth(http.HandlerFunc(svc.bar))))\n'
+        'mux.Handle("/static/", http.StripPrefix("/static/", fs))\n'
+        'r.Handle("/api", &apiHandler{db: db})\n'
+    )
+    assert _routes(src) == [
+        ("ANY", "/x", "foo"),
+        ("ANY", "/y", "bar"),
+        ("ANY", "/static/", "fs"),
+        ("ANY", "/api", "apiHandler"),
+    ]
+
+
+def test_inline_func_literals_are_unknown():
+    src = (
+        'r.HandleFunc("/robots.txt", func(w http.ResponseWriter, _ *http.Request) {\n'
+        '    fmt.Fprint(w, "User-agent: *")\n'
+        '})\n'
+        'router.GET("/ping", func(c *gin.Context) { c.String(200, "pong") })\n'
+    )
+    assert _routes(src) == [
+        ("ANY", "/robots.txt", "unknown"),
+        ("GET", "/ping", "unknown"),
+    ]
+
+
+def test_go_122_method_patterns():
+    src = (
+        'mux.HandleFunc("POST /cart", svc.addToCart)\n'
+        'mux.Handle("GET /users/{id}", http.HandlerFunc(getUser))\n'
+        'mux.HandleFunc("/healthz", health)\n'
+    )
+    assert _routes(src) == [
+        ("POST", "/cart", "addToCart"),
+        ("GET", "/users/{id}", "getUser"),
+        ("ANY", "/healthz", "health"),
+    ]
