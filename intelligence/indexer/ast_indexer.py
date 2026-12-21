@@ -313,6 +313,8 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "kotlin": frozenset({"secondary_constructor", "anonymous_initializer"}),
     # C# constructors / finalizers — renamed in _walk_ts so they don't share the class's node id
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
+    # Java constructors (regular and record compact) — renamed in _walk_ts like C#
+    "java": frozenset({"constructor_declaration", "compact_constructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
     "rust": frozenset({"trait_item", "enum_item", "union_item"}),
@@ -333,7 +335,8 @@ _KEYWORD_NAMED_FUNCTIONS: dict[str, str] = {
 # prefixed with the enclosing type (`Service.constructor`) to keep them apart.
 _OWNER_QUALIFIED_FUNCTIONS = frozenset({
     "secondary_constructor", "anonymous_initializer",  # Kotlin
-    "constructor_declaration",                         # C# (reached only for csharp)
+    "constructor_declaration",                         # C#, Java
+    "compact_constructor_declaration",                 # Java records
 })
 
 
@@ -1006,8 +1009,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
             calls: list[str] = []
             _ts_collect_calls(node, source, calls)
             fn_name = _ts_text(name_node, source)
-            if node.type == "constructor_declaration":
-                fn_name = "constructor"  # C#: its `name` is the class name (= the CLASS node id)
+            if node.type in ("constructor_declaration", "compact_constructor_declaration"):
+                fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
             elif node.type == "destructor_declaration":
                 fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
             if node.type in _OWNER_QUALIFIED_FUNCTIONS:
