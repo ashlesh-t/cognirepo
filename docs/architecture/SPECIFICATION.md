@@ -79,7 +79,8 @@ orchestrator/classifier.py      — score the query → tier (shown with --verbo
 orchestrator/context_builder.py — hydrate a ContextBundle from the local stores
     ▼
 orchestrator/router.py::try_local_resolve — where is / who calls / list files / graph stats /
-    │                              recent history / embedded docs index
+    │                              recent history / embedded docs index (internal
+    │                              package notes only; not how-to questions about CogniRepo)
     ▼
 answer on stdout (exit 0)   or   "No local answer" + the MCP tools to use on stderr (exit 1)
 ```
