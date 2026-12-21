@@ -915,8 +915,7 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
                     include_archived: bool = False) -> list:
     """
     Top-k memories most similar to the query. include_org also queries sibling repos.
-    include_archived also returns keyword matches from memories moved out by
-    `prune --archive`, tagged {"archived": true}.
+    include_archived adds keyword hits from `prune --archive`.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)

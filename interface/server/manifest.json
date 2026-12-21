@@ -609,7 +609,7 @@
     },
     {
       "name": "retrieve_memory",
-      "description": "Top-k memories most similar to the query. include_org also queries sibling repos. include_archived also returns keyword matches from memories moved out by `prune --archive`, tagged {\"archived\": true}.",
+      "description": "Top-k memories most similar to the query. include_org also queries sibling repos. include_archived adds keyword hits from `prune --archive`.",
       "parameters": {
         "properties": {
           "query": {
