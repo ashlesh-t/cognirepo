@@ -47,7 +47,7 @@ Every query is automatically classified into a tier:
 
 | Tier | Score | Provider | Model | Use case |
 |---|---|---|---|---|
-| **QUICK** | ≤ 2 | local | local-resolver | Docs lookups, symbol finds — zero-API |
+| **QUICK** | ≤ 2 | local | local-resolver | Symbol finds, callers, file lists — zero-API |
 | **STANDARD** | ≤ 4 | anthropic | claude-haiku-4-5 | Factual, single-entity |
 | **COMPLEX** | ≤ 9 | anthropic | claude-sonnet-4-6 | Moderate reasoning |
 | **EXPERT** | > 9 | anthropic | claude-opus-4-6 | Cross-file, architectural |
@@ -60,10 +60,10 @@ Override for one query: `/model set <model-id>` before asking.
 
 QUICK-tier queries are answered without any API call:
 
-1. **Pattern matcher** — `try_local_resolve()` handles: `lookup_symbol`, `who_calls`, `list_files`, `graph_stats`, history queries
-2. **Docs index** — FAISS-indexed CogniRepo `.md` files answer "how do I…" questions
+**Pattern matcher** — `try_local_resolve()` handles: `lookup_symbol`, `who_calls`, `list_files`, `graph_stats`, history queries.
+How-to questions about CogniRepo itself are not answered locally; see `docs/CLI_REFERENCE.md`.
 
-If neither source has a confident answer (score < 0.6), the query is promoted to STANDARD.
+If the matcher has no answer, the query is promoted to STANDARD.
 
 ---
 
