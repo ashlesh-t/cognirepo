@@ -208,7 +208,7 @@ cognirepo status                        # shows symbol count, graph nodes, signa
 cognirepo doctor                        # full health check (exit 0 healthy / 1 warnings / 2 errors)
 cognirepo doctor --resources            # where memory and disk go: processes, store sizes, leftovers
 
-# Ask the local index (symbols, callers, files, graph stats, history, docs; no model, no API key):
+# Ask the local index (symbols, callers, files, graph stats, history; no model, no API key):
 cognirepo ask "where is verify_token defined?"
 
 # Manage background watchers (one per repo, however many sessions run):
@@ -580,7 +580,9 @@ is to give the AI agent you already use better context (the MCP tools), not to b
 | `list files` | the AST index |
 | `graph stats`, `how many nodes` | the knowledge graph |
 | `recent history`, `what did I do` | episodic memory |
-| how to use CogniRepo | the embedded docs index |
+
+`ask` does not answer how-to questions about CogniRepo itself, such as "how do I install cognirepo": see this README
+and [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md).
 
 ```bash
 cognirepo ask "where is verify_token defined?"
@@ -725,7 +727,7 @@ some items below have since landed; each is annotated where that's the case.
   (`_extract_imports_go`/`_resolve_go_import_to_file`). Live-verified against
   `cognirepo_test_repo/advanced/moby`: 4/4 hand-verified callers resolved (100%, vs. the 90%
   target) after both fixes.
-- **`cognirepo ask`** — *done:* answers from the local index (symbols, call graph, files, graph stats, history, docs); local-only by design, it never calls a model.
+- **`cognirepo ask`** — *done:* answers from the local index (symbols, call graph, files, graph stats, history); local-only by design, it never calls a model.
 - **Incremental re-index on save** — *done:* the file-watcher daemon (`cognirepo watch`) debounces writes (`config.json` → `indexing.debounce_ms`, default 500ms) and batches indexer/graph saves; `tests/test_watcher_debounce.py` covers this including flush-on-shutdown.
 - **CLAUDE.md mandatory-call relaxation** — benchmark feedback (Moby tests) flagged that forcing `context_pack` before every file read adds latency under memory pressure. A `--fast` mode that skips the tool-first gate for files under 50 lines is not yet implemented.
 
