@@ -158,6 +158,8 @@ cognirepo doctor [OPTIONS]
 
 `doctor` also reports whether the **embedding model** (`sentence-transformers/all-MiniLM-L6-v2`) is in fastembed's cache, with the cache path (`FASTEMBED_CACHE_PATH`, else `<tmp>/fastembed_cache`). It only looks at the disk and never downloads the model. A missing model is a warning (exit `1`), not an error: it is downloaded on first use, which `index-repo` does unless `--no-embed` is given.
 
+`doctor` warns when the **`.cognirepo/` store looks copied from another repository**: the AST index was built in another directory, and most of the indexed files it checks (up to 50) are not in this repo. A moved repo, whose files are all still there, does not warn. The fix is `cognirepo index-repo .`; `lookup-symbol` prints the same warning on stderr.
+
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
@@ -500,6 +502,8 @@ cognirepo lookup-symbol NAME [OPTIONS]
 |------|---------|-------------|
 | `NAME` | — | Symbol name to look up |
 | `--include-org` | `False` | Also search sibling repos in the same organization |
+
+If the local `.cognirepo/` looks copied from another repository (indexed elsewhere, and most indexed files are missing here), a warning naming the original directory and `cognirepo index-repo .` is printed on stderr before the results. A moved repo does not warn.
 
 ---
 

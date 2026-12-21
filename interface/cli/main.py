@@ -672,6 +672,15 @@ def _cmd_coverage() -> int:
     return 0
 
 
+def _warn_if_foreign_store(index_data: dict) -> None:
+    """Warn on stderr when the local .cognirepo/ was copied from another repo (#558)."""
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    warning = foreign_store_warning(index_data, get_cognirepo_dir())
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
 def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: bool = False) -> int:
     """
     Run system health checks. Returns exit code 0 (all pass) or 1 (any fail).
@@ -881,6 +890,11 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _ast_data = json.load(_af)
             _ast_files = _ast_data.get("files", {})
             _sym_count = sum(len(v.get("symbols", [])) for v in _ast_files.values())
+            from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+            from core.config.paths import get_cognirepo_dir as _store_dir  # pylint: disable=import-outside-toplevel
+            _foreign = foreign_store_warning(_ast_data, _store_dir())
+            if _foreign:
+                _warn(f"AST index — {_foreign.rsplit(' Run: ', 1)[0]}", "Run: cognirepo index-repo .")
             if _sym_count == 0 and len(_ast_files) > 0:
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
@@ -6224,6 +6238,7 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
+                _warn_if_foreign_store(_srv._get_indexer().index_data)  # pylint: disable=protected-access
                 for _loc in _locs:
                     if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
                         print(_loc["hint"])
