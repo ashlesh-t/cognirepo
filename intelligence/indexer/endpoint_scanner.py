@@ -10,6 +10,12 @@ Supported:
              Django (path(), re_path() in urls.py)
   Go      — Gin (r.GET/POST/...), Chi/mux (r.Get/Post/...)
   JS/TS   — Express (app.get/post/...), Fastify (fastify.get/post/...)
+  Java/Kotlin — Spring (@GetMapping/@PostMapping/..., @RequestMapping on the class
+             and on methods)
+  C#      — ASP.NET Core minimal APIs (app.MapGet/MapPost/..., MapGroup prefixes)
+
+Source files in other server languages (Ruby, PHP, Rust, ...) are not scanned; their
+languages are listed in ``unsupported_languages`` so a 0 does not read as "no routes".
 """
 from __future__ import annotations
 
@@ -60,6 +66,18 @@ _JS_EXPRESS = re.compile(
     r'\.\s*(get|post|put|delete|patch)\(\s*["`\']([^"`\']+)["`\']',
     re.IGNORECASE,
 )
+
+# Spring (Java/Kotlin): @GetMapping("/owners"), @RequestMapping(value = "/x", method = RequestMethod.POST).
+_SPRING_MAPPING = re.compile(r'@(Get|Post|Put|Delete|Patch|Request)Mapping\b')
+_SPRING_METHOD = re.compile(r'RequestMethod\.(\w+)')
+_JAVA_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_JVM_CLASS = re.compile(r'\b(?:class|interface|object)\s+\w+')
+_KOTLIN_FUN = re.compile(r'\bfun\s+(?:<[^>]*>\s*)?(\w+)\s*\(')
+_JAVA_METHOD = re.compile(r'(\w+)\s*\(')
+
+# ASP.NET Core minimal APIs: app.MapGet("/items", handler), var api = app.MapGroup("/api").
+_CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(\s*@?"([^"]*)"')
+_CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(\s*@?"([^"]*)"')
 
 
 def _normalize_method(raw: str) -> str:
@@ -204,6 +222,143 @@ def _scan_js(source: str, rel_path: str) -> list[dict]:
     return endpoints
 
 
+def _join_route(prefix: str, path: str) -> str:
+    """``/api`` + ``owners`` -> ``/api/owners``; an empty part keeps the other one."""
+    if not prefix:
+        return path or "/"
+    if not path:
+        return prefix
+    return prefix.rstrip("/") + "/" + path.lstrip("/")
+
+
+def _annotation_args(lines: list[str], idx: int, start: int) -> tuple[str, int]:
+    """Text inside the parentheses of an annotation that starts at ``lines[idx][start:]``.
+
+    Returns ``("", idx)`` for an annotation without parentheses, and the index of the line
+    the annotation ends on, so arguments spread over several lines are read whole.
+    """
+    rest = lines[idx][start:].lstrip()
+    if not rest.startswith("("):
+        return "", idx
+    text, end = rest[1:], idx
+    for _ in range(10):  # an annotation spans a few lines at most
+        args, closed = _go_split_args(text)
+        if closed < len(text) or end + 1 >= len(lines):
+            return ", ".join(args), end
+        end += 1
+        text += " " + lines[end].strip()
+    return ", ".join(_go_split_args(text)[0]), end
+
+
+def _spring_mapping(kind: str, args: str) -> tuple[list[str], list[str]]:
+    """Paths and HTTP methods of one Spring mapping annotation."""
+    paths: list[str] = []
+    methods: list[str] = [] if kind == "Request" else [kind.upper()]
+    for arg in _go_split_args(args)[0] if args else []:
+        key = re.match(r"(\w+)\s*=\s*", arg)
+        if key is None or key.group(1) in ("value", "path"):
+            paths.extend(_JAVA_STRING.findall(arg[key.end():] if key else arg))
+        elif key.group(1) == "method" and kind == "Request":
+            methods.extend(m.upper() for m in _SPRING_METHOD.findall(arg))
+    return paths or [""], methods or ["ANY"]
+
+
+def _jvm_declaration(lines: list[str], after: int) -> tuple[str, str]:
+    """The declaration an annotation belongs to: ``("class", "")`` or ``("method", name)``.
+
+    Skips blank lines, comments and further annotations; ``("", "")`` when nothing follows.
+    """
+    for line in lines[after:after + 12]:
+        text = line.strip()
+        if not text or text.startswith(("//", "*", "/*")):
+            continue
+        if text.startswith("@"):
+            # Another annotation; a declaration may follow on the same line.
+            text = re.sub(r"^(?:@[\w.]+(?:\([^)]*\))?\s*)+", "", text)
+            if not text:
+                continue
+        if _JVM_CLASS.search(text):
+            return "class", ""
+        m = _KOTLIN_FUN.search(text) or _JAVA_METHOD.search(text)
+        return ("method", m.group(1)) if m else ("", "")
+    return "", ""
+
+
+def _scan_spring(source: str, rel_path: str) -> list[dict]:
+    """Spring MVC / WebFlux routes in a Java or Kotlin file.
+
+    A class-level ``@RequestMapping("/base")`` prefixes the method mappings of that class.
+    ``@RequestMapping`` on a method without ``method = ...`` matches any verb (``ANY``).
+    """
+    endpoints: list[dict] = []
+    lines = source.splitlines()
+    bases = [""]
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _SPRING_MAPPING.search(line)
+        if not m:
+            if _JVM_CLASS.search(line) and not line[:1].isspace() and not line.startswith(("//", "*", "/*")):
+                bases = [""]  # a top-level class without a mapping of its own; nested ones keep it
+            i += 1
+            continue
+        args, end = _annotation_args(lines, i, m.end())
+        paths, methods = _spring_mapping(m.group(1), args)
+        kind, name = _jvm_declaration(lines, end + 1)
+        if kind == "class":
+            bases = paths
+            # Skip to the class line so it does not reset the base just set.
+            j = end + 1
+            while j < len(lines) and not _JVM_CLASS.search(lines[j]):
+                j += 1
+            i = j + 1
+            continue
+        if kind == "method":
+            for base in bases:
+                for path in paths:
+                    for verb in methods:
+                        endpoints.append({
+                            "method": _normalize_method(verb),
+                            "path_pattern": _join_route(base, path),
+                            "function": name,
+                            "file": rel_path,
+                            "line": i + 1,
+                            "framework": "spring",
+                        })
+        i = end + 1
+    return endpoints
+
+
+def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
+    """ASP.NET Core minimal API routes in a C# file.
+
+    ``app.MapGet("/items", handler)`` and the other verbs; ``app.Map("/x", h)`` matches any
+    verb. A group assigned to a variable (``var api = app.MapGroup("/api")``) prefixes the
+    routes mapped on that variable, nested groups included.
+    """
+    endpoints: list[dict] = []
+    groups: dict[str, str] = {}
+    for i, line in enumerate(source.splitlines(), 1):
+        g = _CS_GROUP.search(line)
+        if g:
+            groups[g.group(1)] = _join_route(groups.get(g.group(2), ""), g.group(3))
+            continue
+        for m in _CS_MAP.finditer(line):
+            receiver, verb, path = m.group(1), m.group(2) or "ANY", m.group(3)
+            args = _go_call_args(line, m.end())
+            handler = args[0] if args else ""
+            ref = re.fullmatch(r"[\w.]+", handler)
+            endpoints.append({
+                "method": _normalize_method(verb),
+                "path_pattern": _join_route(groups.get(receiver, ""), path),
+                "function": handler.rsplit(".", 1)[-1] if ref else "unknown",
+                "file": rel_path,
+                "line": i,
+                "framework": "aspnet",
+            })
+    return endpoints
+
+
 def _next_fn_name(lines: list[str], after_line: int) -> str:
     for line in lines[after_line:after_line + 5]:
         m = re.search(r'def\s+(\w+)', line)
@@ -310,9 +465,43 @@ _SCANNER_MAP: dict[str, "callable"] = {
     ".ts": _scan_js,
     ".mjs": _scan_js,
     ".cjs": _scan_js,
+    ".java": _scan_spring,
+    ".kt": _scan_spring,
+    ".cs": _scan_aspnet,
 }
 
 _ROUTE_FILE_HINTS = {"route", "router", "api", "handler", "view", "endpoint", "urls", "server", "main"}
+# Spring controllers are usually *Controller / *Resource; minimal APIs live in Program.cs.
+_EXTRA_FILE_HINTS = {
+    ".java": {"controller", "resource"},
+    ".kt": {"controller", "resource"},
+    ".cs": {"program", "startup", "controller"},
+}
+
+# Server-side languages without a scanner. A service written in one of them reports the
+# language in ``unsupported_languages`` instead of a bare ``count: 0``.
+_UNSCANNED_LANGUAGES = {
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".rs": "Rust",
+    ".scala": "Scala",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".swift": "Swift",
+    ".fs": "F#",
+    ".vb": "Visual Basic",
+    ".clj": "Clojure",
+    ".dart": "Dart",
+    ".groovy": "Groovy",
+    ".cr": "Crystal",
+    ".hs": "Haskell",
+    ".erl": "Erlang",
+    ".lua": "Lua",
+    ".pl": "Perl",
+    ".cpp": "C++",
+    ".cc": "C++",
+    ".c": "C",
+}
 
 
 def scan_endpoints(repo_root: str) -> dict:
@@ -323,6 +512,7 @@ def scan_endpoints(repo_root: str) -> dict:
     from core.config.paths import endpoints_path  # pylint: disable=import-outside-toplevel
 
     all_endpoints: list[dict] = []
+    unsupported: set[str] = set()
     repo_root = os.path.abspath(repo_root)
 
     _skip_dirs = {
@@ -335,10 +525,13 @@ def scan_endpoints(repo_root: str) -> dict:
         for fname in filenames:
             ext = Path(fname).suffix
             if ext not in _SCANNER_MAP:
+                if ext in _UNSCANNED_LANGUAGES:
+                    unsupported.add(_UNSCANNED_LANGUAGES[ext])
                 continue
             stem = Path(fname).stem.lower()
             # Only scan likely route files to keep it fast
-            if not any(hint in stem for hint in _ROUTE_FILE_HINTS):
+            hints = _ROUTE_FILE_HINTS | _EXTRA_FILE_HINTS.get(ext, set())
+            if not any(hint in stem for hint in hints):
                 continue
             abs_path = os.path.join(dirpath, fname)
             rel_path = os.path.relpath(abs_path, repo_root)
@@ -355,6 +548,7 @@ def scan_endpoints(repo_root: str) -> dict:
         "scanned_at": datetime.now(timezone.utc).isoformat(),
         "repo_root": repo_root,
         "count": len(all_endpoints),
+        "unsupported_languages": sorted(unsupported),
     }
 
     out_path = endpoints_path()
@@ -367,15 +561,20 @@ def scan_endpoints(repo_root: str) -> dict:
     return result
 
 
-def load_endpoints(repo_root: str | None = None) -> list[dict]:
-    """Load endpoint registry from disk. Returns empty list if not found."""
+def load_endpoint_registry(repo_root: str | None = None) -> dict:  # pylint: disable=unused-argument
+    """Load the whole endpoint registry (endpoints.json). Returns ``{}`` if not found."""
     from core.config.paths import endpoints_path  # pylint: disable=import-outside-toplevel
     path = endpoints_path()
     if not os.path.exists(path):
-        return []
+        return {}
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data.get("endpoints", [])
+        return data if isinstance(data, dict) else {}
     except Exception:  # pylint: disable=broad-except
-        return []
+        return {}
+
+
+def load_endpoints(repo_root: str | None = None) -> list[dict]:
+    """Load endpoint registry from disk. Returns empty list if not found."""
+    return load_endpoint_registry(repo_root).get("endpoints", [])

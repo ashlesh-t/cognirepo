@@ -1036,7 +1036,9 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
 
-Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
+Scanned frameworks: FastAPI, Flask and Django (Python); gin, chi, echo, gorilla/mux and `net/http` (Go); Express and Fastify (JS/TS); Spring `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping`/`@RequestMapping`, with a class-level `@RequestMapping` prefix (Java/Kotlin, framework `spring`, in files named like `*Controller`, `*Resource`, `*Api`); and ASP.NET Core minimal APIs `app.MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`/`Map`, with `MapGroup` prefixes assigned to a variable (C#, framework `aspnet`, in files such as `Program.cs`). Only route-like file names are scanned.
+
+Returns `{endpoints, count, repo}`; `{endpoints: [], count: 0}` when no registry exists for the target repo. When the service has source files in a server language with no scanner (Ruby, PHP, Rust, Scala, Elixir, ...), the response adds `unsupported_languages`, for example `["Ruby"]`: a `count` of 0 then means "not scanned", not "no endpoints". Re-run `cognirepo index-repo` to fill it in for a registry written before this field existed.
 
 **Input:**
 ```json
@@ -1044,7 +1046,7 @@ Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no re
 ```
 **Output:**
 ```json
-{ "endpoints": [{"method": "POST", "path": "/api/transfer", "handler": "handleTransfer", "framework": "spring"}], "count": 1, "repo": "bank-service" }
+{ "endpoints": [{"method": "POST", "path_pattern": "/api/transfer", "function": "handleTransfer", "file": "src/main/java/TransferController.java", "line": 24, "framework": "spring"}], "count": 1, "repo": "bank-service" }
 ```
 
 ---

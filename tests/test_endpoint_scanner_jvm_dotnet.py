@@ -1,0 +1,176 @@
+# SPDX-FileCopyrightText: 2026 Ashlesha T
+# SPDX-License-Identifier: MIT
+#
+# This file is part of CogniRepo — https://github.com/ashlesh-t/cognirepo
+# Licensed under MIT. See LICENSE file in repository root.
+
+"""
+#552 — ``get_service_endpoints`` returned ``count: 0`` for Spring (``@GetMapping``) and
+ASP.NET Core minimal API (``app.MapGet``) services, which read as "no endpoints". Those
+routes are now scanned, and languages without a scanner are listed in
+``unsupported_languages``.
+"""
+from __future__ import annotations
+
+import json
+
+from intelligence.indexer import endpoint_scanner
+from intelligence.indexer.endpoint_scanner import _scan_aspnet, _scan_spring
+
+SPRING_CONTROLLER = '''package com.example.petclinic;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/owners")
+public class OwnerController {
+
+    @GetMapping
+    public List<Owner> listOwners() { return repo.findAll(); }
+
+    @GetMapping("/{ownerId}")
+    public Owner showOwner(@PathVariable int ownerId) { return repo.findById(ownerId); }
+
+    @PostMapping(value = "/new", consumes = "application/json")
+    public ResponseEntity<Owner> createOwner(@RequestBody Owner owner) { return save(owner); }
+
+    @RequestMapping(path = {"/{ownerId}/edit", "/{ownerId}/update"},
+                    method = {RequestMethod.PUT, RequestMethod.PATCH})
+    @ResponseStatus(HttpStatus.OK)
+    public void updateOwner(@PathVariable int ownerId) { }
+
+    @RequestMapping("/legacy")
+    public String legacy() { return "x"; }
+
+    @DeleteMapping(path = "/{ownerId}")
+    // removes the owner
+    public void deleteOwner(@PathVariable int ownerId) { }
+}
+'''
+
+KOTLIN_CONTROLLER = '''@RestController
+class PetController {
+    @GetMapping("/pets")
+    fun listPets(): List<Pet> = repo.findAll()
+
+    @PostMapping("/pets")
+    suspend fun addPet(@RequestBody pet: Pet): Pet = repo.save(pet)
+}
+'''
+
+MINIMAL_API = '''var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+
+app.MapGet("/items", () => db.Items.ToList());
+app.MapGet("/items/{id}", async (int id, ItemDb db) => await db.Items.FindAsync(id));
+app.MapPost("/items", ItemHandlers.Create);
+app.MapDelete("/items/{id}", DeleteItem);
+app.Map("/health", () => "ok");
+
+var api = app.MapGroup("/api");
+var todos = api.MapGroup("todos");
+todos.MapPut("/{id}", TodoEndpoints.Update);
+api.MapPatch("/settings", PatchSettings);
+
+app.MapControllers();
+app.Run();
+'''
+
+
+def _routes(endpoints):
+    return [(e["method"], e["path_pattern"], e["function"]) for e in endpoints]
+
+
+def test_spring_controller_with_class_prefix():
+    eps = _scan_spring(SPRING_CONTROLLER, "src/OwnerController.java")
+    assert _routes(eps) == [
+        ("GET", "/api/owners", "listOwners"),
+        ("GET", "/api/owners/{ownerId}", "showOwner"),
+        ("POST", "/api/owners/new", "createOwner"),
+        ("PUT", "/api/owners/{ownerId}/edit", "updateOwner"),
+        ("PATCH", "/api/owners/{ownerId}/edit", "updateOwner"),
+        ("PUT", "/api/owners/{ownerId}/update", "updateOwner"),
+        ("PATCH", "/api/owners/{ownerId}/update", "updateOwner"),
+        ("ANY", "/api/owners/legacy", "legacy"),
+        ("DELETE", "/api/owners/{ownerId}", "deleteOwner"),
+    ]
+    assert {e["framework"] for e in eps} == {"spring"}
+    assert eps[0]["line"] == 9
+
+
+def test_spring_kotlin_and_issue_example():
+    assert _routes(_scan_spring(KOTLIN_CONTROLLER, "PetController.kt")) == [
+        ("GET", "/pets", "listPets"),
+        ("POST", "/pets", "addPet"),
+    ]
+    issue = 'class OwnerController {\n  @GetMapping("/owners")\n  public List<Owner> owners() {}\n}\n'
+    assert _routes(_scan_spring(issue, "OwnerController.java")) == [("GET", "/owners", "owners")]
+
+
+def test_spring_prefix_does_not_leak_into_the_next_class():
+    src = (
+        '@RequestMapping("/a")\nclass A {\n  @GetMapping("/x")\n  void x() {}\n}\n'
+        'class B {\n  @GetMapping("/y")\n  void y() {}\n}\n'
+    )
+    assert _routes(_scan_spring(src, "Controllers.java")) == [("GET", "/a/x", "x"), ("GET", "/y", "y")]
+
+
+def test_aspnet_minimal_api_with_groups():
+    eps = _scan_aspnet(MINIMAL_API, "Program.cs")
+    assert _routes(eps) == [
+        ("GET", "/items", "unknown"),
+        ("GET", "/items/{id}", "unknown"),
+        ("POST", "/items", "Create"),
+        ("DELETE", "/items/{id}", "DeleteItem"),
+        ("ANY", "/health", "unknown"),
+        ("PUT", "/api/todos/{id}", "Update"),
+        ("PATCH", "/api/settings", "PatchSettings"),
+    ]
+    assert {e["framework"] for e in eps} == {"aspnet"}
+
+
+def _scan(tmp_path, monkeypatch, files):
+    for name, body in files.items():
+        f = tmp_path / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body, encoding="utf-8")
+    out = tmp_path / ".cognirepo" / "index" / "endpoints.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("core.config.paths.endpoints_path", lambda: str(out))
+    result = endpoint_scanner.scan_endpoints(str(tmp_path))
+    return result, json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_scan_finds_controller_and_program_files(tmp_path, monkeypatch):
+    result, saved = _scan(tmp_path, monkeypatch, {
+        "src/main/java/OwnerController.java": SPRING_CONTROLLER,
+        "Program.cs": MINIMAL_API,
+    })
+    assert result["count"] == 16
+    assert saved["unsupported_languages"] == []
+    assert {e["framework"] for e in saved["endpoints"]} == {"spring", "aspnet"}
+
+
+def test_unsupported_languages_are_listed_instead_of_a_bare_zero(tmp_path, monkeypatch):
+    result, saved = _scan(tmp_path, monkeypatch, {
+        "app/controllers/users_controller.rb": "get '/users' => 'users#index'\n",
+        "src/routes.php": "<?php Route::get('/users', [UserController::class, 'index']);\n",
+        "README.md": "# docs\n",
+    })
+    assert result["count"] == 0
+    assert saved["unsupported_languages"] == ["PHP", "Ruby"]
+
+
+def test_mcp_tool_reports_unsupported_languages(tmp_path, monkeypatch):
+    from interface.server import mcp_server
+
+    registry = {"endpoints": [], "count": 0, "unsupported_languages": ["Ruby"]}
+    monkeypatch.setattr(endpoint_scanner, "load_endpoint_registry", lambda _root=None: registry)
+    monkeypatch.chdir(tmp_path)
+    res = mcp_server.get_service_endpoints()
+    assert res["count"] == 0
+    assert res["unsupported_languages"] == ["Ruby"]
+
+    registry = {"endpoints": [{"method": "GET"}], "count": 1, "unsupported_languages": []}
+    res = mcp_server.get_service_endpoints()
+    assert "unsupported_languages" not in res
