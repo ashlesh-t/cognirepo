@@ -41,10 +41,19 @@ _PY_DJANGO = re.compile(
 )
 
 # Go: r.GET("/users/:id", handler) or router.Get("/users/{id}", handler)
+# Go: gin/echo/chi verbs (router.GET("/p", h), r.Get("/p", h)), net/http and gorilla/mux
+# (mux.Handle("/p", h), r.HandleFunc(prefix+"/p", h).Methods(http.MethodPost)). A leading
+# `prefix +` chain before the literal is skipped (#551). Only literals starting with "/" are
+# routes, so r.Header.Get("referer") or Query().Get("page") are not. A Go 1.22 net/http
+# pattern may put the verb in the literal: mux.HandleFunc("POST /cart", h).
 _GO_ROUTER = re.compile(
-    r'\.\s*(GET|POST|PUT|DELETE|PATCH|Head|Options|Handle)\(\s*"([^"]+)"',
+    r'\.\s*(GET|POST|PUT|DELETE|PATCH|Head|Options|HandleFunc|Handle)\(\s*'
+    r'(?:[\w.]+\s*\+\s*)*"(?:([A-Z]+)\s+)?(/[^"]*)"',
     re.IGNORECASE,
 )
+# gorilla/mux: .Methods(http.MethodPost, "GET")
+_GO_METHODS = re.compile(r'\.\s*Methods\(([^)]*)\)')
+_GO_METHOD_ARG = re.compile(r'http\.Method(\w+)|"(\w+)"')
 
 # JS/TS: app.get("/path", handler) or fastify.get("/path", handler)
 _JS_EXPRESS = re.compile(
@@ -68,6 +77,8 @@ def _detect_framework(lines: list[str], ext: str) -> str:
             return "django"
         return "python"
     if ext == ".go":
+        if "labstack/echo" in joined:
+            return "echo"
         if "gin" in joined.lower():
             return "gin"
         if "chi" in joined.lower():
@@ -144,17 +155,31 @@ def _scan_go(source: str, rel_path: str) -> list[dict]:
     for i, line in enumerate(lines, 1):
         m = _GO_ROUTER.search(line)
         if m:
-            method, path_pattern = m.group(1), m.group(2)
-            # Handler is the last identifier before closing paren
-            fn_name = _extract_go_handler(line)
-            endpoints.append({
-                "method": _normalize_method(method),
-                "path_pattern": path_pattern,
-                "function": fn_name,
-                "file": rel_path,
-                "line": i,
-                "framework": framework,
-            })
+            method, pattern_verb, path_pattern = m.group(1), m.group(2), m.group(3)
+            args = _go_call_args(line, m.end())
+            is_mux = method.lower() in ("handle", "handlefunc")
+            # net/http, gorilla/mux and echo (GET(path, handler, middleware...)) take the
+            # handler right after the path; gin and chi put middleware first, the handler last.
+            handler_first = is_mux or framework == "echo"
+            fn_name = _go_handler_name(args[0] if handler_first else args[-1]) if args else "unknown"
+            if pattern_verb:
+                methods = [pattern_verb]
+            elif is_mux:
+                # gorilla/mux takes the verbs from a chained .Methods(...); without it any verb matches.
+                tail = _GO_METHODS.search(line, m.end())
+                methods = [a or b for a, b in _GO_METHOD_ARG.findall(tail.group(1))] if tail else []
+                methods = methods or ["ANY"]
+            else:
+                methods = [method]
+            for verb in methods:
+                endpoints.append({
+                    "method": _normalize_method(verb),
+                    "path_pattern": path_pattern,
+                    "function": fn_name,
+                    "file": rel_path,
+                    "line": i,
+                    "framework": framework,
+                })
     return endpoints
 
 
@@ -192,10 +217,84 @@ def _extract_django_view(line: str) -> str:
     return m.group(1) if m else "unknown"
 
 
-def _extract_go_handler(line: str) -> str:
-    # Last identifier-like token before ) is usually the handler
-    tokens = re.findall(r'\b(\w+)\b', line)
-    return tokens[-1] if tokens else "unknown"
+def _go_split_args(text: str) -> tuple[list[str], int]:
+    """Split ``text`` (just after an opening paren) into top-level arguments.
+
+    Returns the arguments and the index of the closing paren, or ``len(text)`` when the
+    call continues past the end of the line. Strings and nested brackets are skipped.
+    """
+    args: list[str] = []
+    depth, start, i, quote = 0, 0, 0, ""
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote != "`":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                args.append(text[start:i].strip())
+                return [a for a in args if a], i
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    args.append(text[start:].strip())
+    return [a for a in args if a], len(text)
+
+
+def _go_call_args(line: str, path_end: int) -> list[str]:
+    """Arguments after the route literal, e.g. ``["AuthRequired()", "adminHandler"]``."""
+    rest = line[path_end:].lstrip()
+    if not rest.startswith(","):
+        return []
+    args, _ = _go_split_args(rest[1:])
+    return args
+
+
+# Calls that wrap a handler and return one: http.HandlerFunc(f), http.StripPrefix("/s/", h),
+# gin.WrapH(h), gin.WrapF(f), http.TimeoutHandler(h, d, msg). Value: which argument is the handler.
+_GO_HANDLER_WRAPPERS = {"HandlerFunc": -1, "StripPrefix": -1, "WrapH": -1, "WrapF": -1, "TimeoutHandler": 0}
+
+
+def _go_handler_name(arg: str) -> str:
+    """Name of the handler function an argument refers to.
+
+    ``svc.addToCartHandler`` -> ``addToCartHandler``. Known wrappers are unwrapped
+    (``http.HandlerFunc(foo)`` -> ``foo``, ``http.StripPrefix("/s/", fs)`` -> ``fs``), and so is
+    any call whose argument is itself a call, such as middleware
+    ``auth(http.HandlerFunc(foo))`` -> ``foo`` and ``auth(&apiHandler{})`` -> ``apiHandler``. Any other call is a handler factory and names
+    itself: ``listUsers(db)`` -> ``listUsers``, ``h.List(cfg)`` -> ``List``. Inline ``func``
+    literals and anything else that names no function give ``unknown``.
+    """
+    for _ in range(8):  # wrappers nest a few levels at most
+        arg = arg.strip()
+        if arg.startswith("&"):
+            arg = arg[1:].lstrip()
+        if re.match(r"func\b", arg):
+            return "unknown"
+        call = re.match(r"([\w.]+)\s*\(", arg)
+        if not call:
+            break
+        name = call.group(1).rsplit(".", 1)[-1]
+        inner, _ = _go_split_args(arg[call.end():])
+        if name in _GO_HANDLER_WRAPPERS and inner:
+            idx = _GO_HANDLER_WRAPPERS[name]
+            arg = inner[idx] if -len(inner) <= idx < len(inner) else inner[-1]
+            continue
+        nested = [a for a in inner if re.match(r"&?\s*[\w.]+\s*[({]", a.strip())]
+        if not nested:
+            # A factory such as listUsers(db) or promhttp.Handler(): name the factory.
+            return name
+        arg = nested[-1]
+    m = re.fullmatch(r"([\w.]+)(?:\{.*)?", arg.strip())
+    return m.group(1).rsplit(".", 1)[-1] if m else "unknown"
 
 
 def _extract_js_handler(line: str) -> str:
