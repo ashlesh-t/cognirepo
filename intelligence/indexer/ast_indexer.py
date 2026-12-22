@@ -937,24 +937,173 @@ _PROPERTY_SYMBOL_BUILDERS = {
 }
 
 
-def _ts_cpp_function_name(node):
-    """Find the unqualified name in a C++ function definition's declarator."""
-    if node.child_by_field_name("type") is None:
-        # In particular, a constructor would otherwise share its class's graph ID.
-        return None
+def _ts_cpp_error_function_declarator(node):
+    """Return the first `function_declarator` inside an ERROR child before `body`."""
+    body = node.child_by_field_name("body")
+    for child in node.children:
+        if body is not None and child.start_byte >= body.start_byte:
+            break
+        if child.type == "ERROR":
+            for sub in child.named_children:
+                if sub.type == "function_declarator":
+                    return sub
+    return None
 
-    declarator = node.child_by_field_name("declarator")
+
+def _ts_cpp_declarator_name(declarator, *, require_function: bool = True):
+    """Unwrap a C++ declarator to its unqualified name node.
+
+    When *require_function* is True, return None unless the declarator contains
+    a `function_declarator` (preventing macro tokens or misparsed class names
+    from being treated as function definitions).
+    """
+    seen_fn = False
     while declarator is not None and not declarator.is_missing:
+        if declarator.type == "function_declarator":
+            seen_fn = True
+            declarator = declarator.child_by_field_name("declarator")
+            continue
         if declarator.type in ("identifier", "field_identifier", "operator_name"):
-            return declarator
+            return declarator if (seen_fn or not require_function) else None
         if declarator.type in _CPP_NAME_WRAPPERS:
             declarator = declarator.child_by_field_name("name")
-        elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
+            continue
+        err_fn = _ts_cpp_error_function_declarator(declarator)
+        if err_fn is not None:
+            declarator = err_fn
+            continue
+        if declarator.type in ("reference_declarator", "parenthesized_declarator"):
             # These grammar nodes wrap the declarator without a named field.
-            declarator = next((child for child in declarator.named_children if not child.is_extra), None)
+            declarator = next(
+                (child for child in declarator.named_children if not child.is_extra),
+                None,
+            )
         else:
             declarator = declarator.child_by_field_name("declarator")
     return None
+
+
+def _ts_cpp_preceding_missing_semi_name(node, source: bytes):
+    """Recover the function name when a trailing macro splits a C++ signature
+    into a declaration with a missing `;` followed by a macro `function_definition`."""
+    if node.child_by_field_name("body") is None:
+        return None
+    if any(child.type == "field_initializer_list" for child in node.children):
+        return None
+    prev = node.prev_named_sibling
+    while prev is not None and prev.type == "comment":
+        prev = prev.prev_named_sibling
+    if prev is None:
+        return None
+    if prev.type == "labeled_statement":
+        prev = next(
+            (child for child in reversed(prev.named_children) if child.type == "declaration"),
+            None,
+        )
+    if prev is None or prev.type not in ("declaration", "field_declaration"):
+        return None
+    if not any(child.is_missing and child.type == ";" for child in prev.children):
+        return None
+    decl_type = prev.child_by_field_name("type")
+    if decl_type is None or _ts_text(decl_type, source) == "explicit":
+        return None
+    return _ts_cpp_declarator_name(prev.child_by_field_name("declarator"))
+
+
+def _ts_cpp_macro_class_name(node, source: bytes):
+    """Recover the class name when leading annotation macros make tree-sitter-cpp
+    parse `class MACRO Name ... { ... }` as a `function_definition`."""
+    type_node = node.child_by_field_name("type")
+    body = node.child_by_field_name("body")
+    if (
+        type_node is None
+        or type_node.type != "class_specifier"
+        or type_node.child_by_field_name("body") is not None
+        or body is None
+    ):
+        return None
+    # A real function returning `class Foo` (e.g. `class Foo make() {}`) has a
+    # `function_declarator` in its declarator or header ERROR node.
+    if _ts_cpp_error_function_declarator(node) is not None:
+        return None
+    if _ts_cpp_declarator_name(node.child_by_field_name("declarator")) is not None:
+        return None
+
+    # Walk header leaf tokens between `class MACRO` and `{`, skipping balanced
+    # macro argument lists `(...)` and stopping at `<`, `final`, or `:`.
+    leaves: list = []
+
+    def _collect_leaves(cur) -> None:
+        if cur.is_missing or cur.type == "comment":
+            return
+        if cur.end_byte <= type_node.end_byte or cur.start_byte >= body.start_byte:
+            return
+        if cur.child_count == 0:
+            leaves.append(cur)
+            return
+        for child in cur.children:
+            _collect_leaves(child)
+
+    _collect_leaves(node)
+    paren_depth = 0
+    candidate = None
+    for leaf in leaves:
+        tok = _ts_text(leaf, source)
+        if tok == "(":
+            paren_depth += 1
+            continue
+        if tok == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if paren_depth > 0:
+            continue
+        if tok in (":", "<", "final"):
+            break
+        if leaf.type in ("identifier", "type_identifier", "field_identifier"):
+            candidate = leaf
+    return candidate
+
+
+def _ts_cpp_function_name(node, source: bytes):
+    """Find the unqualified name in a C++ function definition's declarator."""
+    if node.child_by_field_name("type") is None:
+        # In particular, a constructor would otherwise share its class's graph ID;
+        # only recover when preceded by a split header declaration missing `;`.
+        return _ts_cpp_preceding_missing_semi_name(node, source)
+
+    err_fn = _ts_cpp_error_function_declarator(node)
+    if err_fn is not None:
+        name = _ts_cpp_declarator_name(err_fn)
+        if name is not None:
+            return name
+
+    name = _ts_cpp_declarator_name(node.child_by_field_name("declarator"))
+    if name is not None:
+        return name
+
+    # Multiple trailing macros (e.g. `void g() MACRO1 MACRO2 {}`) parse as a
+    # `function_definition` whose `type` and `declarator` are macro tokens
+    # (no `function_declarator`), preceded by the real header with a missing `;`.
+    return _ts_cpp_preceding_missing_semi_name(node, source)
+
+
+def _ts_cpp_init_declarator_function(node, source: bytes):
+    """Recover a C++ method parsed as a `declaration` with `init_declarator` +
+    `initializer_list` (occurs right after `public:` inside a macro-annotated class)."""
+    decl_type = node.child_by_field_name("type")
+    if decl_type is None or _ts_text(decl_type, source) == "explicit":
+        return None, None
+    init_decl = node.child_by_field_name("declarator")
+    if init_decl is None or init_decl.type != "init_declarator":
+        return None, None
+    value = init_decl.child_by_field_name("value")
+    if value is None or value.type != "initializer_list":
+        return None, None
+    err_fn = _ts_cpp_error_function_declarator(node)
+    name = _ts_cpp_declarator_name(err_fn) if err_fn is not None else None
+    if name is None:
+        name = _ts_cpp_declarator_name(init_decl.child_by_field_name("declarator"))
+    return (name, value) if name is not None else (None, None)
 
 
 def _js_field_name(node, source: bytes, lang: str) -> str | None:
@@ -990,43 +1139,70 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
         out.extend(prop_builder(node, source, lang))
     elif node.type in _TS_FUNCTION_TYPES or node.type in _TS_LANG_FUNCTION_TYPES.get(lang, ()):
         is_cpp_definition = lang == "cpp" and node.type == "function_definition"
-        name_node = _ts_cpp_function_name(node) if is_cpp_definition else node.child_by_field_name("name")
-        if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
-            # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
-            # keyword token
-            keyword = _KEYWORD_NAMED_FUNCTIONS[node.type]
-            name_node = next((c for c in node.children if c.type == keyword), None)
-        if name_node is not None and name_node.is_missing:
-            # zero-width node inserted by error recovery (e.g. tree-sitter-kotlin on
-            # constructs it can't parse) — never emit a symbol with an empty name
-            name_node = None
-        # arrow functions assigned to a variable: capture parent's name via caller
-        if name_node is None and node.type == "arrow_function":
-            for child in node.children:
-                _walk_ts(child, source, ext, out)
-            return
-        if name_node:
-            calls: list[str] = []
-            _ts_collect_calls(node, source, calls)
-            fn_name = _ts_text(name_node, source)
-            if node.type in ("constructor_declaration", "compact_constructor_declaration"):
-                fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
-            elif node.type == "destructor_declaration":
-                fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
-            if node.type in _OWNER_QUALIFIED_FUNCTIONS:
-                fn_name = _owner_qualified(node, source, lang, fn_name)
-            fn_decs = _parent_decs or []
-            fn_calls = list(dict.fromkeys(calls))
-            out.append(_function_symbol(
-                fn_name, node, fn_calls,
-                docstring=_ts_docstring(node, source, ext),
-                decorators=fn_decs,
-                dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
-                # A leading annotation macro can start the C++ definition above its name.
-                span=(name_node, node) if is_cpp_definition else None,
-            ))
+        macro_cls_node = _ts_cpp_macro_class_name(node, source) if is_cpp_definition else None
+        if macro_cls_node is not None:
+            cls_name = _ts_text(macro_cls_node, source)
+            cls_decs = _parent_decs or []
+            out.append({
+                "name": cls_name,
+                "type": "CLASS",
+                "start_line": node.start_point[0] + 1,
+                "end_line": node.end_point[0] + 1,
+                "docstring": "",
+                "decorators": cls_decs,
+                "tags": [],
+                "calls": [],
+                "dispatch": "dynamic" if _detect_dynamic_dispatch(cls_name, cls_decs, []) else None,
+                "bases": [],
+                "faiss_id": -1,
+            })
+        else:
+            name_node = (
+                _ts_cpp_function_name(node, source)
+                if is_cpp_definition
+                else node.child_by_field_name("name")
+            )
+            if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
+                # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
+                # keyword token
+                keyword = _KEYWORD_NAMED_FUNCTIONS[node.type]
+                name_node = next((c for c in node.children if c.type == keyword), None)
+            if name_node is not None and name_node.is_missing:
+                # zero-width node inserted by error recovery (e.g. tree-sitter-kotlin on
+                # constructs it can't parse) — never emit a symbol with an empty name
+                name_node = None
+            # arrow functions assigned to a variable: capture parent's name via caller
+            if name_node is None and node.type == "arrow_function":
+                for child in node.children:
+                    _walk_ts(child, source, ext, out)
+                return
+            if name_node:
+                calls: list[str] = []
+                _ts_collect_calls(node, source, calls)
+                fn_name = _ts_text(name_node, source)
+                if node.type in ("constructor_declaration", "compact_constructor_declaration"):
+                    fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
+                elif node.type == "destructor_declaration":
+                    fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
+                if node.type in _OWNER_QUALIFIED_FUNCTIONS:
+                    fn_name = _owner_qualified(node, source, lang, fn_name)
+                fn_decs = _parent_decs or []
+                fn_calls = list(dict.fromkeys(calls))
+                out.append(_function_symbol(
+                    fn_name, node, fn_calls,
+                    docstring=_ts_docstring(node, source, ext),
+                    decorators=fn_decs,
+                    dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
+                    # A leading annotation macro can start the C++ definition above its name.
+                    span=(name_node, node) if is_cpp_definition else None,
+                ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
-        name_node = node.child_by_field_name("name")
+        # In C++, a `class_specifier` without a `body` is an elaborated type specifier,
+        # forward declaration, or a leading annotation macro (handled on its enclosing node).
+        if lang == "cpp" and node.type == "class_specifier" and node.child_by_field_name("body") is None:
+            name_node = None
+        else:
+            name_node = node.child_by_field_name("name")
         cls_name = _ts_text(name_node, source) if name_node and not name_node.is_missing else None
         if cls_name is None and node.type == "companion_object":
             # Kotlin's implicit name for an unnamed companion object, qualified by its class
@@ -1046,6 +1222,18 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 "bases": _ts_bases(node, source),
                 "faiss_id": -1,
             })
+    elif lang == "cpp" and node.type == "declaration":
+        name_node, init_body = _ts_cpp_init_declarator_function(node, source)
+        if name_node is not None:
+            calls = []
+            _ts_collect_calls(init_body, source, calls)
+            fn_name = _ts_text(name_node, source)
+            fn_calls = list(dict.fromkeys(calls))
+            out.append(_function_symbol(
+                fn_name, node, fn_calls,
+                dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, [], fn_calls) else None,
+                span=(name_node, init_body),
+            ))
     elif node.type in ("public_field_definition", "field_definition") and lang in (
         "typescript", "tsx", "javascript"
     ):
