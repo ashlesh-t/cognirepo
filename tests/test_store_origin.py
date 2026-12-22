@@ -105,10 +105,14 @@ def test_copied_subdirectory_index_still_warns(tmp_path):
 class _FakeGraph:
     def __init__(self):
         self.calls = 0
+        self.saves = 0
 
     def remove_code_nodes(self):
         self.calls += 1
         return 7
+
+    def save(self):
+        self.saves += 1
 
 
 def _store_with_index(monkeypatch, tmp_path, store_dir, index):
@@ -121,6 +125,9 @@ def _store_with_index(monkeypatch, tmp_path, store_dir, index):
         lambda: (str(index_file), "", ""),
     )
     monkeypatch.setattr("core.config.paths.get_cognirepo_dir", lambda: str(store_dir))
+    queue = tmp_path / "pending_tier2.json"
+    monkeypatch.setattr("core.config.paths.pending_tier2_path", lambda: str(queue))
+    return queue
 
 
 def test_full_index_drops_the_code_graph_of_a_copied_store(tmp_path, monkeypatch, capsys):
@@ -170,3 +177,99 @@ def test_every_full_index_path_drops_the_foreign_graph(tmp_path, monkeypatch):
     indexer.graph = kg
     indexer.index_repo(str(other), embed=False)
     assert seen == [("impl", 1)]  # graph dropped once, before the walk
+
+
+def test_copied_store_loses_its_tier2_queue(tmp_path, monkeypatch):
+    """A queue of absolute paths into the other repo must not start a Tier 2 pass here."""
+    import json
+
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
+
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "main.py")
+    queue = _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
+    queue.write_text(json.dumps({"repo_root": str(flask), "files": [{"path": str(flask / "app.py")}]}))
+    drop_foreign_code_graph(_FakeGraph(), str(other))
+    assert not queue.exists()
+
+
+def test_this_repos_tier2_queue_is_kept(tmp_path, monkeypatch):
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
+
+    repo = _repo(tmp_path / "repo", *FLASK_FILES)
+    queue = _store_with_index(monkeypatch, tmp_path, repo / ".cognirepo", _index(repo, *FLASK_FILES))
+    queue.write_text("{}")
+    drop_foreign_code_graph(_FakeGraph(), str(repo))
+    assert queue.exists()
+
+
+def test_store_chosen_with_cognirepo_dir_is_not_called_copied(tmp_path, monkeypatch):
+    """COGNIREPO_DIR=/data/projA/.cognirepo for a repo at /src/projA is not a copy."""
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
+
+    repo = _repo(tmp_path / "src" / "projA", *FLASK_FILES)
+    store = tmp_path / "data" / "projA" / ".cognirepo"
+    store.mkdir(parents=True)
+    index = _index(repo, *FLASK_FILES)
+    assert foreign_store_warning(index, str(store))  # without the override it would warn
+    monkeypatch.setenv("COGNIREPO_DIR", str(store))
+    assert foreign_store_warning(index, str(store)) is None
+    _store_with_index(monkeypatch, tmp_path, store, index)
+    kg = _FakeGraph()
+    assert drop_foreign_code_graph(kg, str(repo)) == 0
+    assert kg.calls == 0
+
+
+def test_graph_is_kept_when_the_old_index_names_the_directory_being_indexed(tmp_path, monkeypatch):
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
+
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "main.py")
+    _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
+    kg = _FakeGraph()
+    assert drop_foreign_code_graph(kg, str(flask)) == 0
+    assert kg.calls == 0
+
+
+def _indexer_on_copied_store(tmp_path, monkeypatch, journal_enabled, begin_journal=None):
+    from intelligence.indexer import ast_indexer
+
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "main.py")
+    _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
+    monkeypatch.setattr(ast_indexer.ASTIndexer, "_index_repo_impl", lambda self, *a: {})
+    monkeypatch.setattr(ast_indexer, "_journal_settings", lambda: (journal_enabled, 0, 0, False))
+    kg = _FakeGraph()
+    kg.begin_journal = begin_journal or (lambda *a, **k: None)
+    kg.end_journal = lambda: None
+    indexer = ast_indexer.ASTIndexer.__new__(ast_indexer.ASTIndexer)
+    indexer.graph = kg
+    return indexer, kg, other
+
+
+def test_a_run_refused_by_the_journal_lease_drops_nothing(tmp_path, monkeypatch):
+    """A second `index-repo` that loses the writer lease must not delete committed nodes."""
+    import pytest
+
+    from data.graph.journal import JournalBusy
+
+    def busy(*_a, **_k):
+        raise JournalBusy("another indexer owns the graph")
+
+    indexer, kg, other = _indexer_on_copied_store(tmp_path, monkeypatch, True, busy)
+    with pytest.raises(JournalBusy):
+        indexer.index_repo(str(other), embed=False)
+    assert kg.calls == 0 and kg.saves == 0
+
+
+def test_removal_is_saved_when_no_journal_records_it(tmp_path, monkeypatch):
+    """`--no-graph` with the journal off never saves the graph later, so save the removal now."""
+    indexer, kg, other = _indexer_on_copied_store(tmp_path, monkeypatch, False)
+    indexer.index_repo(str(other), embed=False)
+    assert (kg.calls, kg.saves) == (1, 1)
+
+
+def test_removal_is_left_to_the_journal_when_one_is_held(tmp_path, monkeypatch):
+    indexer, kg, other = _indexer_on_copied_store(tmp_path, monkeypatch, True)
+    indexer.index_repo(str(other), embed=False)
+    assert (kg.calls, kg.saves) == (1, 0)

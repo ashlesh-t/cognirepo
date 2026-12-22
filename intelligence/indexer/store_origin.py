@@ -21,8 +21,9 @@ def foreign_store_warning(index_data: dict, cognirepo_dir: str) -> str | None:
 
     *index_data* is the loaded `ast_index.json`. Returns None when the store
     matches this repository, when it cannot tell (no recorded root, no files,
-    or a global store with no project directory), or when the repo was moved
-    and its indexed files are still here.
+    a global store with no project directory, or a store chosen with
+    ``COGNIREPO_DIR``, which may live outside the repo),
+    or when the repo was moved and its indexed files are still here.
     """
     recorded = index_data.get("repo_root") or ""
     files = index_data.get("files") or {}
@@ -30,6 +31,9 @@ def foreign_store_warning(index_data: dict, cognirepo_dir: str) -> str | None:
         return None
     if os.path.basename(os.path.normpath(cognirepo_dir)) != ".cognirepo":
         return None  # global store: there is no project directory to compare with
+    from core.config.paths import store_from_env  # pylint: disable=import-outside-toplevel
+    if store_from_env(cognirepo_dir):
+        return None  # chosen with COGNIREPO_DIR: the store's parent need not be the repo
     here = os.path.realpath(os.path.dirname(os.path.normpath(cognirepo_dir)))
     indexed = os.path.realpath(recorded)
     if indexed == here or indexed.startswith(here + os.sep):
