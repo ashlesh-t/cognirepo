@@ -551,7 +551,8 @@ def _behaviour_record_query(query: str, result) -> None:
         bt = BehaviourTracker(g, db_adapter=_LVDB(), store_fn=_store_memory)
         symbols: list[str] = []
         if isinstance(result, list):
-            symbols = [r.get("name", "") or r.get("file", "") for r in result if isinstance(r, dict)]
+            from data.graph.graph_utils import behaviour_key  # pylint: disable=import-outside-toplevel
+            symbols = [behaviour_key(r.get("name", ""), r.get("file", "")) for r in result if isinstance(r, dict)]
         elif isinstance(result, dict):
             for sec in result.get("sections", []):
                 sym = sec.get("symbol") or sec.get("file", "")

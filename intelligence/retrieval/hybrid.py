@@ -34,7 +34,7 @@ import numpy as np
 
 from core._bm25 import BM25 as _BM25, Document as _Document
 from data.graph.behaviour_tracker import BehaviourTracker
-from data.graph.graph_utils import extract_entities_from_text, make_node_id
+from data.graph.graph_utils import behaviour_key, extract_entities_from_text, make_node_id
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
@@ -341,6 +341,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         # identical to the key _behaviour_score() looks up (#383).
         behaviour_keys = [self._behaviour_key(c) for c in top]
         top = self._annotate_independence_groups(top)
+        for r in top:
+            r.pop("_bkey", None)  # internal, like _symbol: never returned
 
         # 7. record query for user-behaviour profiling (never breaks retrieval)
         try:
@@ -425,6 +427,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                         "vector_score": 0.0,
                         "_id": key,
                         "_symbol": make_node_id(sym_type, entity, file_path),
+                        "_bkey": behaviour_key(entity, file_path),
                     })
         return results
 
@@ -482,6 +485,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 "vector_score": score,
                 "_id": key,
                 "_symbol": make_node_id(sym_type, name, file_path),
+                "_bkey": behaviour_key(name, file_path),
                 "_crawl_weight": crawl_weight,
             })
             if len(results) >= k:
@@ -527,23 +531,17 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         all_counts: dict[str, dict],
     ) -> list[dict]:
         max_count = max((v["hit_count"] for v in all_counts.values()), default=0.0)
-        parts = [
-            (self._graph_score(c, query_entities),
-             self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days))
-            for c in candidates
-        ]
-        # Cold start is decided for the whole batch: mixing the cold formula (no signal) with the
-        # warm one (some signal) let an unhit symbol outrank a hit one at equal similarity (#383).
-        cold_batch = all(g == 0.0 and b == 0.0 for g, b in parts)
         scored = []
-        for c, (g_score, b_score) in zip(candidates, parts):
+        for c in candidates:
             v_score = c.get("vector_score", 0.0)
+            g_score = self._graph_score(c, query_entities)
+            b_score = self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days)
             importance = c.get("importance", 0.5)
             # Cold-graph renormalization: when graph and behaviour are both zero
             # (fresh index, no behaviour history), blend vector similarity with
             # importance so explicitly stored memories (importance≈0.88) rank above
             # auto-ingested doc chunks (importance=0.6) even when vector scores are close.
-            if cold_batch:
+            if g_score == 0.0 and b_score == 0.0:
                 final = v_score * 0.7 + importance * 0.3
             else:
                 # Warm path: standard weighted formula + importance as a small boost.
@@ -553,6 +551,11 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     + self.weights["graph"] * g_score
                     + self.weights["behaviour"] * b_score
                 ) * 0.85 + importance * 0.15
+                if b_score > 0.0:
+                    # Hits only ever add to the score an unhit candidate would get, so they
+                    # cannot rank below it and no unhit candidate's score changes (#383).
+                    cold = v_score * 0.7 + importance * 0.3
+                    final = min(1.0, max(final, cold) + self.weights["behaviour"] * b_score * 0.85)
             result = dict(c)
             result.update({
                 "final_score": round(final, 4),
@@ -755,7 +758,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
     @staticmethod
     def _behaviour_key(candidate: dict) -> str:
         """Key a result's hits are recorded and looked up under: the graph node id, else text."""
-        return candidate.get("_symbol") or candidate.get("text", "")[:80]
+        return candidate.get("_bkey") or candidate.get("_symbol") or candidate.get("text", "")[:80]
 
     @staticmethod
     def _behaviour_score(
