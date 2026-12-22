@@ -557,8 +557,11 @@ class TestAnyLockTimeoutIsReportedAsBusy:
         # The daemon's two locks are process-lifecycle locks in the run directory, not store locks: the supervisor
         # holds `daemon.lock` for its whole life (liveness = lock held), and clients take `start.lock` once to
         # start it. store_lock's hold-time warnings and re-entrancy bookkeeping do not apply to either (#116).
+        # The keychain owner record (#560) is a leaf lock for the same reason as the event log: keys are fetched
+        # inside store_lock sections (a save encrypts under it), it takes no other lock, and losing the race only
+        # delays one record to the next key fetch.
         allowed = {"core/config/lock.py", "data/graph/journal.py", "core/events.py",
-                   "interface/daemon/supervisor.py", "interface/daemon/client.py"}
+                   "interface/daemon/supervisor.py", "interface/daemon/client.py", "core/security/key_owners.py"}
         offenders = []
         for sub in ("core", "data", "intelligence", "interface"):
             for p in (root / sub).rglob("*.py"):
