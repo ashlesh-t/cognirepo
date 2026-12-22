@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 
 from intelligence.indexer import endpoint_scanner
-from intelligence.indexer.endpoint_scanner import _scan_aspnet, _scan_spring
+from intelligence.indexer.endpoint_scanner import _scan_aspnet, _scan_jvm
 
 SPRING_CONTROLLER = '''package com.example.petclinic;
 
@@ -82,7 +82,7 @@ def _routes(endpoints):
 
 
 def test_spring_controller_with_class_prefix():
-    eps = _scan_spring(SPRING_CONTROLLER, "src/OwnerController.java")
+    eps = _scan_jvm(SPRING_CONTROLLER, "src/OwnerController.java")
     assert _routes(eps) == [
         ("GET", "/api/owners", "listOwners"),
         ("GET", "/api/owners/{ownerId}", "showOwner"),
@@ -99,12 +99,12 @@ def test_spring_controller_with_class_prefix():
 
 
 def test_spring_kotlin_and_issue_example():
-    assert _routes(_scan_spring(KOTLIN_CONTROLLER, "PetController.kt")) == [
+    assert _routes(_scan_jvm(KOTLIN_CONTROLLER, "PetController.kt")) == [
         ("GET", "/pets", "listPets"),
         ("POST", "/pets", "addPet"),
     ]
     issue = 'class OwnerController {\n  @GetMapping("/owners")\n  public List<Owner> owners() {}\n}\n'
-    assert _routes(_scan_spring(issue, "OwnerController.java")) == [("GET", "/owners", "owners")]
+    assert _routes(_scan_jvm(issue, "OwnerController.java")) == [("GET", "/owners", "owners")]
 
 
 def test_spring_prefix_does_not_leak_into_the_next_class():
@@ -112,7 +112,7 @@ def test_spring_prefix_does_not_leak_into_the_next_class():
         '@RequestMapping("/a")\nclass A {\n  @GetMapping("/x")\n  void x() {}\n}\n'
         'class B {\n  @GetMapping("/y")\n  void y() {}\n}\n'
     )
-    assert _routes(_scan_spring(src, "Controllers.java")) == [("GET", "/a/x", "x"), ("GET", "/y", "y")]
+    assert _routes(_scan_jvm(src, "Controllers.java")) == [("GET", "/a/x", "x"), ("GET", "/y", "y")]
 
 
 def test_aspnet_minimal_api_with_groups():
@@ -174,3 +174,147 @@ def test_mcp_tool_reports_unsupported_languages(tmp_path, monkeypatch):
     registry = {"endpoints": [{"method": "GET"}], "count": 1, "unsupported_languages": []}
     res = mcp_server.get_service_endpoints()
     assert "unsupported_languages" not in res
+
+
+SPRINGDOC_CONTROLLER = '''@RestController
+@RequestMapping("/api/owners")
+public class OwnerRestController {
+
+    @Operation(summary = "Get owner (by id)", description = "Returns one owner")
+    @ApiResponses(value = {
+        @ApiResponse(responseCode = "200", description = "Found"),
+        @ApiResponse(responseCode = "404", description = "Not found (no such id)")
+    })
+    @GetMapping("/{id}")
+    public ResponseEntity<Owner> getOwner(@PathVariable int id) { return ok(id); }
+
+    @GetMapping("/inline") public String inline() { return "x"; }
+
+    @PostMapping
+    @Operation(summary = "Create (owner)")
+    public Owner create(@RequestBody Owner owner) { return owner; }
+}
+'''
+
+KOTLIN_INLINE = '''@RestController
+@RequestMapping("/v1")
+class PetController(private val repo: PetRepo) {
+    @GetMapping("/pets") fun listPets() = repo.findAll()
+    @DeleteMapping("/pets/{id}") fun deletePet(@PathVariable id: Long) = repo.deleteById(id)
+}
+'''
+
+JAXRS_RESOURCE = '''@Path("/owners")
+@Produces(MediaType.APPLICATION_JSON)
+public class OwnerResource {
+
+    @GET
+    public List<Owner> list() { return repo.listAll(); }
+
+    @GET
+    @Path("/{id}")
+    public Owner get(@PathParam("id") long id) { return repo.findById(id); }
+
+    @POST
+    @Transactional
+    public Response create(Owner owner) { return Response.ok().build(); }
+
+    @Path("/{id}/pets")
+    public PetResource pets() { return petResource; }
+}
+'''
+
+ASPNET_CONTROLLER = '''using Microsoft.AspNetCore.Mvc;
+
+namespace WebApi.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class WeatherForecastController : ControllerBase
+{
+    public WeatherForecastController(ILogger<WeatherForecastController> logger) { }
+
+    [HttpGet(Name = "GetWeatherForecast")]
+    public IEnumerable<WeatherForecast> Get() { return Forecasts(); }
+
+    [HttpGet("{id:int}")]
+    public ActionResult<WeatherForecast> GetById(int id) => Find(id);
+
+    [HttpPost]
+    [Route("bulk")]
+    public async Task<IActionResult> CreateMany([FromBody] List<WeatherForecast> items) { return Ok(); }
+
+    [HttpDelete("/admin/forecasts/{id}")]
+    public IActionResult Delete(int id) { return NoContent(); }
+
+    [HttpPut("{id}"), ProducesResponseType(204)]
+    public IActionResult Update(int id, WeatherForecast item) { return NoContent(); }
+
+    public int Count { get; set; }
+}
+'''
+
+
+def test_spring_annotations_with_parens_and_multiline_blocks_keep_the_route():
+    assert _routes(_scan_jvm(SPRINGDOC_CONTROLLER, "OwnerRestController.java")) == [
+        ("GET", "/api/owners/{id}", "getOwner"),
+        ("GET", "/api/owners/inline", "inline"),
+        ("POST", "/api/owners", "create"),
+    ]
+
+
+def test_spring_inline_kotlin_mapping_names_its_own_function():
+    assert _routes(_scan_jvm(KOTLIN_INLINE, "PetController.kt")) == [
+        ("GET", "/v1/pets", "listPets"),
+        ("DELETE", "/v1/pets/{id}", "deletePet"),
+    ]
+
+
+def test_spring_route_without_a_readable_declaration_is_kept_as_unknown():
+    src = '@RestController\nclass A {\n  @GetMapping("/x")\n  <T> T weird\n}\n'
+    assert _routes(_scan_jvm(src, "AController.java")) == [("GET", "/x", "unknown")]
+
+
+def test_jaxrs_resource_routes():
+    eps = _scan_jvm(JAXRS_RESOURCE, "OwnerResource.java")
+    assert _routes(eps) == [
+        ("GET", "/owners", "list"),
+        ("GET", "/owners/{id}", "get"),
+        ("POST", "/owners", "create"),
+    ]
+    assert {e["framework"] for e in eps} == {"jaxrs"}
+    assert eps[1]["line"] == 8
+
+
+def test_aspnet_attribute_routed_controller():
+    eps = _scan_aspnet(ASPNET_CONTROLLER, "Controllers/WeatherForecastController.cs")
+    assert _routes(eps) == [
+        ("GET", "/api/WeatherForecast", "Get"),
+        ("GET", "/api/WeatherForecast/{id:int}", "GetById"),
+        ("POST", "/api/WeatherForecast/bulk", "CreateMany"),
+        ("DELETE", "/admin/forecasts/{id}", "Delete"),
+        ("PUT", "/api/WeatherForecast/{id}", "Update"),
+    ]
+    assert eps[0]["line"] == 11
+
+
+def test_controller_and_resource_services_no_longer_scan_to_zero(tmp_path, monkeypatch):
+    result, saved = _scan(tmp_path, monkeypatch, {
+        "Program.cs": MINIMAL_API,
+        "Controllers/WeatherForecastController.cs": ASPNET_CONTROLLER,
+        "src/main/java/OwnerResource.java": JAXRS_RESOURCE,
+    })
+    assert result["count"] == 7 + 5 + 3
+    assert {e["framework"] for e in saved["endpoints"]} == {"aspnet", "jaxrs"}
+
+
+def test_non_server_languages_do_not_count_as_unsupported(tmp_path, monkeypatch):
+    result, saved = _scan(tmp_path, monkeypatch, {
+        "ext/speedups.c": "int add(int a, int b) { return a + b; }\n",
+        "ext/fast.cpp": "int main() { return 0; }\n",
+        "scripts/release.pl": "print 'ok';\n",
+        "nvim/init.lua": "print('hi')\n",
+        "mobile/lib/main.dart": "void main() {}\n",
+    })
+    assert result["count"] == 0
+    assert saved["unsupported_languages"] == []

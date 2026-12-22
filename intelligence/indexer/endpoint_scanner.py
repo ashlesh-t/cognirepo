@@ -68,7 +68,9 @@ _JS_EXPRESS = re.compile(
 )
 
 # Spring (Java/Kotlin): @GetMapping("/owners"), @RequestMapping(value = "/x", method = RequestMethod.POST).
-_SPRING_MAPPING = re.compile(r'@(Get|Post|Put|Delete|Patch|Request)Mapping\b')
+_SPRING_ANNOTATION = re.compile(r'(Get|Post|Put|Delete|Patch|Request)Mapping')
+# JAX-RS (Jersey, Quarkus, RESTEasy): @Path("/owners") on the class, @GET / @POST on methods.
+_JAXRS_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
 _SPRING_METHOD = re.compile(r'RequestMethod\.(\w+)')
 _JAVA_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _JVM_CLASS = re.compile(r'\b(?:class|interface|object)\s+\w+')
@@ -78,6 +80,12 @@ _JAVA_METHOD = re.compile(r'(\w+)\s*\(')
 # ASP.NET Core minimal APIs: app.MapGet("/items", handler), var api = app.MapGroup("/api").
 _CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(\s*@?"([^"]*)"')
 _CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(\s*@?"([^"]*)"')
+# ASP.NET Core controllers: [Route("api/[controller]")], [HttpGet], [HttpPost("{id}")].
+_CS_ROUTE_ATTR = re.compile(r'[\[,]\s*Route\s*\(\s*@?"([^"]*)"')
+_CS_HTTP_ATTR = re.compile(r'[\[,]\s*Http(Get|Post|Put|Delete|Patch|Head|Options)(?:Attribute)?\b'
+                           r'(?:\s*\(\s*@?"([^"]*)")?')
+_CS_CLASS = re.compile(r'\bclass\s+(\w+)')
+_CS_METHOD = re.compile(r'\b(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:<[^>]*>)?\s*\(')
 
 
 def _normalize_method(raw: str) -> str:
@@ -231,23 +239,50 @@ def _join_route(prefix: str, path: str) -> str:
     return prefix.rstrip("/") + "/" + path.lstrip("/")
 
 
-def _annotation_args(lines: list[str], idx: int, start: int) -> tuple[str, int]:
-    """Text inside the parentheses of an annotation that starts at ``lines[idx][start:]``.
+def _jvm_block(lines: list[str], idx: int) -> tuple[list[tuple[str, str, int]], str, str, int]:
+    """The annotations starting at ``lines[idx]`` and the declaration they belong to.
 
-    Returns ``("", idx)`` for an annotation without parentheses, and the index of the line
-    the annotation ends on, so arguments spread over several lines are read whole.
+    Returns ``(annotations, kind, name, decl_line)``: each annotation is ``(name, args, line)``
+    with the text inside its parentheses (strings, nested parentheses and braces are skipped,
+    so ``@Operation(summary = "Get (by id)")`` and a multi-line ``@ApiResponses(value = {...})``
+    are read whole); ``kind`` is ``"class"``, ``"method"`` or ``""`` at the end of the file.
+    The declaration may sit on the annotation's own line (``@GetMapping("/x") fun x() = ...``).
+    A method whose name cannot be read is still a method, named ``unknown``.
     """
-    rest = lines[idx][start:].lstrip()
-    if not rest.startswith("("):
-        return "", idx
-    text, end = rest[1:], idx
-    for _ in range(10):  # an annotation spans a few lines at most
-        args, closed = _go_split_args(text)
-        if closed < len(text) or end + 1 >= len(lines):
-            return ", ".join(args), end
-        end += 1
-        text += " " + lines[end].strip()
-    return ", ".join(_go_split_args(text)[0]), end
+    stream = "\n".join(lines[idx:idx + 60])
+    annotations: list[tuple[str, str, int]] = []
+    pos, size = 0, len(stream)
+    while pos < size:
+        if stream[pos].isspace():
+            pos += 1
+        elif stream.startswith("//", pos):
+            nl = stream.find("\n", pos)
+            pos = size if nl < 0 else nl
+        elif stream.startswith("/*", pos):
+            close = stream.find("*/", pos + 2)
+            pos = size if close < 0 else close + 2
+        elif stream[pos] == "@":
+            m = re.match(r"@([\w.]+)\s*", stream[pos:])
+            if m is None:
+                break
+            line = idx + stream.count("\n", 0, pos)
+            pos += m.end()
+            args = ""
+            if pos < size and stream[pos] == "(":
+                parts, closed = _go_split_args(stream[pos + 1:])
+                args = ", ".join(parts)
+                pos += closed + 2
+            annotations.append((m.group(1).rsplit(".", 1)[-1], args, line))
+        else:
+            break
+    decl_line = idx + stream.count("\n", 0, pos)
+    text = stream[pos:].split("\n", 1)[0].strip()
+    if not text:
+        return annotations, "", "", decl_line
+    if _JVM_CLASS.search(text.split("(", 1)[0]):
+        return annotations, "class", "", decl_line
+    m = _KOTLIN_FUN.search(text) or _JAVA_METHOD.search(text)
+    return annotations, "method", m.group(1) if m else "unknown", decl_line
 
 
 def _spring_mapping(kind: str, args: str) -> tuple[list[str], list[str]]:
@@ -263,81 +298,104 @@ def _spring_mapping(kind: str, args: str) -> tuple[list[str], list[str]]:
     return paths or [""], methods or ["ANY"]
 
 
-def _jvm_declaration(lines: list[str], after: int) -> tuple[str, str]:
-    """The declaration an annotation belongs to: ``("class", "")`` or ``("method", name)``.
-
-    Skips blank lines, comments and further annotations; ``("", "")`` when nothing follows.
-    """
-    for line in lines[after:after + 12]:
-        text = line.strip()
-        if not text or text.startswith(("//", "*", "/*")):
-            continue
-        if text.startswith("@"):
-            # Another annotation; a declaration may follow on the same line.
-            text = re.sub(r"^(?:@[\w.]+(?:\([^)]*\))?\s*)+", "", text)
-            if not text:
-                continue
-        if _JVM_CLASS.search(text):
-            return "class", ""
-        m = _KOTLIN_FUN.search(text) or _JAVA_METHOD.search(text)
-        return ("method", m.group(1)) if m else ("", "")
-    return "", ""
+def _jaxrs_path(args: str) -> str:
+    """The path of a JAX-RS ``@Path("...")`` / ``@Path(value = "...")``."""
+    found = _JAVA_STRING.findall(args)
+    return found[0] if found else ""
 
 
-def _scan_spring(source: str, rel_path: str) -> list[dict]:
-    """Spring MVC / WebFlux routes in a Java or Kotlin file.
+def _scan_jvm(source: str, rel_path: str) -> list[dict]:
+    """Spring MVC / WebFlux and JAX-RS (Jersey, Quarkus, RESTEasy) routes in a Java or Kotlin file.
 
-    A class-level ``@RequestMapping("/base")`` prefixes the method mappings of that class.
-    ``@RequestMapping`` on a method without ``method = ...`` matches any verb (``ANY``).
+    Spring: a class-level ``@RequestMapping("/base")`` prefixes the method mappings of that
+    class; ``@RequestMapping`` on a method without ``method = ...`` matches any verb (``ANY``).
+    JAX-RS: a class-level ``@Path`` prefixes methods annotated ``@GET``/``@POST``/..., with
+    their own ``@Path`` when present. A method ``@Path`` without a verb is a sub-resource
+    locator, not a route, and is skipped.
     """
     endpoints: list[dict] = []
     lines = source.splitlines()
-    bases = [""]
+    spring_bases, jaxrs_base = [""], ""
+
+    def add(verb: str, path: str, name: str, line: int, framework: str) -> None:
+        endpoints.append({
+            "method": _normalize_method(verb),
+            "path_pattern": path,
+            "function": name,
+            "file": rel_path,
+            "line": line + 1,
+            "framework": framework,
+        })
+
     i = 0
     while i < len(lines):
         line = lines[i]
-        m = _SPRING_MAPPING.search(line)
-        if not m:
+        if not line.lstrip().startswith("@"):
             if _JVM_CLASS.search(line) and not line[:1].isspace() and not line.startswith(("//", "*", "/*")):
-                bases = [""]  # a top-level class without a mapping of its own; nested ones keep it
+                # A top-level class without annotations of its own; nested ones keep the prefix.
+                spring_bases, jaxrs_base = [""], ""
             i += 1
             continue
-        args, end = _annotation_args(lines, i, m.end())
-        paths, methods = _spring_mapping(m.group(1), args)
-        kind, name = _jvm_declaration(lines, end + 1)
+        annotations, kind, name, decl_line = _jvm_block(lines, i)
+        mappings = [(m.group(1), args, at) for a, args, at in annotations
+                    if (m := _SPRING_ANNOTATION.fullmatch(a))]
+        paths = [(_jaxrs_path(args), at) for a, args, at in annotations if a == "Path"]
+        verbs = [(a, at) for a, _args, at in annotations if a in _JAXRS_VERBS]
         if kind == "class":
-            bases = paths
-            # Skip to the class line so it does not reset the base just set.
-            j = end + 1
-            while j < len(lines) and not _JVM_CLASS.search(lines[j]):
-                j += 1
-            i = j + 1
-            continue
-        if kind == "method":
-            for base in bases:
-                for path in paths:
-                    for verb in methods:
-                        endpoints.append({
-                            "method": _normalize_method(verb),
-                            "path_pattern": _join_route(base, path),
-                            "function": name,
-                            "file": rel_path,
-                            "line": i + 1,
-                            "framework": "spring",
-                        })
-        i = end + 1
+            top_level = not lines[decl_line][:1].isspace()
+            if mappings:
+                spring_bases = _spring_mapping(mappings[0][0], mappings[0][1])[0]
+            elif top_level:
+                spring_bases = [""]
+            if paths:
+                jaxrs_base = paths[0][0]
+            elif top_level:
+                jaxrs_base = ""
+        elif kind == "method":
+            for mapping, args, at in mappings:
+                mapped, methods = _spring_mapping(mapping, args)
+                for base in spring_bases:
+                    for path in mapped:
+                        for verb in methods:
+                            add(verb, _join_route(base, path), name, at, "spring")
+            for verb, at in verbs:
+                add(verb, _join_route(jaxrs_base, paths[0][0] if paths else ""), name, at, "jaxrs")
+        i = max(decl_line, i) + 1 if kind else i + 1
     return endpoints
 
 
-def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
-    """ASP.NET Core minimal API routes in a C# file.
+def _aspnet_route(base: str, path: str, controller: str, action: str) -> str:
+    """Join a controller route and an action route the way ASP.NET Core attribute routing does.
 
-    ``app.MapGet("/items", handler)`` and the other verbs; ``app.Map("/x", h)`` matches any
-    verb. A group assigned to a variable (``var api = app.MapGroup("/api")``) prefixes the
-    routes mapped on that variable, nested groups included.
+    An action route starting with ``/`` or ``~/`` ignores the controller route; the
+    ``[controller]`` and ``[action]`` tokens are replaced by the class name without its
+    ``Controller`` suffix and by the method name.
+    """
+    if path.startswith(("/", "~/")):
+        route = "/" + path.lstrip("~/")
+    else:
+        route = _join_route("/" + base.lstrip("/") if base else "", path)
+    route = re.sub(r"\[controller\]", controller, route, flags=re.IGNORECASE)
+    route = re.sub(r"\[action\]", action, route, flags=re.IGNORECASE)
+    return route if route.startswith("/") else "/" + route
+
+
+def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
+    """ASP.NET Core routes in a C# file: minimal APIs and attribute-routed controllers.
+
+    Minimal APIs: ``app.MapGet("/items", handler)`` and the other verbs; ``app.Map("/x", h)``
+    matches any verb. A group assigned to a variable (``var api = app.MapGroup("/api")``)
+    prefixes the routes mapped on that variable, nested groups included.
+
+    Controllers: a class-level ``[Route("api/[controller]")]`` prefixes the actions marked
+    ``[HttpGet]``/``[HttpPost("{id}")]``/..., with a method-level ``[Route("...")]`` when the
+    verb attribute has no template of its own.
     """
     endpoints: list[dict] = []
     groups: dict[str, str] = {}
+    base, controller = "", ""
+    pending_routes: list[str] = []
+    pending_verbs: list[tuple[str, str | None, int]] = []
     for i, line in enumerate(source.splitlines(), 1):
         g = _CS_GROUP.search(line)
         if g:
@@ -356,6 +414,30 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
                 "line": i,
                 "framework": "aspnet",
             })
+        code = line.split("//", 1)[0]
+        pending_routes.extend(r.group(1) for r in _CS_ROUTE_ATTR.finditer(code))
+        pending_verbs.extend((v.group(1), v.group(2), i) for v in _CS_HTTP_ATTR.finditer(code))
+        cls = _CS_CLASS.search(code)
+        if cls:
+            base = pending_routes[0] if pending_routes else ""
+            controller = re.sub(r"Controller$", "", cls.group(1))
+            pending_routes, pending_verbs = [], []
+            continue
+        method = _CS_METHOD.search(code)
+        if method and (pending_verbs or pending_routes):
+            action = method.group(1)
+            route = pending_routes[0] if pending_routes else ""
+            for verb, template, line_no in pending_verbs:
+                endpoints.append({
+                    "method": _normalize_method(verb),
+                    "path_pattern": _aspnet_route(base, template if template is not None else route,
+                                                  controller, action),
+                    "function": action,
+                    "file": rel_path,
+                    "line": line_no,
+                    "framework": "aspnet",
+                })
+            pending_routes, pending_verbs = [], []
     return endpoints
 
 
@@ -465,8 +547,8 @@ _SCANNER_MAP: dict[str, "callable"] = {
     ".ts": _scan_js,
     ".mjs": _scan_js,
     ".cjs": _scan_js,
-    ".java": _scan_spring,
-    ".kt": _scan_spring,
+    ".java": _scan_jvm,
+    ".kt": _scan_jvm,
     ".cs": _scan_aspnet,
 }
 
@@ -479,7 +561,9 @@ _EXTRA_FILE_HINTS = {
 }
 
 # Server-side languages without a scanner. A service written in one of them reports the
-# language in ``unsupported_languages`` instead of a bare ``count: 0``.
+# language in ``unsupported_languages`` instead of a bare ``count: 0``. Languages that are
+# rarely HTTP servers (C, C++, Lua, Perl, Dart) are left out: a C extension, a Perl helper
+# script or a Flutter client in the repo must not make a real 0 read as "not scanned".
 _UNSCANNED_LANGUAGES = {
     ".rb": "Ruby",
     ".php": "PHP",
@@ -491,16 +575,10 @@ _UNSCANNED_LANGUAGES = {
     ".fs": "F#",
     ".vb": "Visual Basic",
     ".clj": "Clojure",
-    ".dart": "Dart",
     ".groovy": "Groovy",
     ".cr": "Crystal",
     ".hs": "Haskell",
     ".erl": "Erlang",
-    ".lua": "Lua",
-    ".pl": "Perl",
-    ".cpp": "C++",
-    ".cc": "C++",
-    ".c": "C",
 }
 
 
