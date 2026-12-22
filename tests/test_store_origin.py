@@ -124,23 +124,49 @@ def _store_with_index(monkeypatch, tmp_path, store_dir, index):
 
 
 def test_full_index_drops_the_code_graph_of_a_copied_store(tmp_path, monkeypatch, capsys):
-    from interface.cli import main as cli_main
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
 
     flask = _repo(tmp_path / "flask", *FLASK_FILES)
     other = _repo(tmp_path / "other-repo", "main.py")
     _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
     kg = _FakeGraph()
-    assert cli_main._drop_foreign_code_graph(kg) == 7  # pylint: disable=protected-access
+    assert drop_foreign_code_graph(kg) == 7
     assert kg.calls == 1
     err = capsys.readouterr().err
     assert str(flask) in err and "Memories and learnings" in err
 
 
 def test_full_index_keeps_the_graph_of_this_repo(tmp_path, monkeypatch):
-    from interface.cli import main as cli_main
+    from intelligence.indexer.ast_indexer import drop_foreign_code_graph
 
     repo = _repo(tmp_path / "repo", *FLASK_FILES)
     _store_with_index(monkeypatch, tmp_path, repo / ".cognirepo", _index(repo, *FLASK_FILES))
     kg = _FakeGraph()
-    assert cli_main._drop_foreign_code_graph(kg) == 0  # pylint: disable=protected-access
+    assert drop_foreign_code_graph(kg) == 0
     assert kg.calls == 0
+
+
+def test_every_full_index_path_drops_the_foreign_graph(tmp_path, monkeypatch):
+    """`cognirepo init` and setup call ASTIndexer.index_repo directly, not `_direct_index`.
+
+    The cleanup must run inside index_repo, before repo_root is overwritten with this repo,
+    or a copied store keeps the other repo's graph and stops warning (#558 review).
+    """
+    from intelligence.indexer import ast_indexer
+
+    flask = _repo(tmp_path / "flask", *FLASK_FILES)
+    other = _repo(tmp_path / "other-repo", "main.py")
+    _store_with_index(monkeypatch, tmp_path, other / ".cognirepo", _index(flask, *FLASK_FILES))
+    seen = []
+
+    def fake_impl(self, repo_root, *_args):
+        seen.append(("impl", kg.calls))
+        return {}
+
+    monkeypatch.setattr(ast_indexer.ASTIndexer, "_index_repo_impl", fake_impl)
+    monkeypatch.setattr(ast_indexer, "_journal_settings", lambda: (False, 0, 0, False))
+    kg = _FakeGraph()
+    indexer = ast_indexer.ASTIndexer.__new__(ast_indexer.ASTIndexer)
+    indexer.graph = kg
+    indexer.index_repo(str(other), embed=False)
+    assert seen == [("impl", 1)]  # graph dropped once, before the walk

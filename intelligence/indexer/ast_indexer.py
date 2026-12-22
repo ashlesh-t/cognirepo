@@ -91,6 +91,39 @@ def _ast_gen_store() -> GenerationStore:
     return GenerationStore(get_path("index/ast.gen"))
 
 
+def drop_foreign_code_graph(graph) -> int:
+    """Before a full index, drop the code graph a copied `.cognirepo/` brought along (#558).
+
+    Called from :meth:`ASTIndexer.index_repo`, before ``repo_root`` is overwritten, so
+    every full index (``index-repo``, ``cognirepo init`` re-indexing, setup) runs it. A
+    fresh indexer does not know the old store's files, so it never removes their graph
+    nodes; without this, `who_calls`/`subgraph` keep naming the other repo's files and the
+    copy can no longer be detected once ``repo_root`` names this repo. Memories, episodes
+    and learnings are not code nodes and are kept. Returns the number of removed nodes.
+    """
+    import sys  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    if graph is None or not hasattr(graph, "remove_code_nodes"):
+        return 0
+    try:
+        with open(_group_paths()[0], encoding="utf-8") as fh:
+            old_index = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(old_index, dict) or not foreign_store_warning(old_index, get_cognirepo_dir()):
+        return 0
+    removed = graph.remove_code_nodes()
+    if removed:
+        print(
+            f"  This .cognirepo/ was indexed in {old_index.get('repo_root')}: removed its code "
+            f"graph ({removed} nodes) before rebuilding. Memories and learnings copied with it "
+            "are kept; delete .cognirepo/ and run cognirepo init for a clean store.",
+            file=sys.stderr,
+        )
+    return removed
+
+
 def _group_paths() -> tuple[str, str, str]:
     """(ast_index.json, ast.index, ast_metadata.json) of ONE generation — the one CURRENT names.
 
@@ -2122,6 +2155,9 @@ class ASTIndexer:
         ``graph.journal`` every N files / T seconds so an interrupted run — or a failed
         final ``kg.save()`` — loses at most the last unflushed segment (COGNIREPO-109).
         """
+        # Before anything records this repo as repo_root: a store copied from another
+        # repo must lose that repo's code graph on every full-index path (#558).
+        drop_foreign_code_graph(self.graph)
         journaling = False
         enabled, flush_ops, flush_secs, wait = _journal_settings()
         if enabled:
