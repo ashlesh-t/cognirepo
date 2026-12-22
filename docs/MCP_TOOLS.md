@@ -574,8 +574,8 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 
 Do NOT call this for repos not yet registered via `cognirepo init`.
 
-**Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
-**Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
+**Auto-detected edges:** `IMPORTS` — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically. `CALLS_API` — `cognirepo org rewire` (and indexing a child) matches outbound HTTP calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) to sibling routes, and gRPC stubs (Go `NewXClient`, Python `XStub`, Java `XGrpc.new*Stub`, C# `new X.XClient`, Node `new pkg.XService(...)`) to the sibling that implements service `X`, by service name; generated protoc code is skipped. See `docs/FEATURES.md`.
+**Manual edges:** `SHARES_SCHEMA` must be declared via this tool (there is no schema detection), and so must any `CALLS_API` edge the scanner's patterns miss.
 
 **Input:**
 ```json
