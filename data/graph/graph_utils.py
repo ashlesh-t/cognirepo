@@ -95,6 +95,14 @@ def make_node_id(entity_type: str, name: str, file: str | None = None) -> str:
     return f"{etype.lower()}::{name}"
 
 
+def behaviour_key(name: str, file: str | None = None) -> str:
+    """Key hit counts are recorded and looked up under: always file-qualified, for every symbol
+    type (make_node_id drops the file for constants/variables, so those would share counts)."""
+    if name and file:
+        return f"{file}::{name}"
+    return name or file or ""
+
+
 def node_id_from_symbol_record(symbol: dict, file_path: str) -> str:
     """
     Convenience wrapper for ASTIndexer symbol records.
