@@ -339,7 +339,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         # never reorders or rescores; strips its own internal "_symbol" field when done.
         # Keys under which these hits are recorded: taken BEFORE 6b strips "_symbol", and
         # identical to the key _behaviour_score() looks up (#383).
-        behaviour_keys = [self._behaviour_key(c) for c in top]
+        behaviour_keys = [k for k in (self._behaviour_key(c) for c in top) if k]
         top = self._annotate_independence_groups(top)
         for r in top:
             r.pop("_bkey", None)  # internal, like _symbol: never returned
@@ -530,7 +530,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         query_entities: list[str],
         all_counts: dict[str, dict],
     ) -> list[dict]:
-        max_count = max((v["hit_count"] for v in all_counts.values()), default=0.0)
+        # Only real symbol keys (file::name) set the scale: legacy "ast"/"memory" labels from older
+        # installs must not weaken the boost for code symbols.
+        max_count = max((v["hit_count"] for k, v in all_counts.items() if "::" in k), default=0.0)
         scored = []
         for c in candidates:
             v_score = c.get("vector_score", 0.0)
@@ -758,7 +760,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
     @staticmethod
     def _behaviour_key(candidate: dict) -> str:
         """Key a result's hits are recorded and looked up under: the graph node id, else text."""
-        return candidate.get("_bkey") or candidate.get("_symbol") or candidate.get("text", "")[:80]
+        # No text fallback: memory/doc snippets are not symbols and must not enter symbol_weights.
+        return candidate.get("_bkey") or candidate.get("_symbol") or ""
 
     @staticmethod
     def _behaviour_score(

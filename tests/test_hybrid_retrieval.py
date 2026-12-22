@@ -867,3 +867,31 @@ def test_semantic_search_code_hits_are_recorded_under_the_scorer_key(tmp_path, m
     counts = bt.get_all_scores_with_recency()
     assert counts["a.py::hot"]["hit_count"] == 10
     assert "hot" not in counts
+
+
+def test_memory_candidates_are_not_recorded_as_symbols():
+    from intelligence.retrieval.hybrid import HybridRetriever
+    memory = {"text": "remember to use blueprints", "importance": 0.8, "source": "memory"}
+    code = {"text": "FUNCTION hot in a.py:1", "source": "ast", "_symbol": "a.py::hot", "_bkey": "a.py::hot"}
+    assert HybridRetriever._behaviour_key(memory) == ""
+    assert HybridRetriever._behaviour_key(code) == "a.py::hot"
+
+
+def test_legacy_label_counts_do_not_weaken_the_code_boost():
+    from datetime import datetime, timezone
+    from intelligence.retrieval.hybrid import DEFAULT_WEIGHTS, HybridRetriever
+    now = datetime.now(timezone.utc).isoformat()
+    cand = {"text": "FUNCTION hot in a.py:1", "importance": 0.5, "source": "ast",
+            "vector_score": 0.8, "_symbol": "a.py::hot", "_bkey": "a.py::hot"}
+    r = object.__new__(HybridRetriever)
+    r.weights = dict(DEFAULT_WEIGHTS)
+    r.decay_half_life_days = 30.0
+    r._graph_score = lambda _c, _e: 0.0
+
+    def score(counts):
+        return r._score_candidates([dict(cand)], [], counts)[0]["behaviour_score"]
+
+    clean = {"a.py::hot": {"hit_count": 5.0, "last_hit": now}}
+    polluted = {**clean, "ast": {"hit_count": 500.0, "last_hit": now},
+                "memory": {"hit_count": 500.0, "last_hit": now}}
+    assert score(clean) == score(polluted) > 0
