@@ -760,7 +760,28 @@ skill.md §F Gate 1/Gate 2 review model. Fires only on an actual recorded contra
 structured invariant match (a small, machine-checkable registry mirroring CLAUDE.md's "Key
 rules"), or a decision match — the latter gated behind a reversal/replacement cue
 ("instead of", "replace", "stop using", ...) in the instruction itself, so an ordinary request
-never even triggers the decision search.
+never even triggers the decision search. A second narrow path covers decisions phrased as a
+prohibition ("never use global state", "don't add ...", "avoid ..."): when the instruction opens
+by proposing an action ("add a module-level cache") and that action matches the forbidden phrase,
+by shared content words or by a shared entry in the curated `_CONCEPTS` table in
+`intelligence/precedent_check.py`, the decision is reported too. Decisions that aren't
+prohibitions never take part in that path, and a decision found by both paths is reported once.
+
+Each decision conflict carries `matched_by` (`"reversal"` or `"prohibition"`) and the recorded
+`rationale` (empty string if none was given), and its `citation` reads
+`record_decision id=<id>: <summary> — because: <rationale>`:
+
+```json
+{
+  "type": "decision",
+  "episode_id": "e_0",
+  "matched_by": "prohibition",
+  "citation": "record_decision id=e_0: never use global state — because: global state broke test isolation",
+  "rationale": "global state broke test isolation",
+  "description": "This instruction proposes something a previously recorded decision rules out — confirm this is an intentional supersession, not an accidental contradiction.",
+  "suggested_alternative": "If this is intentional, record the new decision (and consider supersede_learning on the old one) so the precedent stays current; if not, the original decision's rationale may still apply."
+}
+```
 
 **Input:**
 ```json

@@ -116,6 +116,91 @@ class TestDecisionChecks:
         assert result["conflicts"] == []
 
 
+class TestProhibitiveDecisions:
+    """#556: a decision phrased as a prohibition is found when an instruction proposes the
+    forbidden thing in other words, and its rationale comes back with it."""
+
+    @staticmethod
+    def _record_global_state_decision():
+        from data.memory.episodic_memory import log_event
+
+        log_event(
+            "decision: never use global state",
+            metadata={"type": "decision", "summary": "never use global state",
+                      "rationale": "global state broke test isolation"},
+        )
+
+    def _decision_conflicts(self, instruction):
+        from intelligence.precedent_check import check_precedent
+
+        return [c for c in check_precedent(instruction)["conflicts"] if c["type"] == "decision"]
+
+    def test_paraphrased_contradictions_are_found_with_rationale(self):
+        self._record_global_state_decision()
+        for instruction in ("add a module-level cache",
+                            "store request data in a global variable",
+                            "let's use a singleton for the config"):
+            conflicts = self._decision_conflicts(instruction)
+            assert len(conflicts) == 1, instruction
+            conflict = conflicts[0]
+            assert conflict["matched_by"] == "prohibition"
+            assert conflict["rationale"] == "global state broke test isolation"
+            assert "never use global state" in conflict["citation"]
+            assert "because: global state broke test isolation" in conflict["citation"]
+
+    def test_shared_words_match_without_a_concept_entry(self):
+        from data.memory.episodic_memory import log_event
+
+        log_event(
+            "decision: never use pickle",
+            metadata={"type": "decision", "summary": "never use pickle",
+                      "rationale": "pickle loads run arbitrary code"},
+        )
+        conflicts = self._decision_conflicts("use pickle to cache the parsed index")
+        assert [c["matched_by"] for c in conflicts] == ["prohibition"]
+
+    def test_agreeing_questions_and_routine_requests_are_not_flagged(self):
+        self._record_global_state_decision()
+        for instruction in ("don't add global state to the router",
+                            "how does the router handle global state?",
+                            "add a docstring to retrieve_memory",
+                            "use BM25 for this search",
+                            "add a test for the cache",
+                            "add a global keyboard shortcut to the console",
+                            "make the index rebuild faster"):
+            assert self._decision_conflicts(instruction) == [], instruction
+
+    def test_non_prohibitive_decisions_never_match_on_this_path(self):
+        from data.memory.episodic_memory import log_event
+
+        log_event(
+            "decision: use a module-level registry for adapters",
+            metadata={"type": "decision", "summary": "use a module-level registry for adapters",
+                      "rationale": "one registry per process"},
+        )
+        assert self._decision_conflicts("add a module-level cache for adapters") == []
+
+    def test_reversal_match_also_carries_rationale(self):
+        from data.memory.episodic_memory import log_event
+
+        log_event(
+            "decision: use FAISS for vector search",
+            metadata={"type": "decision", "summary": "use FAISS for vector search",
+                      "rationale": "runs locally with no service"},
+        )
+        conflicts = self._decision_conflicts("replace FAISS with Pinecone for vector search")
+        assert len(conflicts) == 1
+        assert conflicts[0]["matched_by"] == "reversal"
+        assert conflicts[0]["rationale"] == "runs locally with no service"
+        assert "because: runs locally with no service" in conflicts[0]["citation"]
+
+    def test_a_decision_found_by_both_paths_is_reported_once(self):
+        self._record_global_state_decision()
+        conflicts = self._decision_conflicts("use global state instead of passing the config")
+        assert len(conflicts) == 1
+        assert conflicts[0]["matched_by"] == "reversal"
+
+
 class TestAdvisoryOnly:
     def test_result_is_always_advisory_true(self):
         """AC3: the mechanism's output is advisory (a structured finding), not a hard stop."""
