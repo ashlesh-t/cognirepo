@@ -912,9 +912,11 @@ def supersede_learning(
 
 
 @mcp.tool()
-def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) -> list:
+def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None,
+                    include_archived: bool = False) -> list:
     """
     Top-k memories most similar to the query. include_org also queries sibling repos.
+    include_archived adds keyword hits from `prune --archive`.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)
@@ -926,6 +928,10 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.extend(org_results)
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
+
+        if include_archived:
+            from data.memory.memory_archive import search_archived_memories  # pylint: disable=import-outside-toplevel
+            results = results + search_archived_memories(query, top_k)
 
         if not results:
             try:
