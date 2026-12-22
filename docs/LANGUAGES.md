@@ -70,8 +70,12 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
   classes' constructors apart. So `who_calls("Wire")` answers `Order.constructor`. Auto-properties (`{ get; set; }`) are not
   symbols; calls in property/field initialisers (`= Make();`), constructor initialisers
   (`: base(x)` itself), event `add`/`remove` accessors and indexers (`this[…]`) are not attributed.
-  Java constructors are still not indexed. Null-conditional calls (`a?.Foo()`) are recorded.
+  Null-conditional calls (`a?.Foo()`) are recorded.
   MSBuild output (`obj/`, `bin/`) and `.vs/` are skipped during indexing.
+
+- **Java** — constructors (including record compact constructors) are FUNCTION symbols named
+  `Type.constructor` (for example, `Service.constructor` or `Range.constructor`), so calls made in
+  them are attributed in `who_calls` without colliding with the `CLASS` node `file::Type`.
 
 - **Swift** — an `extension Foo { … }` is indexed as a CLASS symbol named `Foo` at the extension
   site (its methods need a parent in the graph), so `lookup_symbol("Foo")` returns the type and
