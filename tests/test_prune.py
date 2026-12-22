@@ -252,9 +252,9 @@ class TestAggressiveRunsOnce:
         keep, aggressive_drop, _ = prune_memory._score_entries(
             entries, prune_memory.AGGRESSIVE_THRESHOLD
         )
-        assert [i for i, _ in default_drop] == [0]
-        assert [i for i, _ in aggressive_drop] == [0, 1]
-        assert [i for i, _ in keep] == [2]
+        assert default_drop == [0]
+        assert aggressive_drop == [0, 1]
+        assert keep == [2]
 
     def test_one_prune_at_the_chosen_threshold(self, isolated_cognirepo, monkeypatch):
         from interface.cli import main as cli
