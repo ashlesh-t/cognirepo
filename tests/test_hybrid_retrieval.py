@@ -755,3 +755,144 @@ class TestLoadWeightsValidation:
         assert "retrieval_weights" in msg
         assert "vector" in msg
         assert "too large" in msg
+
+def _behaviour_tracker(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from data.graph import behaviour_tracker
+    monkeypatch.setattr(behaviour_tracker, "_behaviour_file", lambda: str(tmp_path / "behaviour.json"))
+    return behaviour_tracker.BehaviourTracker(graph=MagicMock())
+
+
+def test_recorded_hits_make_symbol_outrank_unhit(tmp_path, monkeypatch):
+    from intelligence.retrieval.hybrid import DEFAULT_WEIGHTS, HybridRetriever
+    bt = _behaviour_tracker(tmp_path, monkeypatch)
+    hit = {"text": "FUNCTION hot in a.py:1", "importance": 0.5, "source": "ast",
+           "vector_score": 0.8, "_symbol": "FUNCTION::a.py::hot"}
+    cold = {"text": "FUNCTION cold in b.py:1", "importance": 0.5, "source": "ast",
+            "vector_score": 0.8, "_symbol": "FUNCTION::b.py::cold"}
+    for i in range(10):
+        bt.record_query(f"q{i}", "hot", [HybridRetriever._behaviour_key(hit)])
+        bt.record_feedback(f"q{i}", useful=True)
+
+    retriever = object.__new__(HybridRetriever)
+    retriever.weights = dict(DEFAULT_WEIGHTS)
+    retriever.decay_half_life_days = 30.0
+    retriever._graph_score = lambda _c, _e: 0.0
+    scored = {r["_symbol"]: r for r in
+              retriever._score_candidates([hit, cold], [], bt.get_all_scores_with_recency())}
+    assert scored[hit["_symbol"]]["behaviour_score"] > 0
+    assert scored[cold["_symbol"]]["behaviour_score"] == 0
+    assert scored[hit["_symbol"]]["final_score"] > scored[cold["_symbol"]]["final_score"]
+
+
+def test_behaviour_score_decays_with_30_day_half_life():
+    from datetime import datetime, timedelta, timezone
+    import pytest
+    from intelligence.retrieval.hybrid import HybridRetriever
+
+    def score_at(age_days):
+        last = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
+        counts = {"K": {"hit_count": 10.0, "last_hit": last}}
+        return HybridRetriever._behaviour_score({"_symbol": "K"}, counts, 10.0, 30.0)
+
+    assert score_at(0) == pytest.approx(1.0, abs=0.01)
+    assert score_at(30) == pytest.approx(0.5, abs=0.01)
+    assert score_at(60) == pytest.approx(0.25, abs=0.01)
+
+
+def test_retrieve_records_node_ids_and_does_not_leak_symbol(tmp_path, monkeypatch):
+    from intelligence.retrieval.hybrid import HybridRetriever
+
+    node_id = "FUNCTION::a.py::hot"
+    cand = {"text": "FUNCTION hot in a.py:1", "importance": 0.5, "source": "ast",
+            "vector_score": 0.8, "_id": "a.py::hot", "_symbol": node_id}
+    r = HybridRetriever()
+    r.behaviour = _behaviour_tracker(tmp_path, monkeypatch)
+    monkeypatch.setattr(r, "_ast_retrieve", lambda _entities: [dict(cand)])
+
+    results = r.retrieve("hot function", top_k=5)
+
+    assert all("_symbol" not in x for x in results)
+    recorded = [q["retrieved_symbols"] for q in r.behaviour.data["query_history"].values()]
+    assert recorded, "retrieve() did not record the query"
+    assert node_id in recorded[-1]
+    assert "ast" not in recorded[-1]
+
+
+def test_unhit_candidate_near_threshold_keeps_its_score_in_mixed_batch(tmp_path, monkeypatch):
+    from intelligence.retrieval.hybrid import DEFAULT_WEIGHTS, HybridRetriever
+    bt = _behaviour_tracker(tmp_path, monkeypatch)
+    hit = {"text": "FUNCTION hot in a.py:1", "importance": 0.6, "source": "ast",
+           "vector_score": 0.25, "_symbol": "FUNCTION::a.py::hot"}
+    unhit = {"text": "FUNCTION cold in b.py:1", "importance": 0.6, "source": "ast",
+             "vector_score": 0.25, "_symbol": "FUNCTION::b.py::cold"}
+    for i in range(10):
+        bt.record_query(f"q{i}", "hot", [HybridRetriever._behaviour_key(hit)])
+        bt.record_feedback(f"q{i}", useful=True)
+
+    r = object.__new__(HybridRetriever)
+    r.weights = dict(DEFAULT_WEIGHTS)
+    r.decay_half_life_days = 30.0
+    r._graph_score = lambda _c, _e: 0.0
+    scored = {x["_symbol"]: x for x in
+              r._score_candidates([hit, unhit], [], bt.get_all_scores_with_recency())}
+    # 0.7 * 0.25 + 0.3 * 0.6 = 0.355: exactly the old cold-path score, above the 0.20 gate
+    assert scored[unhit["_symbol"]]["final_score"] == 0.355
+    assert scored[hit["_symbol"]]["final_score"] > scored[unhit["_symbol"]]["final_score"]
+
+
+def test_behaviour_key_is_file_qualified_for_every_symbol_type():
+    from data.graph.graph_utils import behaviour_key
+    assert behaviour_key("TIMEOUT", "a.py") == "a.py::TIMEOUT"
+    assert behaviour_key("TIMEOUT", "a.py") != behaviour_key("TIMEOUT", "b.py")
+    assert behaviour_key("hot", "") == "hot"
+
+
+def test_semantic_search_code_hits_are_recorded_under_the_scorer_key(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from data.graph import behaviour_tracker
+    from core.vector_db import local_vector_db
+    from interface.server import mcp_server
+
+    bt = _behaviour_tracker(tmp_path, monkeypatch)
+    monkeypatch.setattr(mcp_server, "_behaviour_enabled", lambda: True)
+    monkeypatch.setattr(mcp_server, "_get_graph", lambda: MagicMock())
+    monkeypatch.setattr(behaviour_tracker, "BehaviourTracker", lambda *a, **k: bt)
+    monkeypatch.setattr(local_vector_db, "LocalVectorDB", lambda *a, **k: None)
+
+    hits = [{"name": "hot", "type": "FUNCTION", "file": "a.py", "line": 1, "score": 0.9}]
+    for _ in range(10):
+        mcp_server._behaviour_record_query("find hot", hits)
+
+    counts = bt.get_all_scores_with_recency()
+    assert counts["a.py::hot"]["hit_count"] == 10
+    assert "hot" not in counts
+
+
+def test_memory_candidates_are_not_recorded_as_symbols():
+    from intelligence.retrieval.hybrid import HybridRetriever
+    memory = {"text": "remember to use blueprints", "importance": 0.8, "source": "memory"}
+    code = {"text": "FUNCTION hot in a.py:1", "source": "ast", "_symbol": "a.py::hot", "_bkey": "a.py::hot"}
+    assert HybridRetriever._behaviour_key(memory) == ""
+    assert HybridRetriever._behaviour_key(code) == "a.py::hot"
+
+
+def test_legacy_label_counts_do_not_weaken_the_code_boost():
+    from datetime import datetime, timezone
+    from intelligence.retrieval.hybrid import DEFAULT_WEIGHTS, HybridRetriever
+    now = datetime.now(timezone.utc).isoformat()
+    cand = {"text": "FUNCTION hot in a.py:1", "importance": 0.5, "source": "ast",
+            "vector_score": 0.8, "_symbol": "a.py::hot", "_bkey": "a.py::hot"}
+    r = object.__new__(HybridRetriever)
+    r.weights = dict(DEFAULT_WEIGHTS)
+    r.decay_half_life_days = 30.0
+    r._graph_score = lambda _c, _e: 0.0
+
+    def score(counts):
+        return r._score_candidates([dict(cand)], [], counts)[0]["behaviour_score"]
+
+    clean = {"a.py::hot": {"hit_count": 5.0, "last_hit": now}}
+    polluted = {**clean, **{label: {"hit_count": 500.0, "last_hit": now}
+                            for label in ("ast", "memory", "init_doc", "auto_discovery",
+                                          "interaction_style", "custom_label")}}
+    assert score(clean) == score(polluted) > 0
