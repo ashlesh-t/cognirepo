@@ -892,6 +892,7 @@ def test_legacy_label_counts_do_not_weaken_the_code_boost():
         return r._score_candidates([dict(cand)], [], counts)[0]["behaviour_score"]
 
     clean = {"a.py::hot": {"hit_count": 5.0, "last_hit": now}}
-    polluted = {**clean, "ast": {"hit_count": 500.0, "last_hit": now},
-                "memory": {"hit_count": 500.0, "last_hit": now}}
+    polluted = {**clean, **{label: {"hit_count": 500.0, "last_hit": now}
+                            for label in ("ast", "memory", "init_doc", "auto_discovery",
+                                          "interaction_style", "custom_label")}}
     assert score(clean) == score(polluted) > 0
