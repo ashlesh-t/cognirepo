@@ -53,11 +53,11 @@ jobs:
           pip install --upgrade pip "setuptools>=84.1.0" --quiet
           pip install . --quiet
           # Pillow (a fastembed dependency CogniRepo never uses for images) has HIGH/CRITICAL CVEs fixed
-          # only in 13.0.0, but every fastembed release declares pillow<13, so `pip install .` can
-          # never resolve to the fix. Force it, as with setuptools above: fastembed 0.8.0 imports and
-          # embeds text under pillow 13 (checked 2026-10-21; its PIL use is Image.open/fromarray/new/
-          # Resampling only), and ci.yml runs the test suite this way too. Drop this once fastembed
-          # lifts the cap.
+          # only in 13.0.0, and fastembed releases before 0.10.0 declare pillow<13, so an install that
+          # keeps one of them cannot resolve to the fix. Force it, as with setuptools above: fastembed
+          # 0.8.0 imports and embeds text under pillow 13 (checked 2026-10-21; its PIL use is
+          # Image.open/fromarray/new/Resampling only), and ci.yml runs the test suite this way too.
+          # Drop this once pyproject.toml requires fastembed>=0.10.0.
           pip install --no-deps "pillow>=13.0.0" --quiet
           # Ignore CVE-2026-4539 (Pygments ReDoS in AdlLexer): no fix version available as of 2026-03-28,
           # and CogniRepo does not process untrusted code snippets with that lexer.
@@ -74,10 +74,14 @@ jobs:
           # not run. 3.13.0 — the newest release as of 2026-12-11 — is itself the last affected
           # version, so there is no fix to upgrade to. Remove these ignores when orjson publishes a
           # patched release, and drop them immediately if CogniRepo ever adds a chroma HTTP mode.
+          # Ignore CVE-2026-137940 (pillow, GHSA-rr9w-vmjp-9cg9, moderate): PIL.ImageMath divide/modulo
+          # can crash on INT32_MIN / -1. Neither CogniRepo nor fastembed imports ImageMath. No fix
+          # release exists (13.0.0, the newest, is affected). Remove once Pillow publishes one.
           pip-audit --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
             --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 \
             --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
-            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406 \
+            --ignore-vuln CVE-2026-137940
 
       - name: Run pip-audit (requirements.txt pins)
         run: |
@@ -95,12 +99,14 @@ jobs:
           # --disable-pip --no-deps: requirements.txt is a complete pinned set, and it deliberately
           # pins pillow 13 past fastembed's pillow<13 cap (see above), which pip's resolver rejects
           # (ResolutionImpossible). Audit the pins as written instead of resolving them.
-          # Also ignore the four orjson PYSEC advisories — see the pyproject step above for why.
+          # Also ignore the four orjson PYSEC advisories and the pillow CVE-2026-137940 — see the
+          # pyproject step above for why.
           pip-audit --disable-pip --no-deps -r requirements.txt \
             --ignore-vuln CVE-2026-4539 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2026-45829 \
             --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 \
             --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
-            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406 \
+            --ignore-vuln CVE-2026-137940
 
   # ── 3. Trivy — filesystem scan ────────────────────────────────────────────
   trivy:
