@@ -202,17 +202,15 @@ def test_a_key_that_does_not_open_the_file_says_so(isolated_cognirepo, use_keyri
     assert "Install keyring" not in msg
 
 
-def test_an_encrypted_file_with_encryption_switched_off_says_to_switch_it_on(isolated_cognirepo, use_keyring):
-    """The fallout of #280: storage.encrypt flipped to false while the files stayed encrypted."""
+def test_encrypted_files_stay_readable_after_encryption_is_switched_off(isolated_cognirepo, use_keyring):
+    """SECURITY.md: switching the flag never strands data (COG-98)."""
     _encrypted_graph(_Memory())
     _config(False)
 
     graph, warned = _load_quietly()
-    msg = _save_error(graph)
 
-    assert "storage.encrypt" in msg and "true" in msg
-    assert "Install keyring" not in msg and "pipx inject" not in msg
-    assert any("storage.encrypt" in w for w in warned)
+    assert graph.G.number_of_nodes() > 0
+    assert not any("encrypted" in w for w in warned)
 
 
 def test_missing_packages_still_get_the_install_hint(isolated_cognirepo, use_keyring, monkeypatch):

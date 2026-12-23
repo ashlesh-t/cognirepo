@@ -360,6 +360,9 @@ class KnowledgeGraph:
                 # the _CTX_DIR fix). Fall through and try plaintext —
                 # it will be encrypted on the next save().
                 decrypt_error = exc
+        if not encrypt and looks_encrypted(raw):   # ciphertext is read even after storage.encrypt was turned off (COG-98)
+            from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
+            raw = decode_store(raw, path)
         if looks_encrypted(raw):
             # Still ciphertext: decryption is unavailable (no keyring in
             # this interpreter) or the key is wrong. The file is intact.

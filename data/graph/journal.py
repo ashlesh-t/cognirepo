@@ -29,7 +29,9 @@ import struct
 import threading
 import time
 import zlib
-from typing import Any, Iterator
+from typing import Callable, Any, Iterator
+
+from core.config.safe_read import looks_encrypted
 
 _HEADER = struct.Struct(">IIQ")
 _SEQ = struct.Struct(">Q")
@@ -208,6 +210,9 @@ def truncate_to(path: str, length: int) -> None:
 
 def _decode(payload: bytes, key: bytes | None) -> tuple[int, list[Op]]:
     data = payload
+    if key is None and looks_encrypted(payload):   # ciphertext is read even after storage.encrypt was turned off (COG-98)
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
+        data = decode_store(payload, "graph.journal")
     if key is not None:
         from core.security.encryption import decrypt_bytes  # pylint: disable=import-outside-toplevel
         try:
@@ -249,3 +254,12 @@ def _frames(
             end = offset + _HEADER.size + length
             yield (payload if keep_payload else b""), seq, offset, end
             offset = end
+
+
+def recode(path: str, transform: Callable[[bytes], bytes]) -> bytes:
+    """The journal's bytes with every record's payload passed through ``transform`` (encrypt or decrypt)."""
+    out = []
+    for payload, seq, _start, _end in _frames(path):
+        new = transform(payload)
+        out.append(_HEADER.pack(len(new), _crc(seq, new), seq) + new)
+    return b"".join(out)

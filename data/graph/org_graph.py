@@ -35,6 +35,8 @@ from typing import Literal
 import networkx as nx
 from core.config.atomic import atomic_write
 from core.config.lock import StoreBusy
+from core.config.safe_read import looks_encrypted
+from core.security.store_crypto import decode_store
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,8 @@ class OrgGraph:
             if encrypt and project_id:
                 from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
                 raw = decrypt_bytes(raw, get_or_create_key(project_id))
+            elif looks_encrypted(raw):
+                raw = decode_store(raw, path)
             self.G = _upgrade_to_multidigraph(pickle.loads(raw))  # nosec B301
         except StoreBusy:
             # NOT "start fresh": an empty in-memory graph would answer every org query with
@@ -214,6 +218,8 @@ class OrgGraph:
                         if org_key is not None:
                             from core.security.encryption import decrypt_bytes  # pylint: disable=import-outside-toplevel
                             raw_disk = decrypt_bytes(raw_disk, org_key)
+                        elif looks_encrypted(raw_disk):
+                            raw_disk = decode_store(raw_disk, path)
                         disk_graph = _upgrade_to_multidigraph(
                             pickle.loads(raw_disk)  # nosec B301 — local file we wrote; optionally decrypted above
                         )

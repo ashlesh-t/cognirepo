@@ -1880,7 +1880,7 @@ def _cmd_status() -> None:
                     _cfg_path2 = get_path("config.json")
                     with open(_cfg_path2, encoding="utf-8") as _cfg2f:
                         _cfg2 = json.load(_cfg2f)
-                    if _cfg2.get("storage", {}).get("encrypt"):
+                    if _cfg2.get("storage", {}).get("encrypt") or _sm_raw.startswith(b"gAAAA"):
                         from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
                         _project_id = _cfg2.get("project_id", "")
                         _sm_raw = decrypt_bytes(_sm_raw, get_or_create_key(_project_id))
@@ -2491,7 +2491,7 @@ def _cmd_insights(since: str = "90d") -> None:
 
 
 def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
-    """Verified in-place (de)encryption of learnings + project memory. Exit 1 on any failure."""
+    """Verified in-place (de)encryption of every encrypted store. Exit 1 on any failure."""
     from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
     from core.security.migrate import migrate  # pylint: disable=import-outside-toplevel
     enabled = get_storage_config()[0]
@@ -5064,7 +5064,7 @@ def _main():
     # encrypt-stores — explicit, verified (de)encryption of the JSON stores (#186)
     p_encstores = sub.add_parser(
         "encrypt-stores",
-        help="Encrypt (or --decrypt) learnings and project memory now, verifying every file first",
+        help="Encrypt (or --decrypt) this repo's stores, learnings and project memory now, verifying every file first",
     )
     p_encstores.add_argument("--decrypt", action="store_true", default=False,
                              help="Write the stores back as plaintext (needs the key).")

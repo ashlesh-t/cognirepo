@@ -176,8 +176,9 @@ encryption does **not** cover (the default Chroma store, vector files, AST index
 cognirepo encrypt-stores [--decrypt] [--dry-run]
 ```
 
-Encrypts (or, with `--decrypt`, restores to plaintext) project learnings, global learnings and every org
-project-memory metadata file immediately, rather than on each store's next save. Each file is encrypted,
+Encrypts (or, with `--decrypt`, restores to plaintext) this repo's graph, graph journal, episodic log, semantic
+metadata and behaviour files, project and global learnings and every org project-memory file immediately,
+rather than on each store's next save. It refuses to run while an index run holds the graph journal. Each file is encrypted,
 decrypted again and compared before it replaces the original; a locked or unverifiable file is left
 untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
 Exit code 1 if any file failed or was skipped.

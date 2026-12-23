@@ -99,6 +99,9 @@ def _read_meta_file_once(path: str) -> list:
                 "semantic_metadata.json could not be decrypted — attempting "
                 "plaintext load (file may predate the encryption setting)."
             )
+    if not encrypt and looks_encrypted(raw):   # ciphertext is read even after storage.encrypt was turned off (COG-98)
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
+        raw = decode_store(raw, path)
     try:
         return json.loads(raw)
     except ValueError:
