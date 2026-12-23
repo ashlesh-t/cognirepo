@@ -26,7 +26,10 @@ Generated code (``*.pb.go``, ``*_pb2_grpc.py``, ``*Grpc.java``, ``genproto/``, .
 declares both the client constructor and the register function, so every service carrying a copy
 would otherwise look like a client and a server of everything in the ``.proto``. Registrations often
 live in files whose names are not route-like (``main.go``, ``email_server.py``), so every source file
-of these languages is read, behind a cheap substring check.
+of these languages is read, behind a cheap substring check. Test files are not servers (a test that
+starts the service in-process would make the repo look like it implements it), and the standard
+``grpc.health.v1.Health`` and ``ServerReflection`` services, which nearly every server registers, are
+ignored on both sides. Patterns run over the whole file, so a call wrapped over several lines is found.
 """
 from __future__ import annotations
 
@@ -47,6 +50,15 @@ _JS = (".js", ".ts", ".mjs", ".cjs")
 _JVM = (".java", ".kt")
 _CS = (".cs",)
 
+# Standard services almost every gRPC server registers and every health checker calls: linking on them
+# would connect every service to every other one.
+_IGNORED_SERVICES = frozenset({"Health", "ServerReflection"})
+
+# Test files register services in-process; they are not the service's implementation.
+_TEST_FILE = re.compile(
+    r"(?:_test\.go|^test_.*\.py|_test\.py|\.(?:test|spec)\.(?:js|ts|mjs|cjs)|Tests?\.(?:java|kt)|Tests?\.cs)$"
+)
+
 # Servers: (extensions, regex whose group 1 is the service name)
 _SERVER_PATTERNS = [
     (_GO, re.compile(r"\bRegister(\w+?)Server\s*\(")),
@@ -54,6 +66,8 @@ _SERVER_PATTERNS = [
     (_PY, re.compile(r"\bclass\s+\w+\s*\([^)]*?\b(\w+?)Servicer\s*\)")),
     (_JS, re.compile(r"\baddService\s*\(\s*(?:[\w]+\.)*(\w+)\.service\b")),
     (_JVM, re.compile(r"(?:\bextends|:)\s+(?:[\w.]+\.)?(\w+?)Grpc\.\w+ImplBase\b")),
+    # grpc-kotlin: ``class CartService : CartServiceGrpcKt.CartServiceCoroutineImplBase()``
+    (_JVM, re.compile(r":\s*(?:[\w.]+\.)?(\w+?)GrpcKt\.\w*CoroutineImplBase\b")),
     (_CS, re.compile(r":\s*(?:[\w.]+\.)?(\w+)\.\1Base\b")),
 ]
 
@@ -62,11 +76,18 @@ _CLIENT_PATTERNS = [
     (_GO, re.compile(r"\bNew(\w+?)Client\s*\(\s*\w")),
     (_PY, re.compile(r"\b(\w+?)Stub\s*\(\s*\w")),
     (_JVM, re.compile(r"\b(\w+?)Grpc\s*\.\s*new(?:Blocking|Future)?Stub\s*\(")),
+    # grpc-kotlin: ``CartServiceGrpcKt.CartServiceCoroutineStub(channel)``
+    (_JVM, re.compile(r"\b(\w+?)GrpcKt\s*\.\s*\w*CoroutineStub\s*\(")),
     (_CS, re.compile(r"\bnew\s+(?:[\w.]+\.)?(\w+)\.\1Client\s*\(")),
     (_JS, re.compile(r"\bnew\s+\w+(?:\.\w+)*\.(\w+Service)\s*\(\s*[\w.`'\"]")),
 ]
 _SERVER_MARKERS = ("Register", "Servicer", "addService", "ImplBase", "Base")
-_CLIENT_MARKERS = ("Client(", "Stub(", "Stub (", "Client (", "Grpc", "new ")
+_CLIENT_MARKERS = ("Client(", "Stub(", "Stub (", "Client (", "Client\n", "Stub\n", "Grpc", "new ")
+
+# Go files that only use the generated client often never mention grpc (the connection is made
+# elsewhere): ``pb.NewCartServiceClient(conn)`` counts when ``pb`` is imported from a protobuf package.
+_GO_IMPORT = re.compile(r'^\s*(?:import\s+)?(?:(\w+)\s+)?"([^"]+)"', re.MULTILINE)
+_GO_QUALIFIED_CLIENT = re.compile(r"\b(\w+)\.New\w+?Client\s*\(")
 
 
 _FN_DEFS = {
@@ -110,20 +131,49 @@ def _uses_grpc(source: str) -> bool:
     return "grpc" in source.lower()
 
 
-def _implementation(line: str, m: "re.Match[str]") -> str:
-    """The type that implements the service: the class declared on the line, or the impl argument.
+def _is_proto_package(path: str) -> bool:
+    """Whether a Go import path looks like generated protobuf code (``.../genproto``, ``.../cartpb``)."""
+    return any("proto" in seg or seg.endswith("pb") for seg in path.lower().split("/"))
+
+
+def _go_proto_aliases(source: str) -> set[str]:
+    """Names under which ``source`` imports protobuf packages."""
+    aliases = set()
+    for alias, path in _GO_IMPORT.findall(source):
+        if _is_proto_package(path):
+            aliases.add(alias or path.rstrip("/").rsplit("/", 1)[-1])
+    return aliases
+
+
+def _client_file(source: str, ext: str) -> bool:
+    if _uses_grpc(source):
+        return True
+    if ext not in _GO:
+        return False
+    aliases = _go_proto_aliases(source)
+    return any(m.group(1) in aliases for m in _GO_QUALIFIED_CLIENT.finditer(source))
+
+
+def is_test_file(rel_path: str) -> bool:
+    """True for unit/integration test files, which start services in-process."""
+    return bool(_TEST_FILE.search(os.path.basename(rel_path)))
+
+
+def _implementation(source: str, m: "re.Match[str]") -> str:
+    """The type that implements the service: the class declared with the match, or the impl argument.
 
     ``pb.RegisterCartServiceServer(srv, &cartService{})`` -> ``cartService``;
     ``add_CartServiceServicer_to_server(CartService(), server)`` -> ``CartService``;
     ``class CartService(demo_pb2_grpc.CartServiceServicer)`` -> ``CartService``.
     """
-    cls = re.search(r"\bclass\s+(\w+)", line[:m.start()] + line[m.start():m.end()])
+    line_start = source.rfind("\n", 0, m.start()) + 1
+    cls = re.search(r"\bclass\s+(\w+)", source[line_start:m.end()])
     if cls:
         return cls.group(1)
     if not m.group(0).rstrip().endswith("("):
         return ""
     from intelligence.indexer.endpoint_scanner import _go_split_args  # pylint: disable=import-outside-toplevel
-    args, _ = _go_split_args(line[m.end():])
+    args, _ = _go_split_args(source[m.end():m.end() + 2000])
     text = m.group(0)
     pick = 0 if text.startswith("add_") else 1  # Python: (impl, server); Go and Node: (server, impl)
     if len(args) <= pick:
@@ -136,62 +186,75 @@ def _ext(rel_path: str) -> str:
     return os.path.splitext(rel_path)[1]
 
 
+def _line_index(source: str, offset: int) -> int:
+    """0-based line of ``offset`` in ``source``."""
+    return source.count("\n", 0, offset)
+
+
+def _in_comment_or_import(lines: list[str], idx: int) -> bool:
+    return lines[idx].lstrip().startswith(("//", "#", "*", "import ", "from "))
+
+
 def scan_grpc_servers(source: str, rel_path: str) -> list[dict]:
-    """gRPC services implemented in one file, as endpoints."""
-    if is_generated(rel_path) or not _uses_grpc(source) or not any(m in source for m in _SERVER_MARKERS):
+    """gRPC services implemented in one file, as endpoints (test files and generated code excluded)."""
+    if (is_generated(rel_path) or is_test_file(rel_path) or not _uses_grpc(source)
+            or not any(m in source for m in _SERVER_MARKERS)):
         return []
     endpoints: list[dict] = []
     seen: set[str] = set()
     ext = _ext(rel_path)
     lines = source.splitlines()
-    for i, line in enumerate(lines):
-        for exts, pattern in _SERVER_PATTERNS:
-            if ext not in exts:
-                continue
-            for m in pattern.finditer(line):
-                service = m.group(1)
-                if not service or service in seen:
-                    continue
-                seen.add(service)
-                endpoints.append({
-                    "method": "GRPC",
-                    "path_pattern": service,
-                    "function": _implementation(line, m) or _enclosing_function(lines, i, ext),
-                    "file": rel_path,
-                    "line": i + 1,
-                    "framework": "grpc",
-                })
+    found = []
+    for exts, pattern in _SERVER_PATTERNS:
+        if ext in exts:
+            found.extend(pattern.finditer(source))
+    for m in sorted(found, key=lambda match: match.start()):
+        service = m.group(1)
+        i = _line_index(source, m.start())
+        if not service or service in seen or service in _IGNORED_SERVICES or _in_comment_or_import(lines, i):
+            continue
+        seen.add(service)
+        endpoints.append({
+            "method": "GRPC",
+            "path_pattern": service,
+            "function": _implementation(source, m) or _enclosing_function(lines, i, ext),
+            "file": rel_path,
+            "line": i + 1,
+            "framework": "grpc",
+        })
     return endpoints
 
 
 def scan_grpc_clients(source: str, rel_path: str) -> list[dict]:
     """gRPC stubs created in one file, as calls."""
-    if is_generated(rel_path) or not _uses_grpc(source) or not any(m in source for m in _CLIENT_MARKERS):
+    ext = _ext(rel_path)
+    if (is_generated(rel_path) or not any(m in source for m in _CLIENT_MARKERS)
+            or not _client_file(source, ext)):
         return []
     calls: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    ext = _ext(rel_path)
     lines = source.splitlines()
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith(("//", "#", "*", "import ", "from ")):
+    found = []
+    for exts, pattern in _CLIENT_PATTERNS:
+        if ext in exts:
+            found.extend(pattern.finditer(source))
+    for m in sorted(found, key=lambda match: match.start()):
+        service = m.group(1)
+        i = _line_index(source, m.start())
+        if not service or service in _IGNORED_SERVICES or _in_comment_or_import(lines, i):
             continue
-        for exts, pattern in _CLIENT_PATTERNS:
-            if ext not in exts:
-                continue
-            for m in pattern.finditer(line):
-                service = m.group(1)
-                caller = _enclosing_function(lines, i, ext)
-                if not service or (service, caller) in seen:
-                    continue
-                seen.add((service, caller))
-                calls.append({
-                    "caller_function": caller,
-                    "caller_file": rel_path,
-                    "caller_line": i + 1,
-                    "url_pattern": service,
-                    "method": "GRPC",
-                    "client_library": "grpc",
-                })
+        caller = _enclosing_function(lines, i, ext)
+        if (service, caller) in seen:
+            continue
+        seen.add((service, caller))
+        calls.append({
+            "caller_function": caller,
+            "caller_file": rel_path,
+            "caller_line": i + 1,
+            "url_pattern": service,
+            "method": "GRPC",
+            "client_library": "grpc",
+        })
     return calls
 
 
