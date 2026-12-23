@@ -88,6 +88,7 @@ class TestSemanticSearchCodeValidation:
         from interface.tools.semantic_search_code import MAX_TOP_K
         result = self._run(top_k=10000)
         assert len(result) <= MAX_TOP_K
+        assert "10000" in result[0]["note"]
 
 
 class TestSemanticSearchCode:

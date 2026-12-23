@@ -408,7 +408,7 @@ Return import/dependency graph for a specific module. `direction` is `"imports"`
 
 **Signature:** `semantic_search_code(query: str, top_k: int = 5, language: str | None = None, repo_path: str | None = None) → list[dict]`
 
-Semantic vector search over indexed code symbols only (no episodic memory mixed in). `language` filters results (`"python"`, `"typescript"`, `"go"`, ...). Use it for concepts and natural-language questions about what code does; for exact strings use `search_token` or grep. `repo_path` (optional, absolute) targets another repository. `top_k` must be between 1 and 50 (larger values are clamped to 50, smaller ones are an error), and a `language` that has no indexed files is an error that lists the indexed languages.
+Semantic vector search over indexed code symbols only (no episodic memory mixed in). `language` filters results (`"python"`, `"typescript"`, `"go"`, ...). Use it for concepts and natural-language questions about what code does; for exact strings use `search_token` or grep. `repo_path` (optional, absolute) targets another repository. `top_k` must be between 1 and 50 (larger values are clamped to 50 and the first result carries a `note` saying so, smaller ones are an error), and a `language` that has no indexed files is an error that lists the indexed languages.
 
 **Input:**
 ```json

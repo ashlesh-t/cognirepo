@@ -59,15 +59,18 @@ def _ignore_dotenv_in_git_repo() -> None:
         return
     gitignore_path = Path(".gitignore")
     try:
-        existing_text = gitignore_path.read_text(encoding="utf-8") if gitignore_path.exists() else ""
+        # bytes, not text mode: the file keeps its own line endings on every platform
+        existing = gitignore_path.read_bytes() if gitignore_path.exists() else b""
+        existing_text = existing.decode("utf-8")
     except UnicodeDecodeError:
         print("Could not read .gitignore (not utf-8), add .env to it yourself so keys dont get committed.")
         return
     already_ignored = {line.strip() for line in existing_text.splitlines()} & {".env", "/.env"}
     if already_ignored:
         return
-    separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
-    atomic_write(str(gitignore_path), f"{existing_text}{separator}.env\n")
+    newline = b"\r\n" if b"\r\n" in existing else b"\n"
+    separator = b"" if not existing or existing.endswith(b"\n") else newline
+    atomic_write(str(gitignore_path), existing + separator + b".env" + newline)
     print(".env added to .gitignore so real keys dont get committed.")
 
 

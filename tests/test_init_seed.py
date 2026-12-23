@@ -210,3 +210,11 @@ class TestDotenvGitignore:
         _seed_dotenv()
         assert (tmp_path / ".env").exists()
         assert (tmp_path / ".gitignore").read_bytes() == raw_bytes
+
+    def test_crlf_gitignore_keeps_its_line_endings(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").write_bytes(b"node_modules\r\nbuild")
+        _seed_dotenv()
+        assert (tmp_path / ".gitignore").read_bytes() == b"node_modules\r\nbuild\r\n.env\r\n"

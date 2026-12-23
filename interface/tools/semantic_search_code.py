@@ -87,7 +87,9 @@ def semantic_search_code(
     """
     if top_k < 1:
         raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}, got {top_k}.")
+    clamped_from = None
     if top_k > MAX_TOP_K:
+        clamped_from = top_k
         logger.warning("top_k=%d is above the cap, clamping to %d", top_k, MAX_TOP_K)
         top_k = MAX_TOP_K
 
@@ -174,7 +176,10 @@ def semantic_search_code(
 
     # sort by score descending (already approximately sorted by FAISS, but re-sort after filter)
     results.sort(key=lambda r: r["score"], reverse=True)
-    return results[:top_k]
+    results = results[:top_k]
+    if clamped_from is not None and results:
+        results[0]["note"] = f"top_k={clamped_from} is above the cap; only the best {MAX_TOP_K} are returned."
+    return results
 
 
 if __name__ == "__main__":
