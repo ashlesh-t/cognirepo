@@ -576,8 +576,8 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 
 Do NOT call this for repos not yet registered via `cognirepo init`.
 
-**Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
-**Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
+**Auto-detected edges:** `IMPORTS` — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically. `CALLS_API` — `cognirepo org rewire` (and indexing a child) matches outbound HTTP calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) to sibling routes, and gRPC stubs (Go `NewXClient`, Python `XStub`, Java `XGrpc.new*Stub`, C# `new X.XClient`, Node `new pkg.XService(...)`) to the sibling that implements service `X`, by service name; generated protoc code is skipped. See `docs/FEATURES.md`.
+**Manual edges:** `SHARES_SCHEMA` must be declared via this tool (there is no schema detection), and so must any `CALLS_API` edge the scanner's patterns miss.
 
 **Input:**
 ```json
@@ -1036,7 +1036,7 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
-**When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+**When:** List the endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework. gRPC services the repo implements are listed too, with `method: "GRPC"`, the `.proto` service name as `path_pattern` (for example `"CartService"`, not a URL path) and `framework: "grpc"`.
 
 Scanned frameworks: FastAPI, Flask and Django (Python); gin, chi, echo, gorilla/mux and `net/http` (Go); Express and Fastify (JS/TS); Spring `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping`/`@RequestMapping`, with a class-level `@RequestMapping` prefix (Java/Kotlin, framework `spring`, in files named like `*Controller`, `*Resource`, `*Api`); JAX-RS (Jersey, Quarkus, RESTEasy) `@GET`/`@POST`/`@PUT`/`@DELETE`/`@PATCH` with a class-level and method-level `@Path` (Java/Kotlin, framework `jaxrs`); ASP.NET Core minimal APIs `app.MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`/`Map`, with `MapGroup` prefixes assigned to a variable or chained (`app.MapGroup("/api").MapGet("/ping", ...)`) (C#, framework `aspnet`, in files such as `Program.cs`; a plain `x.Map(...)` whose first argument is not a string counts only on `app`, a built `WebApplication`, a group or a parameter typed `IEndpointRouteBuilder`/`RouteGroupBuilder`, so AutoMapper's `_mapper.Map(dto, user)` is not a route); and attribute-routed ASP.NET Core controllers, `[Route("api/[controller]")]` on the class with `[HttpGet]`/`[HttpPost("{id}")]`/... (and a method `[Route]`) on the actions (C#, framework `aspnet`, in `*Controller.cs`). Every class-level `[Route]` gives its own set of routes, an action with only `[Route]` is listed as `ANY`, `[action]` drops the `Async` suffix as ASP.NET Core does, and a nested class inside a controller keeps the controller's route. A route whose handler name cannot be read is kept with function `unknown`. Only route-like file names are scanned.
 

@@ -357,7 +357,7 @@ a test file don't collide on this line).
 | CogniRepo Cloud sync | 🔲 | All storage is strictly local |
 | Fine-tuned embeddings | 🔲 | Uses `all-MiniLM-L6-v2` (general purpose); no project-specific fine-tuning |
 | Plugin system | 🔲 | No plugin API; extend by forking |
-| Automatic CALLS_API edge detection | ⚠️ | Auto-detected by `intelligence/indexer/http_call_scanner.py`, which scans outbound HTTP client calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) and matches URLs against registered sibling-service endpoints. Run `cognirepo org rewire` after indexing each child to build the edges; `cognirepo doctor` warns if children are registered but no CALLS_API edges exist yet. Manual declaration via `link_repos()` / `cognirepo org link-repos` still works as a fallback for calls the scanner's patterns miss. |
+| Automatic CALLS_API edge detection | ⚠️ | Auto-detected by `intelligence/indexer/http_call_scanner.py`, which scans outbound HTTP client calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) and matches URLs against registered sibling-service endpoints, and gRPC stubs (`intelligence/indexer/grpc_scanner.py`: Go `pb.NewCartServiceClient`, Python `CartServiceStub`, Java `CartServiceGrpc.newBlockingStub`, C# `new CartService.CartServiceClient`, Node `new proto.CartService(...)`), matched by `.proto` service name to the sibling that implements it (Go `RegisterCartServiceServer`, Python `add_CartServiceServicer_to_server` or a `CartServiceServicer` subclass, Node `addService(x.CartService.service, ...)`, Java `CartServiceGrpc.CartServiceImplBase`, C# `CartService.CartServiceBase`); protoc output (`*.pb.go`, `*_pb2_grpc.py`, `*Grpc.java`, `genproto/`) is skipped, test files never count as servers, and the standard `Health` / `ServerReflection` services are ignored. gRPC services show up in `endpoints.json` with `method: "GRPC"` and the service name as `path_pattern`. Run `cognirepo org rewire` after indexing each child to build the edges; `cognirepo doctor` warns if children are registered but no CALLS_API edges exist yet. Manual declaration via `link_repos()` / `cognirepo org link-repos` still works as a fallback for calls the scanner's patterns miss. |
 | Automatic SHARES_SCHEMA detection | 🔲 | Not implemented — must be declared manually via `link_repos()` MCP tool or `cognirepo org link-repos`. |
 
 ---
@@ -384,7 +384,7 @@ cognirepo org link-repos /path/to/api /path/to/auth --type SHARES_SCHEMA
 | Edge Type | Auto-detected? | How |
 |-----------|---------------|-----|
 | `IMPORTS` | ✅ Yes | Scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt |
-| `CALLS_API` | ⚠️ Partial | `http_call_scanner.py` matches outbound HTTP calls to sibling endpoints via `cognirepo org rewire`; `link_repos()` remains a manual fallback for calls it misses |
+| `CALLS_API` | ⚠️ Partial | `http_call_scanner.py` matches outbound HTTP calls and gRPC stubs to sibling endpoints and gRPC services via `cognirepo org rewire`; `link_repos()` remains a manual fallback for calls it misses |
 | `SHARES_SCHEMA` | ❌ No | Must call `link_repos()` manually |
 | `CHILD_OF` | ✅ Yes | Set via `cognirepo init --parent-repo` |
 | `DISCOVERED` | ✅ Yes | Added by AI agents dynamically via `link_repos()` |

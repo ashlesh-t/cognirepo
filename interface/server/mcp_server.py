@@ -1808,7 +1808,7 @@ def find_symbol_path(
 
 @mcp.tool()
 def get_service_endpoints(repo_path: str = "") -> dict:
-    """Return a service's HTTP endpoint registry (endpoints.json)."""
+    """Return a service's HTTP and gRPC endpoints."""
     from intelligence.indexer.endpoint_scanner import load_endpoint_registry  # pylint: disable=import-outside-toplevel
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
 
