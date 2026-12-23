@@ -4181,8 +4181,9 @@ def _cmd_update_directives() -> int:
     """Regenerate all agent directive files from the current STD_PROMPTS templates.
 
     Detects which agents are present in the project and re-runs setup_mcp for each,
-    overwriting CLAUDE.md, GEMINI.md, .cursor/rules/cognirepo.mdc, and
-    .github/copilot-instructions.md with the latest template content.
+    refreshing CLAUDE.md, COGNIREPO.md, .cursor/rules/cognirepo.mdc, and
+    .github/copilot-instructions.md with the latest template content. The user's own text in the
+    Markdown files is kept.
     """
     import shutil  # pylint: disable=import-outside-toplevel
     from pathlib import Path  # pylint: disable=import-outside-toplevel

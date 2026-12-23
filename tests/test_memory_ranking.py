@@ -20,6 +20,6 @@ def test_memories_are_searched_on_their_own_too():
     doc = {"text": "a doc chunk", "source": "docs/a.md", "l2_distance": 1.2}
     memory = {"text": "Decision: use blueprints", "source": "memory", "l2_distance": 1.1}
     retriever.db.search_with_scores.side_effect = \
-        lambda vector, k, source=None: [memory] if source == "memory" else [doc]
+        lambda vector, k, source=None, user_memories=False: [memory] if user_memories else [doc]
     found = retriever._vector_retrieve(np.zeros(384, dtype="float32"), 30)
     assert [c["text"] for c in found] == ["a doc chunk", "Decision: use blueprints"]

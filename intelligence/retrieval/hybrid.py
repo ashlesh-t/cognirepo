@@ -38,6 +38,7 @@ from data.graph.graph_utils import behaviour_key, extract_entities_from_text, ma
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
+from core.vector_db.adapter import is_user_memory
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
@@ -389,8 +390,8 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         # The user's own memories are a few entries among thousands of indexed chunks, and an approximate
         # (HNSW) search can miss a new one even when it is the nearest. Ask for them on their own too (COG-53).
         seen = {r.get("text", "") for r in raw}
-        raw += [r for r in self.db.search_with_scores(query_vector, min(k, self.db.count()), source="memory")
-                if r.get("source") == "memory" and r.get("text", "") not in seen]
+        raw += [r for r in self.db.search_with_scores(query_vector, min(k, self.db.count()), user_memories=True)
+                if is_user_memory(r.get("source", "memory")) and r.get("text", "") not in seen]
         results = []
         for r in raw:
             # LocalVectorDB returns distance, ChromaAdapter returns distance but
@@ -550,7 +551,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
             b_score = self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days)
             importance = c.get("importance", 0.5)
             # What the user asked to have remembered outranks code and doc chunks of similar relevance (COG-53).
-            if c.get("source") == "memory" and v_score >= _MEMORY_RELEVANCE:
+            if is_user_memory(c.get("source", "")) and v_score >= _MEMORY_RELEVANCE:
                 importance = max(importance, _MEMORY_IMPORTANCE)
             # Cold-graph renormalization: when graph and behaviour are both zero
             # (fresh index, no behaviour history), blend vector similarity with

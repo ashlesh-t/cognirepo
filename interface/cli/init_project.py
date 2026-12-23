@@ -718,8 +718,7 @@ def _setup_copilot(project_name: str, project_path: str) -> None:
         content = _minimal_copilot_instructions(project_name, project_path)
 
     path = os.path.join(github_dir, "copilot-instructions.md")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+    _write_directives(path, content)
     print(f"  Wrote {path}")
 
 

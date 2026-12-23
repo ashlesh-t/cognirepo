@@ -556,11 +556,27 @@ def _section_hit_key(section: dict) -> str:
     return ""
 
 
-def _behaviour_record_query(query: str, result) -> None:
-    """Best-effort behaviour tracking for retrieval calls. Never raises."""
+def _targets_other_repo(repo_path: str | None) -> bool:
+    """True when *repo_path* reads a store other than this server's own."""
+    if repo_path is None:
+        return False
+    from core.config.paths import get_cognirepo_dir, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
+    real_target, matched_root = _resolve_allowed_repo_path(repo_path)
+    store_root = real_target if os.path.isdir(os.path.join(real_target, ".cognirepo")) else matched_root
+    return os.path.realpath(get_cognirepo_dir_for_repo(store_root)) != os.path.realpath(get_cognirepo_dir())
+
+
+def _behaviour_record_query(query: str, result, repo_path: str | None = None) -> None:
+    """Best-effort behaviour tracking for retrieval calls. Never raises.
+
+    Hits from another repository (*repo_path*) are not counted: their file::name keys would
+    enter this repo's hot symbols and boost an unrelated file of the same path.
+    """
     if not _behaviour_enabled():
         return
     try:
+        if _targets_other_repo(repo_path):
+            result = []
         import uuid as _uuid  # pylint: disable=import-outside-toplevel
         from data.graph.behaviour_tracker import BehaviourTracker  # pylint: disable=import-outside-toplevel
         from core.vector_db.local_vector_db import LocalVectorDB as _LVDB  # pylint: disable=import-outside-toplevel
@@ -1444,7 +1460,7 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     # an exact definition hit counts, under the key the ranking looks up (#577)
     bare = name.strip().rpartition(".")[2]
     _behaviour_record_query(name, [{"name": bare, "file": r["file"], "score": 1.0}
-                                   for r in result if r.get("repo") == "local"])
+                                   for r in result if r.get("repo") == "local"], repo_path)
     return result
 
 
@@ -1794,7 +1810,7 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
             "Static call graph returned few callers. Dynamic/interface dispatch call sites "
             "may still be missing — verify critical callers."
         )
-    _behaviour_record_query(function_name, final)
+    _behaviour_record_query(function_name, final, repo_path)
     return final
 
 
@@ -1928,7 +1944,7 @@ def episodic_search(
             save_query_context(query, tool="episodic_search", repo_root=repo_path)
         except Exception:  # pylint: disable=broad-except
             pass
-    _behaviour_record_query(query, result)
+    _behaviour_record_query(query, result, repo_path)
     return result
 
 
@@ -2052,7 +2068,7 @@ def semantic_search_code(
     with _repo_ctx(repo_path):
         result = _traced("semantic_search_code", _semantic_search_code, query=query, top_k=top_k, language=language)
         _auto_store_hook("semantic_search_code", result)
-    _behaviour_record_query(query, result)
+    _behaviour_record_query(query, result, repo_path)
     return result
 
 
@@ -2175,7 +2191,7 @@ def context_pack(
             repo_root=repo_root,
         )
         _auto_store_hook("context_pack", result)
-    _behaviour_record_query(query, result)
+    _behaviour_record_query(query, result, repo_path)
     return result
 
 

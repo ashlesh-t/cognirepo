@@ -639,7 +639,9 @@ Regenerate the agent directive files from the current templates.
 cognirepo update-directives
 ```
 
-Detects which agents are present in the project and rewrites `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/cognirepo.mdc` and `.github/copilot-instructions.md` with the latest template content (overwriting them).
+Detects which agents are present in the project and refreshes `.claude/CLAUDE.md`, `.gemini/COGNIREPO.md`, `.cursor/rules/cognirepo.mdc` and `.github/copilot-instructions.md` with the latest template content.
+
+In `CLAUDE.md`, `COGNIREPO.md` and `copilot-instructions.md` only the block between the `cognirepo:start` and `cognirepo:end` markers is rewritten; your own text is kept. A file CogniRepo generated before the markers existed is replaced and saved as `<name>.bak`. `.cursor/rules/cognirepo.mdc` belongs to CogniRepo and is overwritten.
 
 ---
 

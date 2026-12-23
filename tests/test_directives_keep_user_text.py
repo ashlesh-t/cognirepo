@@ -6,7 +6,7 @@
 # Licensed under MIT. See LICENSE file in repository root.
 
 """Regenerating agent directives keeps what the user wrote (COG-83)."""
-from interface.cli.init_project import _write_directives
+from interface.cli.init_project import _setup_copilot, _write_directives
 
 
 def test_user_file_keeps_its_text_and_only_our_block_changes(tmp_path):
@@ -26,3 +26,14 @@ def test_an_old_generated_file_is_replaced_and_backed_up(tmp_path):
     _write_directives(str(path), "# CogniRepo\nnew\n")
     assert "user line" not in path.read_text(encoding="utf-8")
     assert "user line" in (tmp_path / "CLAUDE.md.bak").read_text(encoding="utf-8")
+
+
+def test_copilot_instructions_keep_the_users_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / ".github" / "copilot-instructions.md"
+    path.parent.mkdir()
+    path.write_text("my own copilot rule\n", encoding="utf-8")
+    _setup_copilot("proj", str(tmp_path))
+    _setup_copilot("proj", str(tmp_path))
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("my own copilot rule") and text.count("cognirepo:start") == 1
