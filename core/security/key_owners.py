@@ -14,6 +14,10 @@ so :func:`note_key_use` (called by ``get_or_create_key``) records ``key id -> st
 ``<global dir>/key_owners.json`` (0600; ids and paths only, never key material).
 
 :func:`find_orphans` reports a key as orphaned only when *every* store recorded for it is gone.
+A missing path is not enough: an unplugged drive, an unmounted network share or an unreadable
+parent folder also hide a store that still holds data. :func:`store_state` calls a store gone only
+when the folder that should contain it can be read and it is not there; anything else is
+``unreachable``, which bulk ``--delete`` never touches (#579 review).
 A store that still exists keeps its key even if its ``config.json`` now names another
 ``project_id``: data written before that change can still need the old key. Shared keys (global
 learnings, org project memory) are never offered. A key whose id is the ``project_id`` of a repo
@@ -153,44 +157,107 @@ def _keyring():
     return _require_deps()[1]
 
 
+EXISTS, GONE, UNREACHABLE = "exists", "gone", "unreachable"
+
+
+def _readable_dir(path: str) -> list[str] | None:
+    """The entries of ``path``, or None when it is missing, not a folder or cannot be read."""
+    try:
+        return os.listdir(path)
+    except OSError:
+        return None
+
+
+def store_state(store: str) -> str:
+    """Whether a recorded store ``exists``, is certainly ``gone``, or is ``unreachable``.
+
+    ``gone`` needs positive evidence: the folder that contains the store (the project) can be read
+    and has no store in it, or the project itself is missing from a parent folder that can be read
+    and is not empty. An empty parent is what an unmounted drive's mount point looks like, and a
+    permission or I/O error says nothing, so both are ``unreachable``. A project moved within a
+    mounted disk still looks ``gone``; it has to be opened at its new path before pruning.
+    """
+    try:
+        os.lstat(store)
+        return EXISTS
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return UNREACHABLE
+    project = os.path.dirname(os.path.abspath(store))
+    if _readable_dir(project) is not None:
+        return GONE
+    try:
+        os.lstat(project)
+        return UNREACHABLE  # it exists but cannot be read
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return UNREACHABLE
+    parent_entries = _readable_dir(os.path.dirname(project))
+    return GONE if parent_entries else UNREACHABLE
+
+
 @dataclass
 class Orphan:
     key_id: str
     stores: list[str] = field(default_factory=list)
+    #: True when no store exists but at least one cannot be confirmed gone (unplugged drive,
+    #: unmounted share, unreadable folder). Never removed by bulk ``--delete``.
+    unreachable: bool = False
 
 
-def find_orphans() -> list[Orphan]:
-    """Recorded keys whose every store is gone and that still have a keychain entry."""
+def find_candidates() -> list[Orphan]:
+    """Recorded keys with a keychain entry and no existing store: gone ones and unreachable ones."""
     from core.security.encryption import SERVICE_NAME  # pylint: disable=import-outside-toplevel
     keyring = _keyring()
     live_ids = _registered_project_ids()
-    orphans: list[Orphan] = []
+    found: list[Orphan] = []
     for key_id, row in sorted(load().items()):
         stores = [s for s in row.get("stores", []) if isinstance(s, str)]
         if row.get("shared") or is_shared(key_id) or not stores or key_id in live_ids:
             continue
-        if any(os.path.exists(s) for s in stores):
+        states = [store_state(s) for s in stores]
+        if EXISTS in states:
             continue
         if keyring.get_password(SERVICE_NAME, key_id) is None:
             continue  # already removed by hand; nothing to do but drop the record
-        orphans.append(Orphan(key_id, stores))
-    return orphans
+        found.append(Orphan(key_id, stores, unreachable=UNREACHABLE in states))
+    return found
+
+
+def find_orphans() -> list[Orphan]:
+    """Recorded keys whose every store is certainly gone and that still have a keychain entry."""
+    return [o for o in find_candidates() if not o.unreachable]
 
 
 def refusal(key_id: str) -> str | None:
     """Why ``key_id`` must not be removed, or None when it may be (named explicitly with ``--id``).
 
     Shared keys, keys with a recorded store that still exists, and the ``project_id`` of a repo
-    in ``repos.json`` are always kept. An id with no record may be removed: the user named it.
+    in ``repos.json`` are always kept. An id with no record may be removed: the user named it, and
+    so may one whose store is only unreachable (the command warns first).
     """
     if is_shared(key_id):
         return "shared by every repo on this machine"
     if key_id in _registered_project_ids():
         return "the project_id of a repo in repos.json"
     row = load().get(key_id)
-    if row and (row.get("shared") or any(os.path.exists(s) for s in row.get("stores", []))):
+    if row and (row.get("shared") or any(store_state(s) == EXISTS for s in row.get("stores", []))):
         return "a store that uses it still exists"
     return None
+
+
+def unreachable_stores(key_id: str) -> list[str]:
+    """Recorded stores of ``key_id`` that cannot be confirmed gone (warned about before ``--id``)."""
+    row = load().get(key_id) or {}
+    return [s for s in row.get("stores", []) if isinstance(s, str) and store_state(s) == UNREACHABLE]
+
+
+def has_entry(key_id: str) -> bool:
+    """Whether the keychain holds ``key_id`` under the ``cognirepo`` service."""
+    from core.security.encryption import SERVICE_NAME  # pylint: disable=import-outside-toplevel
+    return _keyring().get_password(SERVICE_NAME, key_id) is not None
 
 
 def list_keyring_ids() -> list[str] | None:

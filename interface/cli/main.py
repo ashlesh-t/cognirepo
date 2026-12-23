@@ -2497,12 +2497,14 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
 def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[str] | None" = None) -> int:
     """List (and with --delete remove) keychain entries left by deleted projects (#560).
 
-    Dry run by default. A key is removed only when every store recorded for it is gone; ids
-    without a record are listed and removed only when named with --id. Exit 1 on a failure.
+    Dry run by default. A key is removed only when every store recorded for it is certainly gone;
+    a store that is only unreachable (unplugged drive, unmounted share, unreadable folder) keeps its
+    key out of a bulk delete, and ids without a record are removed only when named with --id.
+    Exit 1 on a refusal, an unknown id, an unanswerable prompt or a failure.
     """
     from core.security import key_owners  # pylint: disable=import-outside-toplevel
     try:
-        orphans = key_owners.find_orphans()
+        candidates = key_owners.find_candidates()
         unrecorded = key_owners.find_unrecorded()
     except ImportError as exc:
         print(str(exc))
@@ -2510,22 +2512,35 @@ def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[s
     except Exception as exc:  # pylint: disable=broad-except
         print(f"could not read the keychain: {exc}")
         return 1
+    orphans = [c for c in candidates if not c.unreachable]
+    unreachable = [c for c in candidates if c.unreachable]
 
+    warned: list[str] = []
     if ids:
         targets = []
+        problems = 0
         for key_id in dict.fromkeys(ids):
             reason = key_owners.refusal(key_id)
             if reason:
                 print(f"  kept       {key_id}  ({reason})")
+                problems += 1
+            elif not key_owners.has_entry(key_id):
+                print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
+                problems += 1
             else:
                 targets.append(key_id)
-        if len(targets) < len(set(ids)):
+                if key_owners.unreachable_stores(key_id):
+                    warned.append(key_id)
+        if problems:
             return 1
     else:
         targets = [o.key_id for o in orphans]
 
     for o in orphans:
         print(f"  orphaned   {o.key_id}  (store gone: {', '.join(o.stores)})")
+    for o in unreachable:
+        print(f"  unreachable {o.key_id}  (cannot confirm the store is gone: {', '.join(o.stores)}; "
+              "a drive or share may be unmounted. Kept by --delete; remove only with --id)")
     if unrecorded is None:
         print("  this keyring backend cannot list its entries, so keys made before owners were recorded "
               "are not shown; remove one by name with --id")
@@ -2533,17 +2548,24 @@ def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[s
         for key_id in unrecorded:
             print(f"  unknown    {key_id}  (no owner on record; remove only with --id if you are sure "
                   "its project is gone)")
-    if not orphans and not unrecorded:
+    if not candidates and not unrecorded:
         print("  no orphaned keys")
     if not targets:
         return 0
+    caution = (" Data encrypted with a removed key can never be read again. A project that was moved "
+               "must be opened at its new path first, or its key looks orphaned.")
+    if warned:
+        caution += (f" {len(warned)} of them belong to a store that may only be unreachable "
+                    "(a drive or share not mounted): mount it first if it still exists.")
     if not delete:
-        print(f"\n{len(targets)} key(s) can be removed. Run with --delete to remove them. Data encrypted "
-              "with a removed key can never be read again.")
+        print(f"\n{len(targets)} key(s) can be removed. Run with --delete to remove them.{caution}")
         return 0
     if not assume_yes:
-        answer = input(f"Remove {len(targets)} key(s) from the keychain? Data encrypted with them can never "
-                       "be read again. [y/N] ").strip().lower()
+        try:
+            answer = input(f"Remove {len(targets)} key(s) from the keychain?{caution} [y/N] ").strip().lower()
+        except EOFError:
+            print("\nnothing removed: no terminal to confirm; add --yes to remove without asking")
+            return 1
         if answer not in ("y", "yes"):
             print("nothing removed")
             return 0

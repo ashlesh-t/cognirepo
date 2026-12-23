@@ -76,7 +76,8 @@ def _use_store(tmp_path, name: str, project_id: str) -> str:
     return str(store)
 
 
-def _prune(*argv: str, answer: str = "") -> tuple[int, str]:
+def _prune(*argv: str, answer: "str | None" = "") -> tuple[int, str]:
+    """Run the command; ``answer=None`` makes the prompt hit end of input (no terminal)."""
     import builtins
     import contextlib
     import io
@@ -85,7 +86,11 @@ def _prune(*argv: str, answer: str = "") -> tuple[int, str]:
     out = io.StringIO()
     ids = [a.split("=", 1)[1] for a in argv if a.startswith("--id=")] or None
     real_input = builtins.input
-    builtins.input = lambda _prompt="": answer
+    def fake_input(_prompt=""):
+        if answer is None:
+            raise EOFError
+        return answer
+    builtins.input = fake_input
     try:
         with contextlib.redirect_stdout(out):
             code = _cmd_keys_prune(delete="--delete" in argv, assume_yes="--yes" in argv, ids=ids)
@@ -194,3 +199,81 @@ def test_backend_that_cannot_list_says_so():
         keyring.set_keyring(original)
     assert code == 0
     assert "cannot list its entries" in out
+
+
+# ── #579 review: an unreachable store is not a deleted one ─────────────────────────────────────
+
+
+def test_store_on_an_unmounted_drive_is_unreachable_and_kept(tmp_path, fake_keyring):
+    # /media/usb/app with the drive unplugged: the mount point folder is left empty
+    mount = tmp_path / "media" / "usb"
+    store = _use_store(mount, "app", "proj-usb")
+    shutil.rmtree(os.path.dirname(store))
+    assert os.listdir(mount) == []
+    assert key_owners.store_state(store) == key_owners.UNREACHABLE
+    assert key_owners.find_orphans() == []
+
+    code, out = _prune("--delete", "--yes")
+    assert code == 0
+    assert "unreachable proj-usb" in out and "removed" not in out
+    assert (SERVICE_NAME, "proj-usb") in fake_keyring.store
+
+
+def test_store_whose_parent_folder_is_missing_is_unreachable(tmp_path, fake_keyring):
+    store = _use_store(tmp_path / "share" / "team", "svc", "proj-share")
+    shutil.rmtree(tmp_path / "share")  # e.g. a network share that is not mounted
+    assert key_owners.store_state(store) == key_owners.UNREACHABLE
+    code, out = _prune("--delete", "--yes")
+    assert "unreachable proj-share" in out
+    assert (SERVICE_NAME, "proj-share") in fake_keyring.store
+
+
+def test_unreadable_folder_is_unreachable(tmp_path, fake_keyring, monkeypatch):
+    store = _use_store(tmp_path, "locked", "proj-locked")
+    shutil.rmtree(os.path.dirname(store))
+    real_listdir = os.listdir
+
+    def listdir(path="."):
+        if os.path.abspath(path) == str(tmp_path):
+            raise PermissionError(13, "Permission denied", path)
+        return real_listdir(path)
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert key_owners.store_state(store) == key_owners.UNREACHABLE
+    assert key_owners.find_orphans() == []
+
+
+def test_store_removed_from_a_readable_project_is_gone(tmp_path, fake_keyring):
+    store = _use_store(tmp_path, "kept-project", "proj-cleaned")
+    shutil.rmtree(store)  # the project folder is still there, only .cognirepo was deleted
+    assert key_owners.store_state(store) == key_owners.GONE
+    assert [o.key_id for o in key_owners.find_orphans()] == ["proj-cleaned"]
+
+
+def test_unreachable_key_can_be_removed_by_id_with_a_warning(tmp_path, fake_keyring):
+    store = _use_store(tmp_path / "mnt", "app", "proj-mnt")
+    shutil.rmtree(os.path.dirname(store))
+    code, out = _prune("--id=proj-mnt")
+    assert code == 0 and "may only be unreachable" in out and "opened at its new path" in out
+    code, out = _prune("--delete", "--yes", "--id=proj-mnt")
+    assert code == 0 and "removed    proj-mnt" in out
+    assert (SERVICE_NAME, "proj-mnt") not in fake_keyring.store
+
+
+def test_mistyped_id_is_not_reported_as_removed(fake_keyring):
+    fake_keyring.set_password(SERVICE_NAME, "legacy-1", "k1")
+    code, out = _prune("--delete", "--yes", "--id=legacy-l")
+    assert code == 1
+    assert "not found  legacy-l" in out and "removed" not in out
+    code, out = _prune("--id=legacy-l")
+    assert code == 1 and "can be removed" not in out
+    assert (SERVICE_NAME, "legacy-1") in fake_keyring.store
+
+
+def test_delete_without_a_terminal_asks_for_yes(tmp_path, fake_keyring):
+    gone = _use_store(tmp_path, "gone", "proj-gone")
+    _use_store(tmp_path, "other", "proj-other")
+    shutil.rmtree(os.path.dirname(gone))
+    code, out = _prune("--delete", answer=None)
+    assert code == 1
+    assert "nothing removed" in out and "--yes" in out
+    assert (SERVICE_NAME, "proj-gone") in fake_keyring.store
