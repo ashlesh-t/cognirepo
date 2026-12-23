@@ -365,6 +365,8 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "kotlin": frozenset({"secondary_constructor", "anonymous_initializer"}),
     # C# constructors / finalizers — renamed in _walk_ts so they don't share the class's node id
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
+    # Java constructors (regular and record compact) — renamed in _walk_ts like C#
+    "java": frozenset({"constructor_declaration", "compact_constructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
     "rust": frozenset({"trait_item", "enum_item", "union_item"}),
@@ -385,7 +387,8 @@ _KEYWORD_NAMED_FUNCTIONS: dict[str, str] = {
 # prefixed with the enclosing type (`Service.constructor`) to keep them apart.
 _OWNER_QUALIFIED_FUNCTIONS = frozenset({
     "secondary_constructor", "anonymous_initializer",  # Kotlin
-    "constructor_declaration",                         # C# (reached only for csharp)
+    "constructor_declaration",                         # C#, Java
+    "compact_constructor_declaration",                 # Java records
 })
 
 
@@ -1229,8 +1232,8 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 calls: list[str] = []
                 _ts_collect_calls(node, source, calls)
                 fn_name = _ts_text(name_node, source)
-                if node.type == "constructor_declaration":
-                    fn_name = "constructor"  # C#: its `name` is the class name (= the CLASS node id)
+                if node.type in ("constructor_declaration", "compact_constructor_declaration"):
+                    fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
                 elif node.type == "destructor_declaration":
                     fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
                 if node.type in _OWNER_QUALIFIED_FUNCTIONS:
@@ -1360,6 +1363,7 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
                     "alias": node.module.split(".")[-1],
                     "line": node.lineno,
                     "relative": (node.level or 0) > 0,
+                    "names": [item.name for item in node.names if item.name != "*"],
                 })
             elif node.level:
                 # bare relative: `from . import X, Y` — emit one entry per name
@@ -1373,12 +1377,27 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
     return imports
 
 
+def _matches_import_case(repo_root: str, candidate: str) -> bool:
+    """Check directory names too: pkg/Tools/__init__.py may really be pkg/tools/."""
+    directory = repo_root
+    try:
+        for part in Path(candidate).parts:
+            if part not in os.listdir(directory):
+                return False
+            directory = os.path.join(directory, part)
+    except OSError:
+        return False  # Skip this candidate, not the rest of the file's imports.
+    return True
+
+
 def _resolve_import_to_file(
     module: str,
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
     skip_dirs: "frozenset[str] | None" = None,
+    *,
+    require_exact_case: bool = False,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
@@ -1403,6 +1422,8 @@ def _resolve_import_to_file(
             continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
+            if require_exact_case and not _matches_import_case(repo_root, candidate):
+                continue
             if tracked_files is None or candidate in tracked_files:
                 return candidate
     return None
@@ -2740,8 +2761,22 @@ class ASTIndexer:
                         _target = _resolve_import_to_file(
                             imp["module"], rel_path, _repo_root
                         )
-                        if _target:
-                            target_node = make_node_id("FILE", _target)
+                        targets = [_target] if _target else []
+                        # A from-import can name submodules as well as package attributes.
+                        # Never guess a relative package from the repository root.
+                        if not imp["relative"] and imp.get("names") and (
+                            not _target or os.path.basename(_target) == "__init__.py"
+                        ):
+                            for name in imp["names"]:
+                                # A re-exported Config is not necessarily the submodule config.py.
+                                child = _resolve_import_to_file(
+                                    f"{imp['module']}.{name}", rel_path, _repo_root,
+                                    require_exact_case=True,
+                                )
+                                if child and child != rel_path:
+                                    targets.append(child)
+                        for target in targets:
+                            target_node = make_node_id("FILE", target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
                 except (SyntaxError, OSError):
