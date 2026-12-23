@@ -257,4 +257,6 @@ def test_rewire_links_a_grpc_client_to_the_service_that_implements_it(tmp_path):
 def test_get_service_endpoints_says_it_lists_grpc_services():
     from interface.server.mcp_server import get_service_endpoints
     fn = getattr(get_service_endpoints, "fn", get_service_endpoints)
-    assert "GRPC" in (fn.__doc__ or "") and "path_pattern" in fn.__doc__
+    # the MCP token budget (4000, development sits at exactly 4000) leaves room for this much;
+    # docs/MCP_TOOLS.md explains what path_pattern holds for a gRPC entry
+    assert "gRPC" in (fn.__doc__ or "")

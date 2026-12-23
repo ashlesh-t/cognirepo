@@ -305,7 +305,7 @@
     },
     {
       "name": "get_service_endpoints",
-      "description": "Return a service's HTTP and gRPC endpoints (endpoints.json); gRPC: method GRPC, path_pattern = service name.",
+      "description": "Return a service's HTTP and gRPC endpoints.",
       "inputSchema": {
         "properties": {
           "repo_path": {
