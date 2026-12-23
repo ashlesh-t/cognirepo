@@ -2851,6 +2851,12 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     # purge it once the grace window passes (a delete+create "atomic save" never gets purged).
     deleted = [r for r in files if not os.path.exists(os.path.abspath(r))]
     files = [r for r in files if r not in deleted]
+    # The same dependency dirs a full index skips (COG-135): a tracked vendor/x.py stays out.
+    from intelligence.indexer.ast_indexer import _effective_skip_dirs, _filter_skip_dirs  # pylint: disable=import-outside-toplevel
+    skip = _effective_skip_dirs(git_tracked=os.path.exists(".git"))
+    by_rel = {os.path.relpath(os.path.abspath(r)).replace(os.sep, "/"): r for r in files}
+    wanted = _filter_skip_dirs(set(by_rel), skip)
+    files = [r for rel, r in by_rel.items() if rel in wanted]
     from intelligence.indexer import tombstones  # pylint: disable=import-outside-toplevel
     tombstones.mark(r for r in deleted if r in indexer.index_data.get("files", {}))
     progress = _ProgressFile(os.environ.get("COGNIREPO_PROGRESS_FILE"), len(files))   # set by the UI only (#211)

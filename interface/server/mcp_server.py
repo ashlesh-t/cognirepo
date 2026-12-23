@@ -539,6 +539,23 @@ def _auto_store_hook(tool_name: str, result) -> None:
         pass  # auto-store is always best-effort
 
 
+def _section_hit_key(section: dict) -> str:
+    """The ``file::name`` key of the code symbol a context_pack section shows, or ``""``.
+
+    A section names its place as ``file:line``; doc, memory and episodic sections are not symbols.
+    """
+    if section.get("bucket") != "code":
+        return ""
+    file, _, line = str(section.get("source", "")).rpartition(":")
+    if not file or not line.isdigit():
+        return ""
+    from data.graph.graph_utils import behaviour_key  # pylint: disable=import-outside-toplevel
+    for sym in _get_indexer().index_data.get("files", {}).get(file, {}).get("symbols", []):
+        if sym.get("start_line") == int(line):
+            return behaviour_key(sym["name"], file)
+    return ""
+
+
 def _behaviour_record_query(query: str, result) -> None:
     """Best-effort behaviour tracking for retrieval calls. Never raises."""
     if not _behaviour_enabled():
@@ -554,12 +571,10 @@ def _behaviour_record_query(query: str, result) -> None:
             from data.graph.graph_utils import behaviour_key  # pylint: disable=import-outside-toplevel
             symbols = [behaviour_key(r.get("name", ""), r.get("file", "")) for r in result if isinstance(r, dict)]
         elif isinstance(result, dict):
-            for sec in result.get("sections", []):
-                sym = sec.get("symbol") or sec.get("file", "")
-                if sym:
-                    symbols.append(sym)
+            symbols = [_section_hit_key(sec) for sec in result.get("sections", []) if isinstance(sec, dict)]
+        symbols = list(dict.fromkeys(s for s in symbols if s))     # one call counts a hit once
         qid = str(_uuid.uuid4())[:8]
-        bt.record_query(qid, query, [s for s in symbols if s])
+        bt.record_query(qid, query, symbols)
         # Auto-feedback in MCP-only workflow: treat high-confidence results as useful
         # so symbol_weights accumulate even without a file watcher.
         high_conf_sections = []
@@ -1426,7 +1441,10 @@ def lookup_symbol(name: str, include_org: bool = False, repo_path: str | None = 
     if not result:
         return _lookup_miss(name, _root, index_empty)
 
-    _behaviour_record_query(name, result)
+    # an exact definition hit counts, under the key the ranking looks up (#577)
+    bare = name.strip().rpartition(".")[2]
+    _behaviour_record_query(name, [{"name": bare, "file": r["file"], "score": 1.0}
+                                   for r in result if r.get("repo") == "local"])
     return result
 
 
@@ -2252,7 +2270,9 @@ def get_agent_bootstrap(repo_path: str | None = None) -> dict:
                 g = _get_graph()
                 bt = BehaviourTracker(g, store_fn=_store_memory)
                 sw = bt.data.get("symbol_weights", {})
-                top = sorted(sw.items(), key=lambda x: x[1].get("hit_count", 0), reverse=True)[:8]
+                # only code symbols: old installs also hold labels such as "ast" or "memory" (#577)
+                top = sorted((kv for kv in sw.items() if "::" in kv[0]),
+                             key=lambda x: x[1].get("hit_count", 0), reverse=True)[:8]
                 hot_symbols = [sym for sym, _ in top]
                 profile = bt.get_user_profile()
                 framing = {
