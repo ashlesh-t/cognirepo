@@ -132,6 +132,87 @@ class TestGraphScoreSimilarToWeighting:
 class TestIndependenceGrouping:
     """COGNIREPO-501 — union-find grouping of hits by structural-edge reachability."""
 
+    def test_from_import_groups_local_submodules_only(self, tmp_path, monkeypatch):
+        from pathlib import Path
+        from data.graph.knowledge_graph import EdgeType
+        from intelligence.indexer.ast_indexer import ASTIndexer
+        from intelligence.retrieval import hybrid
+
+        monkeypatch.setattr(hybrid, "_grouping_allowed", lambda graph: True)
+        retriever = hybrid.HybridRetriever()
+        indexer = ASTIndexer(graph=retriever.graph)
+        indexer.index_data["repo_root"] = str(tmp_path)
+        indexer._batch_mode = True
+        indexer._pending_embeds = []
+        package = Path("celery/worker")
+        caller = "test_autoscale.py"
+        files = {
+            str(package / "__init__.py"): "LIMIT = 1",
+            str(package / "autoscale.py"): "def grow(): pass",
+            str(package / "state.py"): "def reset(): pass",
+            "other.py": "def unrelated(): pass",
+            caller: ("from celery.worker import autoscale as scale, state, LIMIT\n"
+                     "def test_scale(): pass"),
+        }
+        for name, source in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+            indexer.index_file(name, str(path))
+
+        graph = retriever.graph
+        targets = {
+            n for n in graph.successors(caller)
+            if graph.edge_data(caller, n)["rel"] == EdgeType.IMPORTS
+        }
+        assert targets == {str(package / f) for f in ("__init__.py", "autoscale.py", "state.py")}
+        hits = [{"_symbol": symbol} for symbol in (
+            f"{caller}::test_scale", f"{package / 'autoscale.py'}::grow", "other.py::unrelated",
+        )]
+        test, module, other = retriever._annotate_independence_groups(hits)
+        assert test["component_id"] == module["component_id"] != other["component_id"]
+
+    def test_from_import_requires_exact_child_case(self, tmp_path, monkeypatch):
+        import os
+        from pathlib import Path
+        from data.graph.knowledge_graph import EdgeType, KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+
+        package = tmp_path / "pkg"
+        package.mkdir()
+        (package / "__init__.py").write_text("from .config import Config\nTools = 1\n", encoding="utf-8")
+        (package / "config.py").write_text("class Config: pass\n", encoding="utf-8")
+        (package / "Exact.py").touch()
+        (package / "parser.py").touch()
+        for name in ("tools", "Parser"):
+            (package / name).mkdir()
+            (package / name / "__init__.py").touch()
+        caller = tmp_path / "caller.py"
+        caller.write_text("from pkg import Config, Tools, Exact as alias, Parser\n", encoding="utf-8")
+
+        # Looking up Tools succeeds, but listing pkg still returns the spelling tools.
+        isfile, listdir = os.path.isfile, os.listdir
+        aliases = {
+            str(package / "Config.py"): package / "config.py",
+            str(package / "Tools"): package / "tools",
+            str(package / "Tools" / "__init__.py"): package / "tools" / "__init__.py",
+            str(package / "Parser.py"): package / "parser.py",
+        }
+        monkeypatch.setattr(os.path, "isfile", lambda path: isfile(aliases.get(str(path), path)))
+        monkeypatch.setattr(os, "listdir", lambda path=".": listdir(aliases.get(str(path), path)))
+
+        graph = KnowledgeGraph()
+        indexer = ASTIndexer(graph=graph)
+        indexer.index_data["repo_root"] = str(tmp_path)
+        indexer.index_file(caller.name, str(caller))
+        targets = {
+            n for n in graph.successors(caller.name)
+            if graph.edge_data(caller.name, n)["rel"] == EdgeType.IMPORTS
+        }
+        assert targets == {str(Path("pkg") / f) for f in ("__init__.py", "Exact.py", "Parser/__init__.py")}
+        for phantom in ("Config.py", "Tools/__init__.py", "Parser.py"):
+            assert str(Path("pkg") / phantom) not in graph.G
+
     def test_disconnected_files_get_different_component_ids(self, monkeypatch):
         from data.graph.knowledge_graph import NodeType
         from intelligence.retrieval import hybrid as hybrid_mod

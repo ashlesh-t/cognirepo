@@ -91,6 +91,58 @@ def _ast_gen_store() -> GenerationStore:
     return GenerationStore(get_path("index/ast.gen"))
 
 
+def drop_foreign_code_graph(graph, repo_root: "str | None" = None, persist: bool = False) -> int:
+    """Before a full index, drop what a copied `.cognirepo/` brought along (#558).
+
+    Called from :meth:`ASTIndexer.index_repo` once the graph journal (if any) is held and
+    before ``repo_root`` is overwritten, so every full index (``index-repo``, ``cognirepo
+    init`` re-indexing, setup) runs it and a run refused with ``JournalBusy`` changes
+    nothing. A fresh indexer does not know the old store's files, so it never removes their
+    graph nodes; without this, `who_calls`/`subgraph` keep naming the other repo's files and
+    the copy can no longer be detected once ``repo_root`` names this repo. The Tier 2 queue
+    (``pending_tier2.json``, absolute paths into the other repo) is deleted too, or the next
+    Tier 2 pass would index that repo's files into this store. Memories, episodes and
+    learnings are not code nodes and are kept.
+
+    Nothing is dropped when the old index already names *repo_root*. With *persist* (no
+    journal records the removal), the graph is saved at once, so ``--no-graph`` runs that
+    never save the graph still leave the foreign nodes off disk. Returns the number of
+    removed nodes.
+    """
+    import sys  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir, pending_tier2_path  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    try:
+        with open(_group_paths()[0], encoding="utf-8") as fh:
+            old_index = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(old_index, dict) or not foreign_store_warning(old_index, get_cognirepo_dir()):
+        return 0
+    recorded = old_index.get("repo_root") or ""
+    if repo_root and os.path.realpath(recorded) == os.path.realpath(repo_root):
+        return 0  # the old index already names the directory being indexed
+    try:
+        os.remove(pending_tier2_path())
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("could not remove the copied store's Tier 2 queue: %s", exc)
+    if graph is None or not hasattr(graph, "remove_code_nodes"):
+        return 0
+    removed = graph.remove_code_nodes()
+    if removed:
+        if persist:
+            graph.save()
+        print(
+            f"  This .cognirepo/ was indexed in {recorded}: removed its code "
+            f"graph ({removed} nodes) before rebuilding. Memories and learnings copied with it "
+            "are kept; delete .cognirepo/ and run cognirepo init for a clean store.",
+            file=sys.stderr,
+        )
+    return removed
+
+
 def _group_paths() -> tuple[str, str, str]:
     """(ast_index.json, ast.index, ast_metadata.json) of ONE generation — the one CURRENT names.
 
@@ -1311,6 +1363,7 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
                     "alias": node.module.split(".")[-1],
                     "line": node.lineno,
                     "relative": (node.level or 0) > 0,
+                    "names": [item.name for item in node.names if item.name != "*"],
                 })
             elif node.level:
                 # bare relative: `from . import X, Y` — emit one entry per name
@@ -1324,12 +1377,27 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
     return imports
 
 
+def _matches_import_case(repo_root: str, candidate: str) -> bool:
+    """Check directory names too: pkg/Tools/__init__.py may really be pkg/tools/."""
+    directory = repo_root
+    try:
+        for part in Path(candidate).parts:
+            if part not in os.listdir(directory):
+                return False
+            directory = os.path.join(directory, part)
+    except OSError:
+        return False  # Skip this candidate, not the rest of the file's imports.
+    return True
+
+
 def _resolve_import_to_file(
     module: str,
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
     skip_dirs: "frozenset[str] | None" = None,
+    *,
+    require_exact_case: bool = False,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
@@ -1354,6 +1422,8 @@ def _resolve_import_to_file(
             continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
+            if require_exact_case and not _matches_import_case(repo_root, candidate):
+                continue
             if tracked_files is None or candidate in tracked_files:
                 return candidate
     return None
@@ -2136,6 +2206,10 @@ class ASTIndexer:
             except Exception as exc:  # pylint: disable=broad-except
                 log.debug("graph journal disabled for this run: %s", exc)
         try:
+            # Once the journal is held (a refused run must change nothing) and before
+            # anything records this repo as repo_root: a store copied from another repo
+            # loses that repo's code graph and Tier 2 queue on every full-index path (#558).
+            drop_foreign_code_graph(self.graph, repo_root, persist=not journaling)
             return self._index_repo_impl(repo_root, embed, skip_graph, tier)
         finally:
             if journaling:
@@ -2687,8 +2761,22 @@ class ASTIndexer:
                         _target = _resolve_import_to_file(
                             imp["module"], rel_path, _repo_root
                         )
-                        if _target:
-                            target_node = make_node_id("FILE", _target)
+                        targets = [_target] if _target else []
+                        # A from-import can name submodules as well as package attributes.
+                        # Never guess a relative package from the repository root.
+                        if not imp["relative"] and imp.get("names") and (
+                            not _target or os.path.basename(_target) == "__init__.py"
+                        ):
+                            for name in imp["names"]:
+                                # A re-exported Config is not necessarily the submodule config.py.
+                                child = _resolve_import_to_file(
+                                    f"{imp['module']}.{name}", rel_path, _repo_root,
+                                    require_exact_case=True,
+                                )
+                                if child and child != rel_path:
+                                    targets.append(child)
+                        for target in targets:
+                            target_node = make_node_id("FILE", target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
                 except (SyntaxError, OSError):
