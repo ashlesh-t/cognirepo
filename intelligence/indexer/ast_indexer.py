@@ -982,10 +982,34 @@ def _csharp_property_symbols(node, source: bytes, lang: str) -> list[dict]:
     return [_function_symbol(name, node, calls, tags=["property"])]
 
 
+def _kotlin_property_symbols(node, source: bytes, lang: str) -> list[dict]:
+    """FUNCTION symbol for a Kotlin property whose getter or setter has a body (#522).
+
+    `val total: Int get() = sum()` and `var name = "" set(value) { validate(value) }` become one
+    symbol named `Owner.name` (bare `name` at top level), tagged `property` and carrying the
+    calls from both accessors, as Swift computed properties and C# accessors do. Stored
+    properties and bodiless accessors (`private set`) produce nothing, and calls in the
+    initialiser (`= make()`) or a delegate (`by lazy { … }`) are not attributed, like field
+    initialisers in the other languages.
+    """
+    decl = next((c for c in node.named_children if c.type == "variable_declaration"), None)
+    name_node = next((c for c in decl.named_children if c.type == "identifier"), None) if decl else None
+    bodies = [body for acc in node.named_children if acc.type in ("getter", "setter")
+              for body in acc.named_children if body.type == "function_body"]
+    if name_node is None or not bodies:
+        return []
+    calls: list[str] = []
+    for body in bodies:
+        _ts_collect_calls(body, source, calls)
+    name = _owner_qualified(node, source, lang, _ts_text(name_node, source))
+    return [_function_symbol(name, node, calls, tags=["property"])]
+
+
 # lang → builder for `property_declaration` nodes that should become FUNCTION symbols
 _PROPERTY_SYMBOL_BUILDERS = {
     "swift": _swift_property_symbols,
     "csharp": _csharp_property_symbols,
+    "kotlin": _kotlin_property_symbols,
 }
 
 
