@@ -85,9 +85,8 @@ _SERVER_MARKERS = ("Register", "Servicer", "addService", "ImplBase", "Base")
 _CLIENT_MARKERS = ("Client(", "Stub(", "Stub (", "Client (", "Client\n", "Stub\n", "Grpc", "new ")
 
 # Go files that only use the generated client often never mention grpc (the connection is made
-# elsewhere): ``pb.NewCartServiceClient(conn)`` counts when ``pb`` is imported from a protobuf package.
+# elsewhere): see _client_file.
 _GO_IMPORT = re.compile(r'^\s*(?:import\s+)?(?:(\w+)\s+)?"([^"]+)"', re.MULTILINE)
-_GO_QUALIFIED_CLIENT = re.compile(r"\b(\w+)\.New\w+?Client\s*\(")
 
 
 _FN_DEFS = {
@@ -131,9 +130,23 @@ def _uses_grpc(source: str) -> bool:
     return "grpc" in source.lower()
 
 
+# Path segments that mark generated protobuf/gRPC packages: ``.../genproto``, ``.../cartpb``,
+# ``gen/go/cart/v1`` (buf's default layout), ``api/cart/v1alpha1``. A version segment alone
+# (``go-redis/v9``) is not enough: ``redis.NewFailoverClient`` is not gRPC.
+_PROTO_SEGMENTS = frozenset({"gen", "generated", "api", "apis", "rpc", "grpc", "pb", "protos"})
+# What a repo declares about its own services: ``service CartService {`` in a .proto file, or the
+# constructor protoc-gen-go-grpc writes (``func NewCartServiceClient(cc grpc.ClientConnInterface)``).
+_PROTO_SERVICE = re.compile(r"^\s*service\s+(\w+)\s*\{", re.MULTILINE)
+_GO_GENERATED_CLIENT = re.compile(r"\bfunc\s+New(\w+?)Client\s*\(\s*\w+\s+grpc\.ClientConnInterface\b")
+_GO_QUALIFIED_CLIENT_NAME = re.compile(r"\b(\w+)\.New(\w+?)Client\s*\(")
+
+
 def _is_proto_package(path: str) -> bool:
-    """Whether a Go import path looks like generated protobuf code (``.../genproto``, ``.../cartpb``)."""
-    return any("proto" in seg or seg.endswith("pb") for seg in path.lower().split("/"))
+    """Whether a Go import path looks like generated protobuf code."""
+    for seg in path.lower().split("/"):
+        if "proto" in seg or seg.endswith("pb") or seg in _PROTO_SEGMENTS:
+            return True
+    return False
 
 
 def _go_proto_aliases(source: str) -> set[str]:
@@ -145,13 +158,38 @@ def _go_proto_aliases(source: str) -> set[str]:
     return aliases
 
 
-def _client_file(source: str, ext: str) -> bool:
+def _client_file(source: str, ext: str, known: "frozenset[str] | set[str]" = frozenset()) -> bool:
+    """Whether to read ``source`` for stubs.
+
+    Go files that only use the generated client often never mention grpc, so ``pkg.NewXClient(``
+    counts when ``pkg`` is imported from a protobuf-looking path, or when ``X`` is a service the repo
+    declares itself (a ``.proto`` file or protoc output found by :func:`known_services`).
+    """
     if _uses_grpc(source):
         return True
     if ext not in _GO:
         return False
     aliases = _go_proto_aliases(source)
-    return any(m.group(1) in aliases for m in _GO_QUALIFIED_CLIENT.finditer(source))
+    return any(m.group(1) in aliases or m.group(2) in known
+               for m in _GO_QUALIFIED_CLIENT_NAME.finditer(source))
+
+
+def known_services(repo_root: str, skip_dirs: "set[str]") -> set[str]:
+    """Services declared in the repo's ``.proto`` files and generated Go clients."""
+    names: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fname in filenames:
+            if not (fname.endswith(".proto") or fname.endswith("_grpc.pb.go")):
+                continue
+            try:
+                with open(os.path.join(dirpath, fname), encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            pattern = _PROTO_SERVICE if fname.endswith(".proto") else _GO_GENERATED_CLIENT
+            names.update(pattern.findall(text))
+    return names
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -225,11 +263,12 @@ def scan_grpc_servers(source: str, rel_path: str) -> list[dict]:
     return endpoints
 
 
-def scan_grpc_clients(source: str, rel_path: str) -> list[dict]:
-    """gRPC stubs created in one file, as calls."""
+def scan_grpc_clients(source: str, rel_path: str,
+                      known: "frozenset[str] | set[str]" = frozenset()) -> list[dict]:
+    """gRPC stubs created in one file, as calls (``known``: services the repo declares)."""
     ext = _ext(rel_path)
     if (is_generated(rel_path) or not any(m in source for m in _CLIENT_MARKERS)
-            or not _client_file(source, ext)):
+            or not _client_file(source, ext, known)):
         return []
     calls: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -286,6 +325,7 @@ def scan_repo_servers(repo_root: str, skip_dirs: "set[str]") -> list[dict]:
 def scan_repo_clients(repo_root: str, skip_dirs: "set[str]") -> list[dict]:
     """Every gRPC stub created under ``repo_root``."""
     found: list[dict] = []
+    known = known_services(repo_root, skip_dirs)
     for rel_path, source in _walk(repo_root, skip_dirs):
-        found.extend(scan_grpc_clients(source, rel_path))
+        found.extend(scan_grpc_clients(source, rel_path, known))
     return found

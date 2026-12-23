@@ -130,6 +130,37 @@ def test_go_client_without_grpc_in_the_file():
     assert "grpc" not in FRONTEND_HANDLERS
 
 
+def test_go_client_from_a_buf_layout_or_a_declared_service():
+    # #580 review: gen/go/cart/v1 has neither "proto" nor a "pb" segment
+    buf = ('package main\n\nimport cartv1 "github.com/acme/shop/gen/go/cart/v1"\n\n'
+           'func load(conn Conn) { cartv1.NewCartServiceClient(conn) }\n')
+    assert _routes(scan_grpc_clients(buf, "load.go"), "url_pattern") == [("GRPC", "CartService", "load")]
+    # any other path: counts once the repo declares the service itself
+    other = buf.replace("github.com/acme/shop/gen/go/cart/v1", "github.com/acme/cart/v1")
+    assert scan_grpc_clients(other, "load.go") == []
+    assert _routes(scan_grpc_clients(other, "load.go", {"CartService"}), "url_pattern") == [
+        ("GRPC", "CartService", "load")]
+    # a version segment alone is not a protobuf package
+    redis = ('package main\n\nimport "github.com/redis/go-redis/v9"\n\n'
+             'func cache(opt *redis.FailoverOptions) { redis.NewFailoverClient(opt) }\n')
+    assert scan_grpc_clients(redis, "cache.go") == []
+
+
+def test_known_services_come_from_proto_files_and_generated_go(tmp_path):
+    from intelligence.indexer.grpc_scanner import known_services, scan_repo_clients
+    (tmp_path / "proto").mkdir()
+    (tmp_path / "proto" / "cart.proto").write_text(
+        'syntax = "proto3";\nservice CartService {\n  rpc GetCart(Req) returns (Resp);\n}\n', encoding="utf-8")
+    (tmp_path / "internal").mkdir()
+    (tmp_path / "internal" / "ship_grpc.pb.go").write_text(GENERATED_GO, encoding="utf-8")
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "load.go").write_text(
+        'package app\n\nimport cartv1 "github.com/acme/cart/v1"\n\n'
+        'func load(conn Conn) { cartv1.NewCartServiceClient(conn) }\n', encoding="utf-8")
+    assert known_services(str(tmp_path), set()) == {"CartService", "ShippingService"}
+    assert [c["url_pattern"] for c in scan_repo_clients(str(tmp_path), set())] == ["CartService"]
+
+
 def test_test_files_are_not_servers():
     for name in ("server_test.go", "test_server.py", "server_test.py", "server.test.ts",
                  "server.spec.js", "CartServiceTest.java", "CartServiceTests.kt", "CartServiceTests.cs"):
@@ -221,3 +252,9 @@ def test_rewire_links_a_grpc_client_to_the_service_that_implements_it(tmp_path):
     attrs = forward[0][2]
     assert attrs["caller_fn"] == "getCart" and attrs["endpoint_pattern"] == "CartService"
     assert attrs["endpoint_fn"] == "cartService"
+
+
+def test_get_service_endpoints_says_it_lists_grpc_services():
+    from interface.server.mcp_server import get_service_endpoints
+    fn = getattr(get_service_endpoints, "fn", get_service_endpoints)
+    assert "GRPC" in (fn.__doc__ or "") and "path_pattern" in fn.__doc__

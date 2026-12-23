@@ -1034,7 +1034,7 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
-**When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+**When:** List the endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework. gRPC services the repo implements are listed too, with `method: "GRPC"`, the `.proto` service name as `path_pattern` (for example `"CartService"`, not a URL path) and `framework: "grpc"`.
 
 Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
 
