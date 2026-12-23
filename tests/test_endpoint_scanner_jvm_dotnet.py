@@ -682,3 +682,79 @@ public class C {
 '''
     assert [(e["method"], e["path_pattern"]) for e in _scan_jvm(source, "C.java")] == [
         ("POST", "/a"), ("PUT", "/b"), ("PATCH", "/b")]
+
+
+def test_automapper_map_calls_are_not_routes():
+    # #576 review: `_mapper.Map(dto, user)` is AutoMapper, not a catch-all route
+    source = '''
+public class UserService
+{
+    private readonly IMapper _mapper;
+    public User Update(UserDto dto, User user)
+    {
+        _mapper.Map(dto, user);
+        var copy = mapper.Map(user, typeof(UserDto));
+        return user;
+    }
+}
+app.Map("/health", () => "ok");
+app.Map(HealthPath, Health);
+'''
+    assert _routes_resolved(_scan_aspnet(source, "UserService.cs")) == [
+        ("ANY", "/health", False),
+        ("ANY", "/{HealthPath}", True),
+    ]
+
+
+def test_conventionally_routed_mvc_actions_are_visible_but_unresolved():
+    # #576 review: no [Route] on the class or the action means MapControllerRoute decides
+    source = '''
+public class ProductsController : Controller
+{
+    private readonly IStore _store;
+    public ProductsController(IStore store) { _store = store; }
+
+    public IActionResult Index() => View();
+
+    [HttpPost]
+    public async Task<IActionResult> EditAsync(int id, Product p) { return View(); }
+
+    [NonAction]
+    public string Helper() => "";
+
+    private void Log() { }
+
+    public static int Count() => 0;
+}
+'''
+    assert _routes_resolved(_scan_aspnet(source, "ProductsController.cs")) == [
+        ("ANY", "/Products/Index", True),
+        ("POST", "/Products/Edit", True),
+    ]
+
+
+def test_route_group_builder_parameters_and_chained_groups():
+    # #576 review: a RouteGroupBuilder parameter's prefix comes from the caller; a MapX
+    # chained on MapGroup("/api") joins its prefix
+    source = '''
+public static class TodoApi
+{
+    public static RouteGroupBuilder MapTodosApi(this RouteGroupBuilder group)
+    {
+        group.MapGet("/", GetAll);
+        group.MapPost("/{id}", Create);
+        return group;
+    }
+}
+app.MapGroup("/api").MapGet("/ping", Ping);
+app.MapGroup("/v1")
+   .MapGroup("/users")
+   .MapDelete("/{id}", DeleteUser);
+'''
+    got = _routes_resolved(_scan_aspnet(source, "TodoApi.cs"))
+    assert got == [
+        ("GET", "/{group}/", True),
+        ("POST", "/{group}/{id}", True),
+        ("GET", "/api/ping", False),
+        ("DELETE", "/v1/users/{id}", False),
+    ]

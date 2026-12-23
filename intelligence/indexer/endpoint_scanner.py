@@ -87,8 +87,16 @@ _JAVA_METHOD = re.compile(r'(\w+)\s*\(')
 # The path is the first argument, read with _go_split_args and _path_expr, so a constant or
 # "a" + B is kept visible and marked unresolved; the patterns run over the whole file (comments
 # blanked), so a call continued on the next line (var api = app\n    .MapGroup("/api")) is found.
-_CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(')
-_CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(')
+_CS_MAP_CALL = re.compile(r'\.\s*Map(Get|Post|Put|Delete|Patch|Group)?\s*\(')
+# Names that hold a route builder: `app`, a parameter or variable typed as one, and
+# `var app = builder.Build()`. A plain `x.Map(expr, ...)` on anything else is not a route
+# (AutoMapper's `_mapper.Map(dto, user)`), #576 review.
+_CS_ROUTE_BUILDER = re.compile(
+    r'\b(?:WebApplication|IEndpointRouteBuilder|RouteGroupBuilder|IApplicationBuilder)\s+(\w+)\b')
+_CS_BUILT_APP = re.compile(r'\b(\w+)\s*=\s*\w+\s*\.\s*Build\s*\(\s*\)')
+# A `RouteGroupBuilder` parameter's prefix is set by the caller, often in another file
+# (`app.MapGroup("/todos").MapTodosApi()`), so its routes are unresolved.
+_CS_GROUP_PARAM = re.compile(r'\bRouteGroupBuilder\s+(\w+)\s*[,)=]')
 # ASP.NET Core controllers: [Route("api/[controller]")], [HttpGet], [HttpPost("{id}")].
 # The argument list after the opening paren is read with _go_split_args, so a constant such as
 # [HttpGet(ApiRoutes.Get)] is seen (and marked unresolved) instead of looking like no template.
@@ -99,6 +107,7 @@ _CS_CLASS = re.compile(r'\bclass\s+(\w+)(?:\s*<[^>{]*>)?(?:\s*\([^){]*\))?(?:\s*
 _CS_FRAMEWORK_BASES = {"ControllerBase", "Controller", "Microsoft.AspNetCore.Mvc.ControllerBase",
                        "Microsoft.AspNetCore.Mvc.Controller"}
 _CS_STRING = re.compile(r'[$@]*"(?:[^"\\]|\\.|"")*"')
+_CS_NON_ACTION = re.compile(r'\[\s*NonAction\s*\]')
 _CS_METHOD = re.compile(r'\b(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:<[^>]*>)?\s*\(')
 
 
@@ -605,22 +614,56 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
         return args, (_path_expr(args[0]) if args else ("", False))
 
     # ── minimal APIs ─────────────────────────────────────────────────────
-    groups: dict[str, tuple[str, bool]] = {}
-    calls = [(m.start(), "group", m) for m in _CS_GROUP.finditer(code_all)]
-    calls += [(m.start(), "map", m) for m in _CS_MAP.finditer(code_all)]
-    for _pos, kind, m in sorted(calls, key=lambda c: c[0]):
-        if kind == "group":
-            _args, path = first_arg(m.end() - 1)
-            parent = groups.get(m.group(2), ("", True))
-            groups[m.group(1)] = _join_parts(parent, path)
-            continue
-        receiver, verb = m.group(1), m.group(2) or "ANY"
+    # Each `.Map*(` call is read with its receiver: a name (`app`, `api`), or the `)` of a
+    # chained `MapGroup(...)` (`app.MapGroup("/api").MapGet(...)`). A group assigned to a
+    # variable (`var api = app.MapGroup("/api")`, on one line or continued) prefixes the
+    # routes later mapped on it.
+    groups: dict[str, tuple[str, bool]] = {
+        name: ("{" + name + "}", False) for name in _CS_GROUP_PARAM.findall(bare_all)}
+    builders = ({"app"} | set(_CS_ROUTE_BUILDER.findall(bare_all))
+                | set(_CS_BUILT_APP.findall(bare_all)))
+    chained: dict[int, tuple[str, bool]] = {}  # offset of a MapGroup call's ")" -> its prefix
+    for m in _CS_MAP_CALL.finditer(bare_all):
+        verb = m.group(1)
+        j = m.start() - 1
+        while j >= 0 and bare_all[j].isspace():
+            j -= 1
+        receiver, prefix, recv_start = None, None, j + 1
+        if j >= 0 and bare_all[j] == ")":
+            prefix = chained.get(j)
+            depth_back, k = 0, j
+            while k >= 0:  # find the call's "(" to know where the receiver starts
+                depth_back += {")": 1, "(": -1}.get(bare_all[k], 0)
+                if depth_back == 0:
+                    break
+                k -= 1
+            recv_start = max(k, 0)
+        else:
+            ident = re.search(r"(\w+)$", bare_all[:j + 1])
+            if ident:
+                receiver, recv_start = ident.group(1), ident.start(1)
+                prefix = groups.get(receiver)
         args, path = first_arg(m.end() - 1)
         if not args:
             continue
+        literal = bool(re.match(r'\s*[$@]*"', args[0]))
+        known = prefix is not None or receiver in builders
+        if not literal and not known:
+            continue  # `_mapper.Map(dto, user)` and other non-route Map calls
+        if prefix is None:
+            prefix = ("", True)
+        if verb == "Group":
+            full = _join_parts(prefix, path)
+            close = _go_split_args(code_all[m.end():m.end() + 4000])[1]
+            if close is not None:
+                chained[m.end() + close] = full
+            assigned = re.search(r"\b(\w+)\s*=\s*$", bare_all[max(0, recv_start - 200):recv_start])
+            if assigned:
+                groups[assigned.group(1)] = full
+            continue
         handler = args[1] if len(args) > 1 else ""
         ref = re.fullmatch(r"[\w.]+", handler)
-        endpoints.append(_endpoint(verb, _join_parts(groups.get(receiver, ("", True)), path),
+        endpoints.append(_endpoint(verb or "ANY", _join_parts(prefix, path),
                                    handler.rsplit(".", 1)[-1] if ref else "unknown",
                                    rel_path, line_of(m.start()), "aspnet"))
 
@@ -633,6 +676,7 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
     depth = 0
     pending_routes: list[tuple[str, bool]] = []
     pending_verbs: list[tuple[str, tuple[str, bool] | None, int]] = []
+    non_action = False
     for i, bare in enumerate(bare_all.split("\n"), 1):
         offset = line_starts[i - 1]
         for r in _CS_ROUTE_ATTR.finditer(bare):
@@ -642,6 +686,7 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
         for v in _CS_HTTP_ATTR.finditer(bare):
             template = _cs_attr_path(code_all, offset + v.end() - 1) if v.group(2) else None
             pending_verbs.append((v.group(1), template, i))
+        non_action = non_action or bool(_CS_NON_ACTION.search(bare))
         cls = _CS_CLASS.search(bare)
         method = None if cls else _CS_METHOD.search(bare)
         if cls:
@@ -657,16 +702,32 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
             else:
                 routes = [no_prefix]
             controller = classes[-1][2] if classes and not pending_routes else re.sub(r"Controller$", "", name)
+            # A controller without [Route] of its own or from a base class is routed by
+            # convention (`{controller}/{action}` from MapControllerRoute, set elsewhere), so
+            # its actions without a template get a visible but unresolved path (#576 review).
+            conventional = (not classes and routes == [no_prefix]
+                            and (base_type in _CS_FRAMEWORK_BASES or name.endswith("Controller")))
             if not classes:
                 class_routes[name] = routes
-            classes.append([depth, routes, controller, "{" in bare[cls.end():]])
-            pending_routes, pending_verbs = [], []
-        elif method and (pending_verbs or pending_routes):
+            classes.append([depth, routes, controller, "{" in bare[cls.end():], conventional, name])
+            pending_routes, pending_verbs, non_action = [], [], False
+        elif method and non_action:
+            pending_routes, pending_verbs, non_action = [], [], False
+        elif method and (pending_verbs or pending_routes or (
+                classes and classes[-1][4] and classes[-1][3] and depth == classes[-1][0] + 1
+                and bare.lstrip().startswith("public") and method.group(1) != classes[-1][5]
+                and not re.search(r"\bstatic\b", bare[:method.start(1)]))):
             action = method.group(1)
             bases = classes[-1][1] if classes else [no_prefix]
             controller = classes[-1][2] if classes else ""
+            conventional = bool(classes) and classes[-1][4]
             verbs = pending_verbs or [("ANY", None, i)]
             for verb, template, line_no in verbs:
+                if conventional and template is None and not pending_routes:
+                    route = _aspnet_route("", "[controller]/[action]", controller, action)
+                    endpoints.append(_endpoint(verb, (route, False), action, rel_path, line_no,
+                                               "aspnet"))
+                    continue
                 for template_part in [template] if template is not None else pending_routes or [no_prefix]:
                     for base in bases:
                         route = _aspnet_route(base[0], template_part[0], controller, action)
