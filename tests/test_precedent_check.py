@@ -223,6 +223,42 @@ class TestProhibitiveDecisions:
         assert "supersede_learning" not in conflict["suggested_alternative"]
         assert "record_decision" in conflict["suggested_alternative"]
 
+    def test_avoid_using_and_stop_using_decisions(self):
+        # #581 review: "using" was not a verb form, so the phrase was cut to nothing
+        self._record("avoid using global state")
+        self._record("stop using pickle")
+        assert len(self._decision_conflicts("add a module-level cache")) == 1
+        assert len(self._decision_conflicts("use pickle to cache the index")) == 1
+
+    def test_ing_forms_and_hyphenated_words_keep_the_phrase(self):
+        self._record("avoid storing secrets in plain text")
+        self._record("don't use in-memory caches")
+        assert len(self._decision_conflicts("store secrets in plain text files")) == 1
+        assert len(self._decision_conflicts("add an in-memory cache for the index")) == 1
+
+    def test_one_word_prohibitions_need_their_place_too(self):
+        # #581 review: compliant requests that only share the noun are not conflicts
+        self._record("never store secrets in config files")
+        self._record("never write logs to stdout")
+        self._record("never call the API from tests")
+        for instruction in ("store secrets in the keyring",
+                            "write logs to stderr",
+                            "add an API endpoint"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        for instruction in ("store secrets in the config file",
+                            "write logs to stdout",
+                            "call the API from the integration tests"):
+            assert len(self._decision_conflicts(instruction)) == 1, instruction
+        # a longer head still matches without the place
+        self._record("never add print statements to the MCP server")
+        assert len(self._decision_conflicts("add a print statement to the server")) == 1
+
+    def test_ies_and_es_plurals(self):
+        self._record("don't add new dependencies")
+        self._record("never introduce new classes")
+        assert len(self._decision_conflicts("add a dependency on requests")) == 1
+        assert len(self._decision_conflicts("introduce a class for retries")) == 1
+
     def test_non_prohibitive_decisions_never_match_on_this_path(self):
         from data.memory.episodic_memory import log_event
 

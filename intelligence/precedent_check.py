@@ -129,10 +129,29 @@ _PROPOSE_VERBS = (
     "implement", "write", "build", "move", "set", "define", "switch", "enable", "register",
     "persist", "share", "hold", "wrap", "convert", "turn", "rely", "call", "import", "load",
 )
-_VERB_FORMS = r"(?:" + "|".join(_PROPOSE_VERBS) + r")(?:s|es|ed|d|ing|ting|ping)?"
+_IRREGULAR_FORMS = {
+    "make": ("made",), "build": ("built",), "hold": ("held",), "keep": ("kept",),
+    "write": ("wrote", "written"),
+}
+
+
+def _inflections(verb: str) -> set[str]:
+    """The forms a decision is worded with: "use" -> use, uses, used, using (#581 review)."""
+    forms = {verb, verb + "s", verb + "es", verb + "ed", verb + "ing", *_IRREGULAR_FORMS.get(verb, ())}
+    if verb.endswith("e"):
+        forms |= {verb + "d", verb[:-1] + "ing"}
+    if verb.endswith("y"):
+        forms |= {verb[:-1] + "ies", verb[:-1] + "ied"}
+    if re.fullmatch(r"[^aeiou]*[aeiou][^aeiouwxy]", verb):  # set -> setting, wrap -> wrapped
+        forms |= {verb + verb[-1] + "ing", verb + verb[-1] + "ed"}
+    return forms
+
+
+_VERB_WORDS = frozenset(form for verb in _PROPOSE_VERBS for form in _inflections(verb))
+_VERB_FORMS = r"(?:" + "|".join(sorted(_VERB_WORDS, key=len, reverse=True)) + r")"
 _PROHIBITION = re.compile(
     r"^\s*(?:never|don\'?t|do\s+not|must\s+not|should\s+not|shouldn\'?t|avoid|no|stop)\s+"
-    r"(?:" + _VERB_FORMS + r"\s+(?:to\s+|on\s+|in\s+)?)?"
+    r"(?:" + _VERB_FORMS + r"\s+(?:(?:to|on|in)\s+)?)?"
     r"(?P<phrase>.+)$",
     re.IGNORECASE,
 )
@@ -144,20 +163,34 @@ _ACTION_START = re.compile(
     re.IGNORECASE,
 )
 # Where the forbidden thing ends: a clause break, the approved alternative ("..., use JSON",
-# "... instead"), a reason, or the first preposition ("to the MCP server" is only context).
+# "... instead"), a reason, or the first preposition. A break word only counts as a whole word
+# ("in-memory caches" is not cut at "in") and never at the very start of the phrase.
+_BREAK = r"(?<![\w-])(?:{})(?![\w-])"
+_ALTERNATIVE_WORDS = "but|instead|because|since|unless|except|use|using|prefer|rather"
+_PREPOSITIONS = ("to|in|into|inside|within|on|at|from|for|across|between|with|via|over|under|"
+                 "throughout|outside")
 _PHRASE_END = re.compile(
-    r"[,;:.!?()]|\s[-\u2013\u2014]\s|\b(?:but|instead|because|since|unless|except|use|using|prefer|"
-    r"rather|to|in|into|inside|within|on|at|from|for|across|between|with|via|over|under|"
-    r"throughout|outside|when|where|if)\b",
+    r"[,;:.!?()]|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS + "|" + _PREPOSITIONS + "|when|where|if"),
     re.IGNORECASE,
 )
 # The clause of the forbidden phrase that concepts are read from: up to a clause break, the
 # approved alternative or a reason, so "never use pickle, use a global cache" is not global state.
 _CLAUSE_END = re.compile(
-    r"[,;:.!?()]|\s[-\u2013\u2014]\s|\b(?:but|instead|because|since|unless|except|use|using|prefer|"
-    r"rather)\b",
+    r"[,;:.!?()]|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS),
     re.IGNORECASE,
 )
+_PREPOSITION = re.compile(r"^(?:" + _PREPOSITIONS + r")$", re.IGNORECASE)
+
+
+def _cut(text: str, pattern: "re.Pattern[str]") -> tuple[str, str, str]:
+    """Split ``text`` at the first match of ``pattern`` past its start: (head, break, rest)."""
+    text = text.strip()
+    for m in pattern.finditer(text):
+        if m.start() > 0:
+            return text[:m.start()], m.group(0).strip(), text[m.end():]
+    return text, "", ""
+
+
 # A forbidden term preceded by one of these (within _NEGATION_WINDOW words) is being kept
 # out, not proposed: "store it in the context, not in a global variable".
 _NEGATORS = frozenset({"not", "never", "without", "no", "avoid", "avoiding", "instead", "rather",
@@ -190,19 +223,33 @@ _WORD = re.compile(r"[\w'-]+")
 
 
 def _norm(word: str) -> str:
-    """Lower-case and drop a plural ``s`` so "statement" and "statements" compare equal."""
+    """Lower-case and fold simple plurals: statements, dependencies, classes, caches (#581 review)."""
     word = word.lower().strip("'-")
-    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith(("sses", "ches", "shes", "xes", "zes")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
         return word[:-1]
     return word
 
 
+def _content_words(text: str) -> set[str]:
+    return {_norm(w) for w in _WORD.findall(text)
+            if len(w) >= 3 and w.lower() not in _STOPWORDS and w.lower() not in _VERB_WORDS}
+
+
 def _forbidden_words(phrase: str) -> set[str]:
     """Content words of the forbidden thing at the head of ``phrase`` (action verbs ignored)."""
-    head = _PHRASE_END.split(phrase, maxsplit=1)[0]
-    verbs = set(_PROPOSE_VERBS)
-    return {_norm(w) for w in _WORD.findall(head)
-            if len(w) >= 3 and w.lower() not in _STOPWORDS and _norm(w) not in verbs}
+    return _content_words(_cut(phrase, _PHRASE_END)[0])
+
+
+def _forbidden_context(phrase: str) -> set[str]:
+    """Content words of the place the forbidden thing must not go: "in config files" -> {config, file}."""
+    _, brk, rest = _cut(phrase, _PHRASE_END)
+    if not _PREPOSITION.match(brk):
+        return set()
+    return _content_words(_cut(rest, _CLAUSE_END)[0])
 
 
 def _negated(words: list[str], index: int) -> bool:
@@ -280,8 +327,15 @@ def _prohibition_matches(instruction: str, decisions: list[dict]) -> list[dict]:
         if not found:
             continue
         phrase = found.group("phrase")
-        clause = _CLAUSE_END.split(phrase, maxsplit=1)[0]
-        if _proposes_words(instruction, _forbidden_words(phrase)) or proposed & _concepts(clause):
+        clause = _cut(phrase, _CLAUSE_END)[0]
+        wanted = _forbidden_words(phrase)
+        context = _forbidden_context(phrase)
+        # A one-word head says little on its own: "never store secrets in config files" is about
+        # where, so "store secrets in the keyring" complies. The instruction must then also name
+        # the place (#581 review). A longer head ("print statements") stands on its own.
+        if wanted and len(wanted) == 1 and context and not context & _content_words(instruction):
+            wanted = set()
+        if _proposes_words(instruction, wanted) or proposed & _concepts(clause):
             matches.append(entry)
     return matches
 

@@ -766,8 +766,13 @@ by proposing an action ("add", "use", "implement", "write", "move", "build", ...
 forbidden thing, the decision is reported too. The forbidden thing is the head of the decision's
 phrase: it stops at a clause break, the approved alternative ("never use pickle, use JSON" forbids
 only pickle), a reason, or the first preposition ("never add print statements to the MCP server"
-forbids print statements, so "add a tool to the MCP server" is not flagged). The instruction must
-contain all of its content words, or a term of the same entry in the curated `_CONCEPTS` table in
+forbids print statements, so "add a tool to the MCP server" is not flagged). A break word counts only
+as a whole word ("don't use in-memory caches" keeps "in-memory caches"), and the decision's verb may
+be in any form ("avoid using X", "stop storing Y"). The instruction must contain all of its content
+words (plurals folded: dependencies/dependency, classes/class). When that head is a single word and
+the decision names a place after the preposition ("never store secrets in config files", "never
+write logs to stdout"), the instruction must name the place too, so "store secrets in the keyring"
+is not flagged. A match can also come from a term of the same entry in the curated `_CONCEPTS` table in
 `intelligence/precedent_check.py` ("module-level" counts only before a state-like noun such as
 cache, dict or registry, so "add a module-level docstring" is not global state). A term preceded
 by a negation within four words ("not in a global variable", "never relies on global state",
