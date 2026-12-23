@@ -576,8 +576,8 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 
 Do NOT call this for repos not yet registered via `cognirepo init`.
 
-**Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
-**Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
+**Auto-detected edges:** `IMPORTS` — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically. `CALLS_API` — `cognirepo org rewire` (and indexing a child) matches outbound HTTP calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) to sibling routes, and gRPC stubs (Go `NewXClient`, Python `XStub`, Java `XGrpc.new*Stub`, C# `new X.XClient`, Node `new pkg.XService(...)`) to the sibling that implements service `X`, by service name; generated protoc code is skipped. See `docs/FEATURES.md`.
+**Manual edges:** `SHARES_SCHEMA` must be declared via this tool (there is no schema detection), and so must any `CALLS_API` edge the scanner's patterns miss.
 
 **Input:**
 ```json
@@ -1074,7 +1074,7 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
-**When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+**When:** List the endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework. gRPC services the repo implements are listed too, with `method: "GRPC"`, the `.proto` service name as `path_pattern` (for example `"CartService"`, not a URL path) and `framework: "grpc"`.
 
 Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
 
