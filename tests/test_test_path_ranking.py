@@ -30,6 +30,9 @@ def test_is_test_path():
 def test_query_mentions_tests():
     assert query_mentions_tests("where are the auth tests?")
     assert query_mentions_tests("pytest fixtures for login")
+    # A test looked up by name counts as a test query.
+    assert query_mentions_tests("where is test_login_flow defined?")
+    assert query_mentions_tests("TestLogin setup")
     assert not query_mentions_tests("how does authentication work?")
     assert not query_mentions_tests("latest contest results")
 
@@ -61,3 +64,65 @@ def test_implementation_ranks_first_over_its_test():
         reverse=True,
     )
     assert ranked[0][0] == "tests/test_auth.py"
+
+
+def test_semantic_search_widens_past_a_pool_of_only_tests():
+    # More than 2 * top_k test symbols sit ahead of the implementation in
+    # the index; the search must keep widening until it reads past them.
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+
+    from interface.tools.semantic_search_code import semantic_search_code
+
+    top_k = 5
+    meta = [
+        {
+            "name": f"test_auth_{i}",
+            "type": "FUNCTION",
+            "file": "tests/test_auth.py",
+            "start_line": i + 1,
+            "docstring": "",
+            "source": "symbol",
+        }
+        for i in range(2 * top_k + 1)
+    ]
+    meta.append({
+        "name": "login",
+        "type": "FUNCTION",
+        "file": "src/auth.py",
+        "start_line": 1,
+        "docstring": "",
+        "source": "symbol",
+    })
+    distances = [0.02 * i for i in range(len(meta) - 1)] + [0.4]
+
+    def fake_search(_query_batch, fetch_k):
+        ids = list(range(min(fetch_k, len(meta))))
+        return (
+            np.array([[distances[i] for i in ids]], dtype="float32"),
+            np.array([ids], dtype="int64"),
+        )
+
+    indexer = MagicMock()
+    indexer.faiss_index.ntotal = len(meta)
+    indexer.faiss_index.search.side_effect = fake_search
+    indexer.faiss_meta = meta
+
+    with patch(
+        "interface.tools.semantic_search_code.ASTIndexer",
+        return_value=indexer,
+    ), patch(
+        "interface.tools.semantic_search_code.KnowledgeGraph"
+    ), patch(
+        "interface.tools.semantic_search_code.encode_with_timeout",
+        return_value=np.zeros(384, dtype="float32"),
+    ), patch(
+        "interface.tools.semantic_search_code.tombstones"
+    ) as tombstones:
+        tombstones.hidden.return_value = set()
+        result = semantic_search_code(
+            "how does authentication work?", top_k=top_k
+        )
+
+    assert result[0]["file"] == "src/auth.py"

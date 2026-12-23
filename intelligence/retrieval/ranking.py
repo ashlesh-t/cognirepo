@@ -28,6 +28,9 @@ _TEST_QUERY_RE = re.compile(
     r"\b(test|tests|testing|unittest|pytest|fixture|fixtures|spec|specs)\b",
     re.IGNORECASE,
 )
+# A test looked up by name: test_login_flow / TestLogin. \btest\b does not
+# match inside those identifiers, so they need their own pattern.
+_TEST_IDENTIFIER_RE = re.compile(r"\btest_\w+|\bTest[A-Z]\w*")
 
 
 def is_test_path(path: str) -> bool:
@@ -50,7 +53,10 @@ def is_test_path(path: str) -> bool:
 
 def query_mentions_tests(query: str) -> bool:
     """True when the query is asking about tests, so no down-weighting."""
-    return bool(query and _TEST_QUERY_RE.search(query))
+    return bool(
+        query
+        and (_TEST_QUERY_RE.search(query) or _TEST_IDENTIFIER_RE.search(query))
+    )
 
 
 def weight_for_path(path: str, query: str = "") -> float:
