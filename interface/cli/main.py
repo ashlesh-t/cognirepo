@@ -2524,10 +2524,16 @@ def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[s
             if reason:
                 print(f"  kept       {key_id}  ({reason})")
                 problems += 1
-            elif not key_owners.has_entry(key_id):
-                print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
-                problems += 1
             else:
+                try:
+                    present = key_owners.has_entry(key_id)
+                except Exception as exc:  # pylint: disable=broad-except
+                    print(f"could not read the keychain: {exc}")
+                    return 1
+                if not present:
+                    print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
+                    problems += 1
+                    continue
                 targets.append(key_id)
                 if key_owners.unreachable_stores(key_id):
                     warned.append(key_id)

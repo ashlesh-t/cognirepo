@@ -121,6 +121,8 @@ def note_key_use(key_id: str, store_dir: str | None = None) -> None:
             if store in row["stores"]:
                 return False
             row["stores"].append(store)
+            if _is_mount(os.path.dirname(store)):
+                row.setdefault("mounts", []).append(store)
             return True
 
         _update(change)
@@ -160,6 +162,19 @@ def _keyring():
 EXISTS, GONE, UNREACHABLE = "exists", "gone", "unreachable"
 
 
+def _is_mount(path: str) -> bool:
+    try:
+        return os.path.ismount(path)
+    except OSError:
+        return False
+
+
+def _state(row: dict, store: str) -> str:
+    """:func:`store_state` with the mount point recorded for ``store``, if any."""
+    mounts = row.get("mounts") or []
+    return store_state(store, mount=isinstance(mounts, list) and store in mounts)
+
+
 def _readable_dir(path: str) -> list[str] | None:
     """The entries of ``path``, or None when it is missing, not a folder or cannot be read."""
     try:
@@ -168,7 +183,7 @@ def _readable_dir(path: str) -> list[str] | None:
         return None
 
 
-def store_state(store: str) -> str:
+def store_state(store: str, mount: bool = False) -> str:
     """Whether a recorded store ``exists``, is certainly ``gone``, or is ``unreachable``.
 
     ``gone`` needs positive evidence: the folder that contains the store (the project) can be read
@@ -176,6 +191,11 @@ def store_state(store: str) -> str:
     and is not empty. An empty parent is what an unmounted drive's mount point looks like, and a
     permission or I/O error says nothing, so both are ``unreachable``. A project moved within a
     mounted disk still looks ``gone``; it has to be opened at its new path before pruning.
+
+    An empty project folder is ``unreachable`` too: a project that is itself a mount point
+    (``sshfs host:/srv/app ~/app``) leaves exactly that behind when it is unmounted (#579 review).
+    ``mount`` says the project folder was a mount point when the store was recorded; such a store
+    is never ``gone``, since ejecting a drive can also remove its mount folder (``/media/<user>/USB``).
     """
     try:
         os.lstat(store)
@@ -185,8 +205,11 @@ def store_state(store: str) -> str:
     except OSError:
         return UNREACHABLE
     project = os.path.dirname(os.path.abspath(store))
-    if _readable_dir(project) is not None:
-        return GONE
+    entries = _readable_dir(project)
+    if entries is not None:
+        return GONE if entries and not mount else UNREACHABLE
+    if mount:
+        return UNREACHABLE
     try:
         os.lstat(project)
         return UNREACHABLE  # it exists but cannot be read
@@ -217,7 +240,7 @@ def find_candidates() -> list[Orphan]:
         stores = [s for s in row.get("stores", []) if isinstance(s, str)]
         if row.get("shared") or is_shared(key_id) or not stores or key_id in live_ids:
             continue
-        states = [store_state(s) for s in stores]
+        states = [_state(row, s) for s in stores]
         if EXISTS in states:
             continue
         if keyring.get_password(SERVICE_NAME, key_id) is None:
@@ -243,7 +266,7 @@ def refusal(key_id: str) -> str | None:
     if key_id in _registered_project_ids():
         return "the project_id of a repo in repos.json"
     row = load().get(key_id)
-    if row and (row.get("shared") or any(store_state(s) == EXISTS for s in row.get("stores", []))):
+    if row and (row.get("shared") or any(_state(row, s) == EXISTS for s in row.get("stores", []))):
         return "a store that uses it still exists"
     return None
 
@@ -251,7 +274,7 @@ def refusal(key_id: str) -> str | None:
 def unreachable_stores(key_id: str) -> list[str]:
     """Recorded stores of ``key_id`` that cannot be confirmed gone (warned about before ``--id``)."""
     row = load().get(key_id) or {}
-    return [s for s in row.get("stores", []) if isinstance(s, str) and store_state(s) == UNREACHABLE]
+    return [s for s in row.get("stores", []) if isinstance(s, str) and _state(row, s) == UNREACHABLE]
 
 
 def has_entry(key_id: str) -> bool:

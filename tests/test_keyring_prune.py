@@ -244,9 +244,44 @@ def test_unreadable_folder_is_unreachable(tmp_path, fake_keyring, monkeypatch):
 
 def test_store_removed_from_a_readable_project_is_gone(tmp_path, fake_keyring):
     store = _use_store(tmp_path, "kept-project", "proj-cleaned")
+    (tmp_path / "kept-project" / "README.md").write_text("still here\n", encoding="utf-8")
     shutil.rmtree(store)  # the project folder is still there, only .cognirepo was deleted
     assert key_owners.store_state(store) == key_owners.GONE
     assert [o.key_id for o in key_owners.find_orphans()] == ["proj-cleaned"]
+
+
+def test_empty_project_folder_is_unreachable(tmp_path, fake_keyring):
+    # #579 review: a project that is itself a mount point (sshfs host:/srv/app ~/app) leaves an
+    # empty, readable folder behind when unmounted; its key must survive --delete --yes
+    store = _use_store(tmp_path, "app", "proj-sshfs")
+    shutil.rmtree(store)
+    assert os.listdir(tmp_path / "app") == []
+    assert key_owners.store_state(store) == key_owners.UNREACHABLE
+    code, out = _prune("--delete", "--yes")
+    assert code == 0 and "proj-sshfs" in out
+    assert (SERVICE_NAME, "proj-sshfs") in fake_keyring.store
+
+
+def test_store_recorded_on_a_mount_point_is_never_gone(tmp_path, fake_keyring, monkeypatch):
+    # an ejected drive can take its mount folder with it (/media/<user>/USB), leaving a readable,
+    # non-empty parent: the mount recorded with the owner keeps the key
+    monkeypatch.setattr(key_owners.os.path, "ismount", lambda p: p.endswith("USB"))
+    (tmp_path / "media" / "other").mkdir(parents=True)
+    store = _use_store(tmp_path / "media", "USB", "proj-usb")
+    assert key_owners.load()["proj-usb"]["mounts"] == [store]
+    shutil.rmtree(tmp_path / "media" / "USB")
+    assert key_owners.store_state(store) == key_owners.GONE  # what the path alone says
+    assert [c.unreachable for c in key_owners.find_candidates()] == [True]
+    assert key_owners.find_orphans() == []
+
+
+def test_id_with_a_broken_keychain_exits_cleanly(tmp_path, fake_keyring, monkeypatch):
+    # #579 review: has_entry() raised a traceback with a locked or missing keyring
+    def locked(_key_id):
+        raise RuntimeError("keyring is locked")
+    monkeypatch.setattr(key_owners, "has_entry", locked)
+    code, out = _prune("--id=proj-unknown")
+    assert code == 1 and "could not read the keychain: keyring is locked" in out
 
 
 def test_unreachable_key_can_be_removed_by_id_with_a_warning(tmp_path, fake_keyring):
