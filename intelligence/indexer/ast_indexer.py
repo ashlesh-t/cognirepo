@@ -91,6 +91,58 @@ def _ast_gen_store() -> GenerationStore:
     return GenerationStore(get_path("index/ast.gen"))
 
 
+def drop_foreign_code_graph(graph, repo_root: "str | None" = None, persist: bool = False) -> int:
+    """Before a full index, drop what a copied `.cognirepo/` brought along (#558).
+
+    Called from :meth:`ASTIndexer.index_repo` once the graph journal (if any) is held and
+    before ``repo_root`` is overwritten, so every full index (``index-repo``, ``cognirepo
+    init`` re-indexing, setup) runs it and a run refused with ``JournalBusy`` changes
+    nothing. A fresh indexer does not know the old store's files, so it never removes their
+    graph nodes; without this, `who_calls`/`subgraph` keep naming the other repo's files and
+    the copy can no longer be detected once ``repo_root`` names this repo. The Tier 2 queue
+    (``pending_tier2.json``, absolute paths into the other repo) is deleted too, or the next
+    Tier 2 pass would index that repo's files into this store. Memories, episodes and
+    learnings are not code nodes and are kept.
+
+    Nothing is dropped when the old index already names *repo_root*. With *persist* (no
+    journal records the removal), the graph is saved at once, so ``--no-graph`` runs that
+    never save the graph still leave the foreign nodes off disk. Returns the number of
+    removed nodes.
+    """
+    import sys  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir, pending_tier2_path  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    try:
+        with open(_group_paths()[0], encoding="utf-8") as fh:
+            old_index = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(old_index, dict) or not foreign_store_warning(old_index, get_cognirepo_dir()):
+        return 0
+    recorded = old_index.get("repo_root") or ""
+    if repo_root and os.path.realpath(recorded) == os.path.realpath(repo_root):
+        return 0  # the old index already names the directory being indexed
+    try:
+        os.remove(pending_tier2_path())
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("could not remove the copied store's Tier 2 queue: %s", exc)
+    if graph is None or not hasattr(graph, "remove_code_nodes"):
+        return 0
+    removed = graph.remove_code_nodes()
+    if removed:
+        if persist:
+            graph.save()
+        print(
+            f"  This .cognirepo/ was indexed in {recorded}: removed its code "
+            f"graph ({removed} nodes) before rebuilding. Memories and learnings copied with it "
+            "are kept; delete .cognirepo/ and run cognirepo init for a clean store.",
+            file=sys.stderr,
+        )
+    return removed
+
+
 def _group_paths() -> tuple[str, str, str]:
     """(ast_index.json, ast.index, ast_metadata.json) of ONE generation — the one CURRENT names.
 
@@ -313,8 +365,11 @@ _TS_LANG_FUNCTION_TYPES: dict[str, frozenset[str]] = {
     "kotlin": frozenset({"secondary_constructor", "anonymous_initializer"}),
     # C# constructors / finalizers — renamed in _walk_ts so they don't share the class's node id
     "csharp": frozenset({"constructor_declaration", "destructor_declaration"}),
+    # Java constructors (regular and record compact) — renamed in _walk_ts like C#
+    "java": frozenset({"constructor_declaration", "compact_constructor_declaration"}),
 }
 _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
+    "rust": frozenset({"trait_item", "enum_item", "union_item"}),
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
     "kotlin": frozenset({"object_declaration", "companion_object"}),
@@ -332,7 +387,8 @@ _KEYWORD_NAMED_FUNCTIONS: dict[str, str] = {
 # prefixed with the enclosing type (`Service.constructor`) to keep them apart.
 _OWNER_QUALIFIED_FUNCTIONS = frozenset({
     "secondary_constructor", "anonymous_initializer",  # Kotlin
-    "constructor_declaration",                         # C# (reached only for csharp)
+    "constructor_declaration",                         # C#, Java
+    "compact_constructor_declaration",                 # Java records
 })
 
 
@@ -572,6 +628,8 @@ def _ts_docstring(node, source: bytes, ext: str) -> str:
 
 # Ruby callees that are language/runtime machinery rather than user symbols.
 _RUBY_NON_SYMBOL_CALLS = frozenset({"class", "new"})
+_CPP_NAME_WRAPPERS = ("qualified_identifier", "template_function", "template_method")
+_CPP_NAMED_CASTS = frozenset({"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast"})
 
 
 def _fieldless_callee(node):
@@ -595,7 +653,8 @@ def _fieldless_callee(node):
     return None
 
 
-def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
+def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0,
+                      skip_types: tuple[str, ...] = ()) -> None:
     """Recursively collect function-call names from a tree-sitter subtree.
 
     COGNIREPO-203: the previous cap of 12 was too shallow for real code — a Go method
@@ -629,11 +688,16 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
             or node.child_by_field_name("name")
             or _fieldless_callee(node)  # Swift / Kotlin: no field names
         )
+        if fn is not None and fn.type == "generic_function":  # Rust: Foo::bar::<T>()
+            fn = fn.child_by_field_name("function")
         if fn:
             prop = (
                 fn.child_by_field_name("property")  # JS/TS: obj.prop()
                 or fn.child_by_field_name("field")  # Go selector_expression: obj.Field()
             )
+            if fn.type == "scoped_identifier":  # Rust: Self::g(), a::b::c()
+                # Keep new: Rust constructors are ordinary user-defined functions.
+                prop = fn.child_by_field_name("name")
             if prop is None and fn.type == "navigation_expression":
                 suffix = fn.child_by_field_name("suffix")
                 if suffix is not None:  # Swift: obj.method()
@@ -642,10 +706,16 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
                     last = fn.named_children[-1] if fn.named_children else None
                     prop = last if last is not None and last.type == "identifier" else None
             name_node = prop if prop else fn
-            if name_node.type in ("identifier", "property_identifier", "field_identifier",
-                                  "simple_identifier"):  # simple_identifier: Swift
+            # C++: ns::Box<int>::build<T>() nests scope and template wrappers.
+            while name_node is not None and name_node.type in _CPP_NAME_WRAPPERS:
+                name_node = name_node.child_by_field_name("name")
+            if name_node is not None and name_node.type in (
+                "identifier", "property_identifier", "field_identifier", "simple_identifier"
+            ):
                 method_name = _ts_text(name_node, source)
-                out.append(method_name)
+                # C++ named casts parse as template calls. Still visit their arguments.
+                if fn.type != "template_function" or method_name not in _CPP_NAMED_CASTS:
+                    out.append(method_name)
                 # For Go selector_expression, also record "receiver::method" so
                 # who_calls() can match type-specific receiver calls.
                 if fn.type == "selector_expression":
@@ -680,7 +750,8 @@ def _ts_collect_calls(node, source: bytes, out: list, depth: int = 0) -> None:
         if fn is not None and fn.type == "identifier":
             out.append(_ts_text(fn, source))
     for child in node.children:
-        _ts_collect_calls(child, source, out, depth + 1)
+        if child.type not in skip_types:
+            _ts_collect_calls(child, source, out, depth + 1, skip_types)
 
 
 def _ts_decorators(parent_node, source: bytes) -> list[str]:
@@ -918,24 +989,189 @@ _PROPERTY_SYMBOL_BUILDERS = {
 }
 
 
-def _ts_cpp_function_name(node):
-    """Find the unqualified name in a C++ function definition's declarator."""
-    if node.child_by_field_name("type") is None:
-        # In particular, a constructor would otherwise share its class's graph ID.
-        return None
+def _ts_cpp_error_function_declarator(node):
+    """Return the first `function_declarator` inside an ERROR child before `body`."""
+    body = node.child_by_field_name("body")
+    for child in node.children:
+        if body is not None and child.start_byte >= body.start_byte:
+            break
+        if child.type == "ERROR":
+            for sub in child.named_children:
+                if sub.type == "function_declarator":
+                    return sub
+    return None
 
-    declarator = node.child_by_field_name("declarator")
+
+def _ts_cpp_declarator_name(declarator, *, require_function: bool = True):
+    """Unwrap a C++ declarator to its unqualified name node.
+
+    When *require_function* is True, return None unless the declarator contains
+    a `function_declarator` (preventing macro tokens or misparsed class names
+    from being treated as function definitions).
+    """
+    seen_fn = False
     while declarator is not None and not declarator.is_missing:
+        if declarator.type == "function_declarator":
+            seen_fn = True
+            declarator = declarator.child_by_field_name("declarator")
+            continue
         if declarator.type in ("identifier", "field_identifier", "operator_name"):
-            return declarator
-        if declarator.type in ("qualified_identifier", "template_function", "template_method"):
+            return declarator if (seen_fn or not require_function) else None
+        if declarator.type in _CPP_NAME_WRAPPERS:
             declarator = declarator.child_by_field_name("name")
-        elif declarator.type in ("reference_declarator", "parenthesized_declarator"):
+            continue
+        err_fn = _ts_cpp_error_function_declarator(declarator)
+        if err_fn is not None:
+            declarator = err_fn
+            continue
+        if declarator.type in ("reference_declarator", "parenthesized_declarator"):
             # These grammar nodes wrap the declarator without a named field.
-            declarator = next((child for child in declarator.named_children if not child.is_extra), None)
+            declarator = next(
+                (child for child in declarator.named_children if not child.is_extra),
+                None,
+            )
         else:
             declarator = declarator.child_by_field_name("declarator")
     return None
+
+
+def _ts_cpp_preceding_missing_semi_name(node, source: bytes):
+    """Recover the function name when a trailing macro splits a C++ signature
+    into a declaration with a missing `;` followed by a macro `function_definition`."""
+    if node.child_by_field_name("body") is None:
+        return None
+    if any(child.type == "field_initializer_list" for child in node.children):
+        return None
+    prev = node.prev_named_sibling
+    while prev is not None and prev.type == "comment":
+        prev = prev.prev_named_sibling
+    if prev is None:
+        return None
+    if prev.type == "labeled_statement":
+        prev = next(
+            (child for child in reversed(prev.named_children) if child.type == "declaration"),
+            None,
+        )
+    if prev is None or prev.type not in ("declaration", "field_declaration"):
+        return None
+    if not any(child.is_missing and child.type == ";" for child in prev.children):
+        return None
+    decl_type = prev.child_by_field_name("type")
+    if decl_type is None or _ts_text(decl_type, source) == "explicit":
+        return None
+    return _ts_cpp_declarator_name(prev.child_by_field_name("declarator"))
+
+
+def _ts_cpp_macro_class_name(node, source: bytes):
+    """Recover the class name when leading annotation macros make tree-sitter-cpp
+    parse `class MACRO Name ... { ... }` as a `function_definition`."""
+    type_node = node.child_by_field_name("type")
+    body = node.child_by_field_name("body")
+    if (
+        type_node is None
+        or type_node.type != "class_specifier"
+        or type_node.child_by_field_name("body") is not None
+        or body is None
+    ):
+        return None
+    # A real function returning `class Foo` (e.g. `class Foo make() {}`) has a
+    # `function_declarator` in its declarator or header ERROR node.
+    if _ts_cpp_error_function_declarator(node) is not None:
+        return None
+    if _ts_cpp_declarator_name(node.child_by_field_name("declarator")) is not None:
+        return None
+
+    # Walk header leaf tokens between `class MACRO` and `{`, skipping balanced
+    # macro argument lists `(...)` and stopping at `<`, `final`, or `:`.
+    leaves: list = []
+
+    def _collect_leaves(cur) -> None:
+        if cur.is_missing or cur.type == "comment":
+            return
+        if cur.end_byte <= type_node.end_byte or cur.start_byte >= body.start_byte:
+            return
+        if cur.child_count == 0:
+            leaves.append(cur)
+            return
+        for child in cur.children:
+            _collect_leaves(child)
+
+    _collect_leaves(node)
+    paren_depth = 0
+    candidate = None
+    for leaf in leaves:
+        tok = _ts_text(leaf, source)
+        if tok == "(":
+            paren_depth += 1
+            continue
+        if tok == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if paren_depth > 0:
+            continue
+        if tok in (":", "<", "final"):
+            break
+        if leaf.type in ("identifier", "type_identifier", "field_identifier"):
+            candidate = leaf
+    return candidate
+
+
+def _ts_cpp_function_name(node, source: bytes):
+    """Find the unqualified name in a C++ function definition's declarator."""
+    if node.child_by_field_name("type") is None:
+        # In particular, a constructor would otherwise share its class's graph ID;
+        # only recover when preceded by a split header declaration missing `;`.
+        return _ts_cpp_preceding_missing_semi_name(node, source)
+
+    err_fn = _ts_cpp_error_function_declarator(node)
+    if err_fn is not None:
+        name = _ts_cpp_declarator_name(err_fn)
+        if name is not None:
+            return name
+
+    name = _ts_cpp_declarator_name(node.child_by_field_name("declarator"))
+    if name is not None:
+        return name
+
+    # Multiple trailing macros (e.g. `void g() MACRO1 MACRO2 {}`) parse as a
+    # `function_definition` whose `type` and `declarator` are macro tokens
+    # (no `function_declarator`), preceded by the real header with a missing `;`.
+    return _ts_cpp_preceding_missing_semi_name(node, source)
+
+
+def _ts_cpp_init_declarator_function(node, source: bytes):
+    """Recover a C++ method parsed as a `declaration` with `init_declarator` +
+    `initializer_list` (occurs right after `public:` inside a macro-annotated class)."""
+    decl_type = node.child_by_field_name("type")
+    if decl_type is None or _ts_text(decl_type, source) == "explicit":
+        return None, None
+    init_decl = node.child_by_field_name("declarator")
+    if init_decl is None or init_decl.type != "init_declarator":
+        return None, None
+    value = init_decl.child_by_field_name("value")
+    if value is None or value.type != "initializer_list":
+        return None, None
+    err_fn = _ts_cpp_error_function_declarator(node)
+    name = _ts_cpp_declarator_name(err_fn) if err_fn is not None else None
+    if name is None:
+        name = _ts_cpp_declarator_name(init_decl.child_by_field_name("declarator"))
+    return (name, value) if name is not None else (None, None)
+
+
+def _js_field_name(node, source: bytes, lang: str) -> str | None:
+    """Qualify the field with its own class, even inside another class."""
+    # The JavaScript grammar uses "property" and both TypeScript grammars use "name".
+    field = node.child_by_field_name("property" if lang == "javascript" else "name")
+    if field is None or field.is_missing or node.parent.type != "class_body":
+        return None
+    owner = node.parent.parent
+    name = owner.child_by_field_name("name")
+    if name is None and owner.parent.type == "variable_declarator":
+        # const Button = class { ... }
+        name = owner.parent.child_by_field_name("name")
+    if name is None or name.is_missing:
+        return None
+    return f"{_ts_text(name, source)}.{_ts_text(field, source)}"
 
 
 def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] | None" = None) -> None:
@@ -955,43 +1191,70 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
         out.extend(prop_builder(node, source, lang))
     elif node.type in _TS_FUNCTION_TYPES or node.type in _TS_LANG_FUNCTION_TYPES.get(lang, ()):
         is_cpp_definition = lang == "cpp" and node.type == "function_definition"
-        name_node = _ts_cpp_function_name(node) if is_cpp_definition else node.child_by_field_name("name")
-        if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
-            # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
-            # keyword token
-            keyword = _KEYWORD_NAMED_FUNCTIONS[node.type]
-            name_node = next((c for c in node.children if c.type == keyword), None)
-        if name_node is not None and name_node.is_missing:
-            # zero-width node inserted by error recovery (e.g. tree-sitter-kotlin on
-            # constructs it can't parse) — never emit a symbol with an empty name
-            name_node = None
-        # arrow functions assigned to a variable: capture parent's name via caller
-        if name_node is None and node.type == "arrow_function":
-            for child in node.children:
-                _walk_ts(child, source, ext, out)
-            return
-        if name_node:
-            calls: list[str] = []
-            _ts_collect_calls(node, source, calls)
-            fn_name = _ts_text(name_node, source)
-            if node.type == "constructor_declaration":
-                fn_name = "constructor"  # C#: its `name` is the class name (= the CLASS node id)
-            elif node.type == "destructor_declaration":
-                fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
-            if node.type in _OWNER_QUALIFIED_FUNCTIONS:
-                fn_name = _owner_qualified(node, source, lang, fn_name)
-            fn_decs = _parent_decs or []
-            fn_calls = list(dict.fromkeys(calls))
-            out.append(_function_symbol(
-                fn_name, node, fn_calls,
-                docstring=_ts_docstring(node, source, ext),
-                decorators=fn_decs,
-                dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
-                # A leading annotation macro can start the C++ definition above its name.
-                span=(name_node, node) if is_cpp_definition else None,
-            ))
+        macro_cls_node = _ts_cpp_macro_class_name(node, source) if is_cpp_definition else None
+        if macro_cls_node is not None:
+            cls_name = _ts_text(macro_cls_node, source)
+            cls_decs = _parent_decs or []
+            out.append({
+                "name": cls_name,
+                "type": "CLASS",
+                "start_line": node.start_point[0] + 1,
+                "end_line": node.end_point[0] + 1,
+                "docstring": "",
+                "decorators": cls_decs,
+                "tags": [],
+                "calls": [],
+                "dispatch": "dynamic" if _detect_dynamic_dispatch(cls_name, cls_decs, []) else None,
+                "bases": [],
+                "faiss_id": -1,
+            })
+        else:
+            name_node = (
+                _ts_cpp_function_name(node, source)
+                if is_cpp_definition
+                else node.child_by_field_name("name")
+            )
+            if name_node is None and node.type in _KEYWORD_NAMED_FUNCTIONS:
+                # Swift `deinit` / Kotlin `constructor` / `init` have no name field; use the
+                # keyword token
+                keyword = _KEYWORD_NAMED_FUNCTIONS[node.type]
+                name_node = next((c for c in node.children if c.type == keyword), None)
+            if name_node is not None and name_node.is_missing:
+                # zero-width node inserted by error recovery (e.g. tree-sitter-kotlin on
+                # constructs it can't parse) — never emit a symbol with an empty name
+                name_node = None
+            # arrow functions assigned to a variable: capture parent's name via caller
+            if name_node is None and node.type == "arrow_function":
+                for child in node.children:
+                    _walk_ts(child, source, ext, out)
+                return
+            if name_node:
+                calls: list[str] = []
+                _ts_collect_calls(node, source, calls)
+                fn_name = _ts_text(name_node, source)
+                if node.type in ("constructor_declaration", "compact_constructor_declaration"):
+                    fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
+                elif node.type == "destructor_declaration":
+                    fn_name = f"~{fn_name}"  # C# finalizer, named as declared: `~Svc`
+                if node.type in _OWNER_QUALIFIED_FUNCTIONS:
+                    fn_name = _owner_qualified(node, source, lang, fn_name)
+                fn_decs = _parent_decs or []
+                fn_calls = list(dict.fromkeys(calls))
+                out.append(_function_symbol(
+                    fn_name, node, fn_calls,
+                    docstring=_ts_docstring(node, source, ext),
+                    decorators=fn_decs,
+                    dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, fn_decs, fn_calls) else None,
+                    # A leading annotation macro can start the C++ definition above its name.
+                    span=(name_node, node) if is_cpp_definition else None,
+                ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
-        name_node = node.child_by_field_name("name")
+        # In C++, a `class_specifier` without a `body` is an elaborated type specifier,
+        # forward declaration, or a leading annotation macro (handled on its enclosing node).
+        if lang == "cpp" and node.type == "class_specifier" and node.child_by_field_name("body") is None:
+            name_node = None
+        else:
+            name_node = node.child_by_field_name("name")
         cls_name = _ts_text(name_node, source) if name_node and not name_node.is_missing else None
         if cls_name is None and node.type == "companion_object":
             # Kotlin's implicit name for an unnamed companion object, qualified by its class
@@ -1011,6 +1274,35 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 "bases": _ts_bases(node, source),
                 "faiss_id": -1,
             })
+    elif lang == "cpp" and node.type == "declaration":
+        name_node, init_body = _ts_cpp_init_declarator_function(node, source)
+        if name_node is not None:
+            calls = []
+            _ts_collect_calls(init_body, source, calls)
+            fn_name = _ts_text(name_node, source)
+            fn_calls = list(dict.fromkeys(calls))
+            out.append(_function_symbol(
+                fn_name, node, fn_calls,
+                dispatch="dynamic" if _detect_dynamic_dispatch(fn_name, [], fn_calls) else None,
+                span=(name_node, init_body),
+            ))
+    elif node.type in ("public_field_definition", "field_definition") and lang in (
+        "typescript", "tsx", "javascript"
+    ):
+        value = node.child_by_field_name("value")
+        if value is not None and value.type in ("arrow_function", "function_expression"):
+            name = _js_field_name(node, source, lang)
+            if name:
+                calls = []
+                # Nested declarations own their calls. Inline callbacks still belong here.
+                _ts_collect_calls(value, source, calls, skip_types=(
+                    "function_declaration", "class_declaration", "class", "abstract_class_declaration",
+                ))
+                out.append(_function_symbol(name, node, calls))
+                # Keep nested definitions, but skip the expression's own internal name.
+                for child in value.named_children:
+                    _walk_ts(child, source, ext, out)
+                return
     # Variable assignment with arrow function: const foo = (x) => ...
     elif node.type in ("lexical_declaration", "variable_declaration"):
         for child in node.children:
@@ -1071,6 +1363,7 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
                     "alias": node.module.split(".")[-1],
                     "line": node.lineno,
                     "relative": (node.level or 0) > 0,
+                    "names": [item.name for item in node.names if item.name != "*"],
                 })
             elif node.level:
                 # bare relative: `from . import X, Y` — emit one entry per name
@@ -1084,12 +1377,27 @@ def _extract_imports_py(tree: ast.AST) -> list[dict]:
     return imports
 
 
+def _matches_import_case(repo_root: str, candidate: str) -> bool:
+    """Check directory names too: pkg/Tools/__init__.py may really be pkg/tools/."""
+    directory = repo_root
+    try:
+        for part in Path(candidate).parts:
+            if part not in os.listdir(directory):
+                return False
+            directory = os.path.join(directory, part)
+    except OSError:
+        return False  # Skip this candidate, not the rest of the file's imports.
+    return True
+
+
 def _resolve_import_to_file(
     module: str,
     current_file: str,
     repo_root: str,
     tracked_files: "set[str] | None" = None,
     skip_dirs: "frozenset[str] | None" = None,
+    *,
+    require_exact_case: bool = False,
 ) -> "str | None":
     """Attempt to resolve a Python import module name to a local file path.
 
@@ -1114,6 +1422,8 @@ def _resolve_import_to_file(
             continue
         abs_path = os.path.join(repo_root, candidate)
         if os.path.isfile(abs_path):
+            if require_exact_case and not _matches_import_case(repo_root, candidate):
+                continue
             if tracked_files is None or candidate in tracked_files:
                 return candidate
     return None
@@ -1896,6 +2206,10 @@ class ASTIndexer:
             except Exception as exc:  # pylint: disable=broad-except
                 log.debug("graph journal disabled for this run: %s", exc)
         try:
+            # Once the journal is held (a refused run must change nothing) and before
+            # anything records this repo as repo_root: a store copied from another repo
+            # loses that repo's code graph and Tier 2 queue on every full-index path (#558).
+            drop_foreign_code_graph(self.graph, repo_root, persist=not journaling)
             return self._index_repo_impl(repo_root, embed, skip_graph, tier)
         finally:
             if journaling:
@@ -2447,8 +2761,22 @@ class ASTIndexer:
                         _target = _resolve_import_to_file(
                             imp["module"], rel_path, _repo_root
                         )
-                        if _target:
-                            target_node = make_node_id("FILE", _target)
+                        targets = [_target] if _target else []
+                        # A from-import can name submodules as well as package attributes.
+                        # Never guess a relative package from the repository root.
+                        if not imp["relative"] and imp.get("names") and (
+                            not _target or os.path.basename(_target) == "__init__.py"
+                        ):
+                            for name in imp["names"]:
+                                # A re-exported Config is not necessarily the submodule config.py.
+                                child = _resolve_import_to_file(
+                                    f"{imp['module']}.{name}", rel_path, _repo_root,
+                                    require_exact_case=True,
+                                )
+                                if child and child != rel_path:
+                                    targets.append(child)
+                        for target in targets:
+                            target_node = make_node_id("FILE", target)
                             self.graph.add_node(target_node, NodeType.FILE)
                             self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
                 except (SyntaxError, OSError):

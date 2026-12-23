@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 # CogniRepo's own install root (for locating its bundled tests/fixtures/golden sets) — NOT the
@@ -41,12 +43,29 @@ from pathlib import Path
 _PACKAGE_ROOT = Path(__file__).parent.parent.parent
 
 
+def _store_repo_root() -> str | None:
+    """Only an explicit, repo-local store identifies a root for context_pack."""
+    if not os.environ.get("COGNIREPO_DIR"):
+        return None
+    from core.config.paths import get_cognirepo_dir
+
+    store = Path(get_cognirepo_dir())
+    return str(store.parent) if store.name == ".cognirepo" else None
+
+
 def _target_repo_root() -> Path:
-    """The repo actually being benchmarked — resolved the same way the rest of the suite
-    resolves "current repo" (ambient cwd, matching _sample_repo_symbols' KnowledgeGraph()/
-    ASTIndexer and context_pack's own resolution). Used for the naive/targeted/grep baselines,
-    which must scan the target repo's source, never CogniRepo's own (COGNIREPO-600-D01)."""
-    return Path.cwd()
+    """Use the same repository for source baselines and golden queries."""
+    return Path(_store_repo_root() or os.getcwd())
+
+
+def _repo_golden_path() -> Path:
+    name = _target_repo_root().name
+    return _PACKAGE_ROOT / "tests" / "fixtures" / f"benchmark_golden_{name}.json"
+
+
+def _golden_path() -> Path:
+    specific = _repo_golden_path()
+    return specific if specific.exists() else specific.with_name("benchmark_golden.json")
 
 
 # ─── helpers ─────────────────────────────────────────────────────────────────
@@ -59,19 +78,48 @@ def _count_tokens(text: str) -> int:
         return max(1, len(text) // 4)
 
 
+def _source_extensions() -> tuple[str, ...]:
+    """Extensions of the files CogniRepo indexes (every language it has a parser for), so the
+    baselines read the same source the index covers: a Rust or TypeScript repo has no ``*.py``."""
+    try:
+        from intelligence.indexer.language_registry import supported_extensions  # pylint: disable=import-outside-toplevel
+        exts = tuple(sorted(supported_extensions()))
+    except Exception:  # pylint: disable=broad-except
+        exts = ()
+    return exts or (".py",)
+
+
+def _skip_dirs() -> frozenset[str]:
+    """Directories the indexer skips (VCS, virtualenvs, ``node_modules``, build output, ...)."""
+    try:
+        from intelligence.indexer.ast_indexer import _effective_skip_dirs  # pylint: disable=import-outside-toplevel
+        return frozenset(_effective_skip_dirs()) | {".cognirepo"}
+    except Exception:  # pylint: disable=broad-except
+        return frozenset({".git", "venv", ".venv", "__pycache__", "node_modules", ".cognirepo"})
+
+
+def _iter_source_files(repo_root: Path):
+    """Yield the indexable source files under *repo_root*, skipping the indexer's skip dirs."""
+    exts = frozenset(_source_extensions())
+    skip = _skip_dirs()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for name in filenames:
+            if os.path.splitext(name)[1] in exts:
+                yield Path(dirpath) / name
+
+
 def _read_files_for_query(query_keyword: str, repo_root: Path) -> int:
     """
-    Naive baseline: sum of token counts of ALL .py files containing the keyword.
-    This inflates savings vs. real Claude Code usage (see _targeted_baseline).
+    Naive baseline: sum of token counts of ALL source files (any indexed language) containing
+    the keyword. This inflates savings vs. real Claude Code usage (see _targeted_baseline).
     """
     total = 0
-    for py_file in repo_root.rglob("*.py"):
-        if any(part in {".git", "venv", "__pycache__", ".cognirepo"}
-               for part in py_file.parts):
-            continue
+    needle = query_keyword.lower()
+    for src_file in _iter_source_files(repo_root):
         try:
-            text = py_file.read_text(encoding="utf-8", errors="replace")
-            if query_keyword.lower() in text.lower():
+            text = src_file.read_text(encoding="utf-8", errors="replace")
+            if needle in text.lower():
                 total += _count_tokens(text)
         except OSError:
             pass
@@ -85,19 +133,18 @@ def _targeted_baseline(query_keyword: str, repo_root: Path) -> int:
     """
     try:
         result = subprocess.run(
-            ["grep", "-rl", query_keyword, str(repo_root),
-             "--include=*.py", "--exclude-dir=.git",
-             "--exclude-dir=venv", "--exclude-dir=__pycache__",
-             "--exclude-dir=.cognirepo"],
+            ["grep", "-rlF", *(f"--include=*{ext}" for ext in _source_extensions()),
+             *(f"--exclude-dir={d}" for d in sorted(_skip_dirs())),
+             "--", query_keyword, str(repo_root)],
             capture_output=True, text=True, timeout=10,
         )
         matched_files = [Path(p) for p in result.stdout.strip().splitlines() if p][:2]
     except (subprocess.TimeoutExpired, OSError):
         return 0
     total = 0
-    for py_file in matched_files:
+    for src_file in matched_files:
         try:
-            total += _count_tokens(py_file.read_text(encoding="utf-8", errors="replace"))
+            total += _count_tokens(src_file.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             pass
     return total
@@ -115,6 +162,7 @@ def measure_token_reduction(queries: list[str]) -> dict:
     from interface.tools.context_pack import context_pack
     from data.memory.circuit_breaker import CircuitOpenError
 
+    repo_root = _store_repo_root()
     savings_naive = []
     savings_targeted = []
     details = []
@@ -126,7 +174,7 @@ def measure_token_reduction(queries: list[str]) -> dict:
         if naive_raw == 0:
             continue
         try:
-            result = context_pack(q, max_tokens=2000)
+            result = context_pack(q, max_tokens=2000, repo_root=repo_root)
         except CircuitOpenError as _cb_err:
             skipped.append({"query": q, "reason": "circuit_open", "detail": str(_cb_err)})
             continue
@@ -149,15 +197,26 @@ def measure_token_reduction(queries: list[str]) -> dict:
             "savings_vs_targeted_pct": round(pct_targeted, 1),
         })
 
-    avg_naive = round(sum(savings_naive) / len(savings_naive), 1) if savings_naive else 0.0
-    avg_targeted = round(sum(savings_targeted) / len(savings_targeted), 1) if savings_targeted else 0.0
+    avg_naive = round(sum(savings_naive) / len(savings_naive), 1) if savings_naive else None
+    avg_targeted = round(sum(savings_targeted) / len(savings_targeted), 1) if savings_targeted else None
+    note = None
+    if not savings_naive:
+        # 0.0 would read as "no saving"; the truth is that nothing could be measured (#400)
+        exts = ", ".join(_source_extensions())
+        note = (
+            f"not measured: none of the {len(queries)} benchmark queries matched a source file "
+            f"({exts}) in this repo, so there is no raw-read baseline to compare against"
+            + (f"; {len(skipped)} more were skipped (memory pressure)" if skipped else "")
+        )
+        print(f"  ⚠  Token reduction {note}", file=sys.stderr, flush=True)
     if skipped:
         print(f"  ⚠  {len(skipped)} quer{'y' if len(skipped)==1 else 'ies'} skipped "
               f"(CogniRepo server under memory pressure). Run: cognirepo server restart",
-              flush=True)
+              file=sys.stderr, flush=True)
     return {
         "token_reduction_pct": avg_naive,
         "token_reduction_vs_targeted_pct": avg_targeted,
+        "token_reduction_note": note,
         "details": details,
         "skipped": skipped,
     }
@@ -194,14 +253,16 @@ def measure_symbol_lookup(symbols: list[str]) -> dict:
 
 def measure_grep_equivalent(symbols: list[str]) -> dict:
     """
-    Time `grep -rn --include="*.py" <symbol>` as a baseline comparison.
+    Time `grep -rn --include=<every indexed extension> <symbol>` as a baseline comparison.
     """
     timings = []
     for sym in symbols:
         t0 = time.perf_counter()
         try:
             subprocess.run(
-                ["grep", "-rn", "--include=*.py", sym, str(_target_repo_root())],
+                ["grep", "-rn", *(f"--include=*{ext}" for ext in _source_extensions()),
+                 *(f"--exclude-dir={d}" for d in sorted(_skip_dirs())),
+                 "--", sym, str(_target_repo_root())],
                 capture_output=True,
                 timeout=10,
             )
@@ -288,17 +349,14 @@ def measure_precision_at_k(golden: list[dict] | None = None, k: int = 3) -> dict
     from interface.tools.context_pack import context_pack
 
     if golden is None:
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_specific = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        golden_path = _repo_specific if _repo_specific.exists() else _fixtures / "benchmark_golden.json"
+        golden_path = _golden_path()
         if not golden_path.exists():
             return {"precision_at_1": 0.0, "precision_at_3": 0.0, "queries_tested": 0,
                     "error": "golden file not found"}
         import json as _json
         golden = _json.loads(golden_path.read_text(encoding="utf-8"))
 
+    repo_root = _store_repo_root()
     hits_at_1 = 0
     hits_at_3 = 0
     tested = 0
@@ -309,7 +367,7 @@ def measure_precision_at_k(golden: list[dict] | None = None, k: int = 3) -> dict
         if not query or not pattern:
             continue
         try:
-            result = context_pack(query, max_tokens=2000)
+            result = context_pack(query, max_tokens=2000, repo_root=repo_root)
         except Exception:  # pylint: disable=broad-except
             continue
         sections = result.get("sections", [])
@@ -339,17 +397,14 @@ def measure_latency(golden: list[dict] | None = None, repeats: int = 3) -> dict:
     import statistics
 
     if golden is None:
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_specific = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        golden_path = _repo_specific if _repo_specific.exists() else _fixtures / "benchmark_golden.json"
+        golden_path = _golden_path()
         if not golden_path.exists():
             return {"latency_p50_ms": 0.0, "latency_p95_ms": 0.0, "latency_p99_ms": 0.0,
                     "error": "golden file not found"}
         import json as _json
         golden = _json.loads(golden_path.read_text(encoding="utf-8"))
 
+    repo_root = _store_repo_root()
     timings_ms: list[float] = []
     for entry in golden:
         query = entry.get("query", "")
@@ -358,7 +413,7 @@ def measure_latency(golden: list[dict] | None = None, repeats: int = 3) -> dict:
         for _ in range(repeats):
             t0 = time.perf_counter()
             try:
-                context_pack(query, max_tokens=2000)
+                context_pack(query, max_tokens=2000, repo_root=repo_root)
             except Exception:  # pylint: disable=broad-except
                 pass
             timings_ms.append((time.perf_counter() - t0) * 1000)
@@ -390,10 +445,11 @@ def measure_context_relevance(queries: list[str]) -> dict:
     """
     from interface.tools.context_pack import context_pack
 
+    repo_root = _store_repo_root()
     relevance_scores = []
     for q in queries:
         keywords = [w.lower() for w in q.split() if len(w) > 3]
-        result = context_pack(q, max_tokens=2000)
+        result = context_pack(q, max_tokens=2000, repo_root=repo_root)
         sections = result.get("sections", [])
         if not sections:
             continue
@@ -462,8 +518,7 @@ def _sample_repo_queries(n: int = 5) -> list[str]:
          itself — its own vocabulary IS the relevant one there).
     """
     try:
-        _repo_name = os.path.basename(os.getcwd())
-        _repo_specific = _PACKAGE_ROOT / "tests" / "fixtures" / f"benchmark_golden_{_repo_name}.json"
+        _repo_specific = _repo_golden_path()
         if _repo_specific.exists():
             golden = json.loads(_repo_specific.read_text(encoding="utf-8"))
             queries = [g["query"] for g in golden if g.get("query")]
@@ -492,11 +547,18 @@ def run_benchmark() -> dict:
     """Run all benchmarks and return a consolidated metrics dict."""
     from data.memory.circuit_breaker import CircuitOpenError
 
-    print("Running CogniRepo benchmark...", flush=True)
+    print("Running CogniRepo benchmark...", file=sys.stderr, flush=True)
+
+    if os.environ.get("COGNIREPO_DIR") and _store_repo_root() is None:
+        print(
+            "Warning: cannot infer the repository from COGNIREPO_DIR. Results may not match "
+            "the index. Use cd to enter the indexed repository before benchmarking.",
+            file=sys.stderr,
+        )
 
     _repo_queries = _sample_repo_queries(5)
 
-    print("  [1/7] Token reduction...", flush=True)
+    print("  [1/7] Token reduction...", file=sys.stderr, flush=True)
     try:
         token_metrics = measure_token_reduction(_repo_queries)
     except CircuitOpenError as _cb_err:
@@ -504,7 +566,7 @@ def run_benchmark() -> dict:
             f"\n⚠  Benchmark aborted at step [1/7]: CogniRepo server is under memory pressure.\n"
             f"   Error: {_cb_err}\n"
             f"   Fix:   cognirepo server restart\n",
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return {"aborted": True, "reason": "circuit_open", "detail": str(_cb_err)}
 
@@ -513,31 +575,26 @@ def run_benchmark() -> dict:
     # Previously only step 1 was guarded — a breaker trip at step 4
     # (memory recall → store_memory) escaped as a raw traceback.
     try:
-        print("  [2/7] Symbol lookup latency...", flush=True)
+        print("  [2/7] Symbol lookup latency...", file=sys.stderr, flush=True)
         _repo_symbols = _sample_repo_symbols(5)
         lookup_metrics = measure_symbol_lookup(_repo_symbols)
         grep_metrics = measure_grep_equivalent(_repo_symbols[:2])  # grep is slow; test 2
 
-        print("  [3/7] Cache speedup...", flush=True)
+        print("  [3/7] Cache speedup...", file=sys.stderr, flush=True)
         cache_metrics = measure_cache_speedup(_repo_queries[:3])
 
-        print("  [4/7] Memory recall...", flush=True)
+        print("  [4/7] Memory recall...", file=sys.stderr, flush=True)
         recall_metrics = measure_memory_recall(_benchmark_memories())
 
-        print("  [5/7] Context relevance...", flush=True)
+        print("  [5/7] Context relevance...", file=sys.stderr, flush=True)
         relevance_metrics = measure_context_relevance(_repo_queries)
 
-        print("  [6/7] Precision@k (golden set)...", flush=True)
+        print("  [6/7] Precision@k (golden set)...", file=sys.stderr, flush=True)
         precision_metrics = measure_precision_at_k()
 
-        print("  [7/7] Latency histogram...", flush=True)
+        print("  [7/7] Latency histogram...", file=sys.stderr, flush=True)
         # Use first 5 golden queries × 3 repeats — enough for p50/p95 without being slow
-        import os as _os
-        _fixtures = _PACKAGE_ROOT / "tests" / "fixtures"
-        _repo_name = _os.path.basename(_os.getcwd())
-        _repo_golden = _fixtures / f"benchmark_golden_{_repo_name}.json"
-        _generic_golden = _fixtures / "benchmark_golden.json"
-        _lat_path = _repo_golden if _repo_golden.exists() else _generic_golden
+        _lat_path = _golden_path()
         if _lat_path.exists():
             import json as _json
             golden_subset = _json.loads(_lat_path.read_text(encoding="utf-8"))[:5]
@@ -550,7 +607,7 @@ def run_benchmark() -> dict:
             f"   Partial result: token_reduction_pct={token_metrics.get('token_reduction_pct')}\n"
             f"   Error: {_cb_err}\n"
             f"   Fix:   cognirepo server restart\n",
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return {
             "aborted": True,
@@ -567,6 +624,7 @@ def run_benchmark() -> dict:
     result = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "token_reduction_pct": token_metrics["token_reduction_pct"],
+        "token_reduction_note": token_metrics.get("token_reduction_note"),
         "symbol_lookup_ms": lookup_metrics["symbol_lookup_ms"],
         "symbol_hit_rate": lookup_metrics["symbol_hit_rate"],
         "grep_ms": grep_metrics["grep_ms"],
@@ -602,17 +660,25 @@ def _save_to_history(metrics: dict) -> None:
 
 
 def load_last_run() -> dict | None:
-    """Load the most recent benchmark result from history."""
+    """Load the latest comparable benchmark from the shared history."""
     try:
         from core.config.paths import get_path
-        hist_path = get_path("benchmark_history.jsonl")
-        if not os.path.exists(hist_path):
-            return None
-        lines = Path(hist_path).read_text(encoding="utf-8").splitlines()
-        valid = [l for l in lines if l.strip()]
-        return json.loads(valid[-1]) if valid else None
-    except Exception:  # pylint: disable=broad-except
+        lines = Path(get_path("benchmark_history.jsonl")).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
         return None
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and any(
+            type(record.get(metric)) in (int, float)
+            for metric in ("symbol_lookup_ms", "token_reduction_pct")
+        ):
+            return record
+    return None
 
 
 def print_report(metrics: dict, compare: dict | None = None) -> None:
@@ -621,51 +687,59 @@ def print_report(metrics: dict, compare: dict | None = None) -> None:
     print("  CogniRepo Benchmark Report")
     print("═" * 62)
 
-    def _row(label: str, value, unit: str = "", prev=None, higher_is_better: bool = True):
+    def _row(label: str, value, unit: str = "", prev=None, fmt: str = ".1f"):
         arrow = ""
-        if prev is not None and isinstance(value, (int, float)) and isinstance(prev, (int, float)):
+        if isinstance(value, (int, float)) and isinstance(prev, (int, float)):
             diff = value - prev
-            if abs(diff) > 0.01:
-                symbol = "▲" if diff > 0 else "▼"
-                color = symbol if (diff > 0) == higher_is_better else symbol
-                arrow = f"  {color} {abs(diff):.1f}{unit} vs last run"
-        print(f"  {label:<38} {value!s:>8}{unit}{arrow}")
+            suffix = unit
+            if fmt.endswith("%"):
+                diff *= 100
+                suffix = " pp"
+            # Keep four significant digits without switching to scientific notation.
+            delta = format(Decimal(format(diff, ".4g")), "+f")
+            arrow = f"  {delta}{suffix} vs last run"
+        rendered = format(value, fmt) if isinstance(value, (int, float)) else str(value)
+        print(f"  {label:<38} {rendered:>8}{unit}{arrow}")
 
     prev = compare or {}
-    _row("Token reduction (vs raw file read)", f"{metrics['token_reduction_pct']:.1f}", "%",
-         prev.get("token_reduction_pct"))
-    _row("Symbol lookup latency (mean)",       f"{metrics['symbol_lookup_ms']:.2f}", " ms",
-         prev.get("symbol_lookup_ms"), higher_is_better=False)
-    _row("grep equivalent latency (mean)",     f"{metrics['grep_ms']:.0f}", " ms",
-         prev.get("grep_ms"), higher_is_better=False)
-    _row("Lookup speedup vs grep",             f"{metrics['lookup_speedup_vs_grep_x']:.0f}", "x",
-         prev.get("lookup_speedup_vs_grep_x"))
-    _row("Cache speedup (warm vs cold)",       f"{metrics['cache_speedup_x']:.0f}", "x",
-         prev.get("cache_speedup_x"))
-    _row("Memory recall@1",                   f"{metrics['memory_recall_at_1']:.0%}", "",
-         prev.get("memory_recall_at_1"))
-    _row("Memory recall@3",                   f"{metrics['memory_recall_at_3']:.0%}", "",
-         prev.get("memory_recall_at_3"))
-    _row("Context relevance",                 f"{metrics['context_relevance_pct']:.1f}", "%",
-         prev.get("context_relevance_pct"))
-    _row("Symbol hit rate",                   f"{metrics['symbol_hit_rate']:.0%}", "",
-         prev.get("symbol_hit_rate"))
+    _tr = metrics.get("token_reduction_pct")
+    if _tr is None:
+        _row("Token reduction (vs raw file read)", "n/a")
+        if metrics.get("token_reduction_note"):
+            print(f"    {metrics['token_reduction_note']}")
+    else:
+        _row("Token reduction (vs raw file read)", _tr, "%", prev.get("token_reduction_pct"), fmt=".1f")
+    _row("Symbol lookup latency (mean)",       metrics['symbol_lookup_ms'], " ms", prev.get("symbol_lookup_ms"), fmt=".2f")
+    _row("grep equivalent latency (mean)",     metrics['grep_ms'], " ms", prev.get("grep_ms"), fmt=".0f")
+    _row("Lookup speedup vs grep",             metrics['lookup_speedup_vs_grep_x'], "x", prev.get("lookup_speedup_vs_grep_x"), fmt=".0f")
+    _row("Cache speedup (warm vs cold)",       metrics['cache_speedup_x'], "x", prev.get("cache_speedup_x"), fmt=".0f")
+    _row("Memory recall@1",                   metrics['memory_recall_at_1'], "", prev.get("memory_recall_at_1"), fmt=".0%")
+    _row("Memory recall@3",                   metrics['memory_recall_at_3'], "", prev.get("memory_recall_at_3"), fmt=".0%")
+    _row("Context relevance",                 metrics['context_relevance_pct'], "%", prev.get("context_relevance_pct"), fmt=".1f")
+    _row("Symbol hit rate",                   metrics['symbol_hit_rate'], "", prev.get("symbol_hit_rate"), fmt=".0%")
     if "precision_at_1" in metrics:
-        _row("Precision@1 (golden set)",          f"{metrics['precision_at_1']:.0%}", "",
-             prev.get("precision_at_1"))
-        _row("Precision@3 (golden set)",          f"{metrics['precision_at_3']:.0%}", "",
-             prev.get("precision_at_3"))
+        _row("Precision@1 (golden set)",          metrics['precision_at_1'], "", prev.get("precision_at_1"), fmt=".0%")
+        _row("Precision@3 (golden set)",          metrics['precision_at_3'], "", prev.get("precision_at_3"), fmt=".0%")
     if "latency_p50_ms" in metrics:
-        _row("Latency p50",                       f"{metrics['latency_p50_ms']:.0f}", " ms",
-             prev.get("latency_p50_ms"), higher_is_better=False)
-        _row("Latency p95",                       f"{metrics['latency_p95_ms']:.0f}", " ms",
-             prev.get("latency_p95_ms"), higher_is_better=False)
-        _row("Latency p99",                       f"{metrics['latency_p99_ms']:.0f}", " ms",
-             prev.get("latency_p99_ms"), higher_is_better=False)
+        _row("Latency p50",                       metrics['latency_p50_ms'], " ms", prev.get("latency_p50_ms"), fmt=".0f")
+        _row("Latency p95",                       metrics['latency_p95_ms'], " ms", prev.get("latency_p95_ms"), fmt=".0f")
+        _row("Latency p99",                       metrics['latency_p99_ms'], " ms", prev.get("latency_p99_ms"), fmt=".0f")
 
     print("─" * 62)
     print(f"  Timestamp: {metrics['timestamp']}")
     print("═" * 62)
+
+
+def run_and_report(*, as_json: bool, compare: bool) -> None:
+    """Read history before run_benchmark appends the current result."""
+    previous = load_last_run() if compare and not as_json else None
+    metrics = run_benchmark()
+    if as_json:
+        print(json.dumps({k: v for k, v in metrics.items() if k != "_details"}, indent=2))
+    elif not metrics.get("aborted"):
+        if compare and not previous:
+            print("No previous benchmark run available.")
+        print_report(metrics, compare=previous)
 
 
 if __name__ == "__main__":
@@ -675,10 +749,4 @@ if __name__ == "__main__":
     parser.add_argument("--compare", action="store_true", help="Compare with last run")
     args = parser.parse_args()
 
-    _results = run_benchmark()
-
-    if args.json:
-        print(json.dumps({k: v for k, v in _results.items() if k != "_details"}, indent=2))
-    else:
-        _prev = load_last_run() if args.compare else None
-        print_report(_results, compare=_prev)
+    run_and_report(as_json=args.json, compare=args.compare)

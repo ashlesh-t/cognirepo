@@ -217,7 +217,7 @@ client config files for the tools you name.
 ```bash
 cognirepo mcp-setup                              # Claude Code (default)
 cognirepo mcp-setup --target claude --target cursor
-cognirepo mcp-setup --global                     # also register user-wide
+cognirepo mcp-setup --global                     # also register user-wide (claude, gemini, cursor; not vscode)
 ```
 
 ---
@@ -330,8 +330,9 @@ to `.cognirepo/hook.last`; `cognirepo doctor` warns when the last run failed or 
 outdated or a hook is missing — re-run `install-hooks` after upgrading. Files *deleted* by a commit or a
 branch switch are hidden from retrieval at once and purged after `indexing.delete_grace_secs` (default 60).
 
-**3. On demand.** `cognirepo index-repo .` (full) or `cognirepo index-repo --changed-only` (files git
-reports as changed; needs an existing complete index).
+**3. On demand.** `cognirepo index-repo .` (full) or `cognirepo index-repo --changed-only` (uncommitted
+changes **plus** the files of commits made since the commit recorded by the last successful index — so it also
+works right after `git commit`, when the working tree is clean; needs an existing complete index).
 
 ---
 
@@ -604,7 +605,7 @@ CogniRepo ships two Claude Code hooks that activate automatically when you run
 
 | Hook | Trigger | What it does |
 |------|---------|--------------|
-| `tools/behaviour_hook.py` | Every user prompt | Records the query into the behaviour tracker; emits a compact framing hint so Claude adapts its response style |
+| `tools/behaviour_hook.py` | Every user prompt | Queues the prompt (`graph/behaviour_hook_queue.jsonl`) and updates a small summary (`graph/behaviour_summary.json`), then emits a compact framing hint so Claude adapts its response style. It does not load the graph or rewrite `behaviour.json`, so it adds about 20 ms whatever the store size; the next tracker save folds the queue into `behaviour.json` |
 | `tools/sync_claude_memory.py` | Every `Write` tool call | Syncs newly written Claude memory files (`.claude/projects/.../memory/*.md`) into the semantic FAISS store |
 
 `cognirepo setup` writes both hooks into `.claude/settings.json` using the current Python

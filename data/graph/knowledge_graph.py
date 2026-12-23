@@ -39,7 +39,7 @@ import sys
 import tempfile
 import time
 import warnings
-from typing import Any
+from typing import Any, Iterable
 
 import networkx as nx
 
@@ -1240,6 +1240,15 @@ class KnowledgeGraph:
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return None
 
+    def _builtin_concept_nodes(self, ids: Iterable[str]) -> set[str]:
+        """Return candidate ids that are builtin CONCEPT nodes to skip in subgraphs."""
+        return {
+            n
+            for n in ids
+            if n.split("::")[-1] in PYTHON_BUILTINS
+            and self.G.nodes[n].get("type") == NodeType.CONCEPT
+        }
+
     def subgraph_around(
         self,
         node_id: str,
@@ -1276,17 +1285,13 @@ class KnowledgeGraph:
                 n: tuple(nx.all_neighbors(self.G, n)) for n in nodes
             },
             degrees=lambda nodes: {n: self.G.degree(n) for n in nodes},
+            skip_nodes=self._builtin_concept_nodes,
         )
         rank = {n: i for i, n in enumerate(ordered)}
 
         nodes = []
         for n in ordered:
-            d = self.G.nodes[n]
-            # Skip builtin names — they add noise, not signal, to neighbourhoods
-            bare = n.split("::")[-1]
-            if d.get("type") == "CONCEPT" and bare in PYTHON_BUILTINS:
-                continue
-            entry = dict(d)
+            entry = dict(self.G.nodes[n])
             entry["node_id"] = n
             nodes.append(entry)
 

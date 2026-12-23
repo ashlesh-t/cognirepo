@@ -95,6 +95,14 @@ def make_node_id(entity_type: str, name: str, file: str | None = None) -> str:
     return f"{etype.lower()}::{name}"
 
 
+def behaviour_key(name: str, file: str | None = None) -> str:
+    """Key hit counts are recorded and looked up under: always file-qualified, for every symbol
+    type (make_node_id drops the file for constants/variables, so those would share counts)."""
+    if name and file:
+        return f"{file}::{name}"
+    return name or file or ""
+
+
 def node_id_from_symbol_record(symbol: dict, file_path: str) -> str:
     """
     Convenience wrapper for ASTIndexer symbol records.
@@ -112,6 +120,7 @@ def bounded_subgraph_bfs(
     hub_degree_limit: int,
     adjacency: Callable[[list[str]], dict[str, Iterable[str]]],
     degrees: Callable[[Iterable[str]], dict[str, int]],
+    skip_nodes: Callable[[Iterable[str]], set[str]] | None = None,
 ) -> tuple[list[str], bool]:
     """Deterministic bounded BFS around ``start`` for the subgraph tools (#467).
 
@@ -127,11 +136,15 @@ def bounded_subgraph_bfs(
 
     ``adjacency`` maps each frontier node to its in- and out-neighbours in one
     batched call (the SQLite backend must not issue one query per node), and
-    ``degrees`` maps a batch of node ids to their total degree. Nodes whose
-    degree exceeds ``hub_degree_limit`` are never visited; the hub limit alone
-    does not set ``truncated``. ``truncated`` reports that the node cap stopped
-    the expansion with candidates still waiting — reaching the cap exactly on
-    the last reachable node is a complete result, not a truncation.
+    ``degrees`` maps a batch of node ids to their total degree. ``skip_nodes``,
+    when provided, maps a batch of candidate ids to a set of neighbours that
+    should be excluded during expansion (e.g. builtin ``CONCEPT`` nodes) so
+    they neither enter ``visited`` nor consume ``max_nodes`` slots; ``start``
+    itself is always kept. Nodes whose degree exceeds ``hub_degree_limit`` are
+    never visited; neither skipped nodes nor the hub limit alone set
+    ``truncated``. ``truncated`` reports that the node cap stopped the
+    expansion with candidates still waiting — reaching the cap exactly on the
+    last reachable node is a complete result, not a truncation.
 
     Returns ``(ordered_nodes, truncated)``; ``ordered_nodes`` always starts with
     ``start`` and is ordered by ``(hop, -degree, node_id)``.
@@ -157,10 +170,14 @@ def bounded_subgraph_bfs(
                     candidates[neighbour] = None
         if not candidates:
             break
-        candidate_degrees = degrees(candidates)
+        skipped = skip_nodes(candidates) if skip_nodes is not None else set()
+        kept_candidates = [n for n in candidates if n not in skipped] if skipped else list(candidates)
+        if not kept_candidates:
+            break
+        candidate_degrees = degrees(kept_candidates)
         ranked = sorted(
             (
-                n for n in candidates
+                n for n in kept_candidates
                 if candidate_degrees.get(n, 0) <= hub_degree_limit
             ),
             key=lambda n, cd=candidate_degrees: (-cd.get(n, 0), n),

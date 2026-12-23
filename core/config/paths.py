@@ -69,8 +69,9 @@ def get_global_path(subpath: str) -> str:
     Get an absolute path under the global ~/.cognirepo/ directory.
     Creates the parent directory if needed.
     """
+    from core.config.atomic import ensure_private_dir  # pylint: disable=import-outside-toplevel
     full_path = os.path.join(get_global_dir(), subpath)
-    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    ensure_private_dir(os.path.dirname(full_path))   # 0700: what lives here is the user's own (#352)
     return full_path
 
 def get_orgs_path() -> str:
@@ -135,6 +136,13 @@ def repo_root_for(start: str, store: str) -> str:
     if local and os.path.abspath(local) == os.path.abspath(store):
         return os.path.dirname(os.path.abspath(local))
     return abs_start
+
+
+def store_from_env(store: str) -> bool:
+    """True when *store* is the one named by ``COGNIREPO_DIR``: chosen by the user, not found in
+    the working tree, so the directory holding it need not be the repository (#558)."""
+    env_dir = os.environ.get("COGNIREPO_DIR")
+    return bool(env_dir) and os.path.realpath(env_dir) == os.path.realpath(store)
 
 
 def get_cognirepo_dir() -> str:

@@ -29,9 +29,13 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from core.config.atomic import atomic_json_dump
+from core.config.atomic import atomic_json_dump, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.lock import store_lock
 from intelligence.retrieval.hybrid import hybrid_retrieve, episodic_bm25_filter, is_index_cold, MAX_QUERY_LEN
+from intelligence.retrieval.abbreviations import expand_abbreviations
+from intelligence.retrieval.typo_correction import (
+    correct_typos, has_typo_candidates, index_vocabulary,
+)
 from intelligence.retrieval.query_enhancer import enhance_query
 
 _logger = logging.getLogger(__name__)
@@ -202,7 +206,13 @@ def _last_context_lock(save_dir: str):
     return store_lock(timeout=_LAST_CONTEXT_LOCK_TIMEOUT, lock_path=os.path.join(save_dir, ".last_context.lock"))
 
 
-def _autosave_context(result: dict) -> None:
+def _resolve_repo_name(cfg: dict, repo_root: str | None = None) -> str:
+    """Return configured project_name or fall back to target repo directory name."""
+    target = os.path.abspath(repo_root) if repo_root else os.getcwd()
+    return cfg.get("project_name") or os.path.basename(target)
+
+
+def _autosave_context(result: dict, repo_root: str | None = None) -> None:
     """Write context_pack result to ~/.cognirepo/<repo>/last_context.json (best-effort)."""
     try:
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -214,10 +224,10 @@ def _autosave_context(result: dict) -> None:
             cfg = json.load(f)
         if not cfg.get("autosave_context", True):
             return
-        repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+        repo_name = _resolve_repo_name(cfg, repo_root)
         # Cross-agent handoff path: intentionally outside .cognirepo/ so sibling agents can read it
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
-        os.makedirs(save_dir, exist_ok=True)
+        ensure_private_dir(save_dir)   # ~/.cognirepo/<repo>/ holds the last query: 0700 (#352)
         org_graph_summary = None
         try:
             from data.graph.org_graph import get_org_graph  # pylint: disable=import-outside-toplevel
@@ -232,12 +242,16 @@ def _autosave_context(result: dict) -> None:
             **result,
         }
         with _last_context_lock(save_dir):
-            atomic_json_dump(os.path.join(save_dir, "last_context.json"), out, indent=2, fsync=False)  # best-effort autosave
+            atomic_json_dump(os.path.join(save_dir, "last_context.json"), out, indent=2, fsync=False, mode=PRIVATE_FILE_MODE)  # best-effort autosave
     except Exception:  # pylint: disable=broad-except
         pass  # autosave is always best-effort
 
 
-def save_query_context(query: str, tool: str = "search") -> None:
+def save_query_context(
+    query: str,
+    tool: str = "search",
+    repo_root: str | None = None,
+) -> None:
     """
     Write a minimal query snapshot to last_context.json for cross-session handoff.
 
@@ -258,9 +272,9 @@ def save_query_context(query: str, tool: str = "search") -> None:
             cfg = json.load(f)
         if not cfg.get("autosave_context", True):
             return
-        repo_name = cfg.get("project_name", os.path.basename(os.getcwd()))
+        repo_name = _resolve_repo_name(cfg, repo_root)
         save_dir = os.path.join(os.path.expanduser("~"), ".cognirepo", repo_name)
-        os.makedirs(save_dir, exist_ok=True)
+        ensure_private_dir(save_dir)   # ~/.cognirepo/<repo>/ holds the last query: 0700 (#352)
         ctx_path = os.path.join(save_dir, "last_context.json")
 
         # Read-modify-write: the existing snapshot is read INSIDE the lock. Reading it before the
@@ -286,7 +300,7 @@ def save_query_context(query: str, tool: str = "search") -> None:
                 # Preserve sections from context_pack if present; default to empty
                 "sections": existing.get("sections", []),
             }
-            atomic_json_dump(ctx_path, out, indent=2, fsync=False)  # best-effort autosave
+            atomic_json_dump(ctx_path, out, indent=2, fsync=False, mode=PRIVATE_FILE_MODE)  # best-effort autosave
     except Exception:  # pylint: disable=broad-except
         pass
 
@@ -378,6 +392,20 @@ def context_pack(
         retrieval_query = _enhanced.text
     except Exception:  # pylint: disable=broad-except
         retrieval_query = query
+    # Expand common abbreviations (ctx, tmpl, cfg, ...) so "tmpl rendering" also
+    # finds render_template (#504). The original words stay in the query.
+    retrieval_query = expand_abbreviations(retrieval_query)
+    _abbrev_expanded = retrieval_query != (_enhanced.text if _enhanced else query)
+    # Append the likely spelling of misspelt words ("reqeust" -> "request"),
+    # matched against the indexed symbol and file names (#505).
+    # The vocabulary is cached and only read when some word could be a typo.
+    _vocabulary, _known_words = (
+        index_vocabulary() if include_symbols and has_typo_candidates(retrieval_query)
+        else (frozenset(), frozenset())
+    )
+    _before_typos = retrieval_query
+    retrieval_query = correct_typos(retrieval_query, _vocabulary, _known_words)
+    _typo_corrected = retrieval_query != _before_typos
 
     # ── 1. hybrid retrieval (semantic + AST) — two-bucket architecture ──────
     _retrieval_mode = "hybrid"
@@ -404,7 +432,12 @@ def context_pack(
             bool(code_hits)
             and not doc_intent
             and max((c.get("vector_score", 0.0) for c in code_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
-            and not _query_overlaps_hits(query, code_hits)
+            # Only 1-edit corrections count here: a 2-edit guess ("cooking" -> "cookie") must
+            # not turn an off-topic query into a match.
+            and not _query_overlaps_hits(
+                correct_typos(expand_abbreviations(query), _vocabulary, _known_words, max_edits=1),
+                code_hits,
+            )
         )
         if _gibberish:
             result = {
@@ -419,7 +452,7 @@ def context_pack(
                     "different keywords, or fall back to grep."
                 ),
             }
-            _autosave_context(result)
+            _autosave_context(result, repo_root=repo_root)
             return result
 
         # ── BM25 boost: re-rank when FAISS confidence is in the low-confidence gap ──
@@ -460,7 +493,7 @@ def context_pack(
                         "If the repo is freshly initialised, try `cognirepo seed --from-git` first."
                     ),
                 }
-                _autosave_context(result)
+                _autosave_context(result, repo_root=repo_root)
                 return result
 
         # For doc-intent queries, allow other_hits up to 40% budget
@@ -613,12 +646,20 @@ def context_pack(
     if _enhanced and _enhanced.was_enhanced:
         result["enhanced_query"] = _enhanced.text
         result["enhancement_method"] = _enhanced.method
+    _local_methods = [
+        m for m, used in (("ABBREVIATION", _abbrev_expanded), ("TYPO", _typo_corrected)) if used
+    ]
+    if _local_methods:
+        result["enhanced_query"] = retrieval_query
+        if _enhanced and _enhanced.was_enhanced:
+            _local_methods.insert(0, _enhanced.method)
+        result["enhancement_method"] = "+".join(_local_methods)
     if include_symbols and _cold_index and not sections:
         result["status"] = "index_empty"
         result["suggestion"] = "run `cognirepo index-repo .` first"
     if delegation_hints:
         result["delegation_hints"] = delegation_hints
-    _autosave_context(result)
+    _autosave_context(result, repo_root=repo_root)
     return result
 
 
@@ -668,7 +709,7 @@ def _file_mode_context(file_path: str, max_tokens: int, window_lines: int, repo_
         "sections": sections,
         "truncated": token_budget <= 0,
     }
-    _autosave_context(result)
+    _autosave_context(result, repo_root=repo_root)
     return result
 
 

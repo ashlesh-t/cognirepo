@@ -69,6 +69,8 @@ def _print_results(results):
                 print(r.get("text", r))
                 if "importance" in r:
                     print("  importance:", r["importance"])
+                if r.get("archived"):
+                    print("  archived: yes (moved out by prune --archive)")
             else:
                 print(r)
     else:
@@ -125,6 +127,12 @@ def _exit_store_unreadable(exc: StoreUnreadableError) -> None:
     sys.exit(1)
 
 
+def _exit_empty_text(what: str, example: str) -> None:
+    """Usage error (exit 2): empty text is never stored or searched; nothing was written."""
+    print(f"cognirepo: {what} is empty. Run: {example}", file=sys.stderr)
+    sys.exit(2)
+
+
 def _direct_store(text, source, global_scope=False):
     """Call store_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
@@ -138,7 +146,7 @@ def _direct_store(text, source, global_scope=False):
     return store_memory(text, source)
 
 
-def _direct_retrieve(query, top_k, global_scope=False):
+def _direct_retrieve(query, top_k, global_scope=False, include_archived=False):
     """Call retrieve_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
     if global_scope:
@@ -156,7 +164,7 @@ def _direct_retrieve(query, top_k, global_scope=False):
         return results[:top_k]
     from interface.tools.retrieve_memory import retrieve_memory  # pylint: disable=import-outside-toplevel
     record_action("retrieve")
-    return retrieve_memory(query, top_k)
+    return retrieve_memory(query, top_k, include_archived=include_archived)
 
 
 def _direct_search(query):
@@ -666,6 +674,15 @@ def _cmd_coverage() -> int:
     return 0
 
 
+def _warn_if_foreign_store(index_data: dict) -> None:
+    """Warn on stderr when the local .cognirepo/ was copied from another repo (#558)."""
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    warning = foreign_store_warning(index_data, get_cognirepo_dir())
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
 def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: bool = False) -> int:
     """
     Run system health checks. Returns exit code 0 (all pass) or 1 (any fail).
@@ -733,18 +750,42 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _client = _chromadb.PersistentClient(path=_chroma_path)
             _col = _client.get_or_create_collection("cognirepo")
             _chroma_count = _col.count()
-            _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
-            _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
+            _prior_memories = False
+            try:
+                from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+                _prior_memories = chroma_had_prior_memories(_chroma_path)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            if _chroma_count == 0 and _prior_memories:
+                _warn(
+                    "ChromaDB (semantic text) — 0 vectors (store was missing or emptied after memories were previously stored)",
+                    "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+                )
+            else:
+                _chroma_hint = " (run: cognirepo store-memory or cognirepo seed)" if _chroma_count == 0 else ""
+                _ok(f"ChromaDB (semantic text) — {_chroma_count} vectors{_chroma_hint}")
             if verbose:
                 print(f"       {os.path.abspath(_chroma_path)}")
         except Exception as exc:  # pylint: disable=broad-except
             _fail(f"ChromaDB (semantic text) — {exc}", "Run: pip install chromadb")
             issues += 1
     else:
-        _warn(
-            "ChromaDB (semantic text) — not found (0 vectors)",
-            "Run: cognirepo init  to create the collection",
-        )
+        _prior_memories = False
+        try:
+            from core.vector_db.chroma_adapter import chroma_had_prior_memories  # pylint: disable=import-outside-toplevel
+            _prior_memories = chroma_had_prior_memories(_chroma_path)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        if _prior_memories:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors; store is missing after memories were previously stored)",
+                "Restore vector_db/chroma from backup; without a backup, store memories again with: cognirepo store-memory",
+            )
+        else:
+            _warn(
+                "ChromaDB (semantic text) — not found (0 vectors)",
+                "Run: cognirepo init  to create the collection",
+            )
 
     # ── Check 3: Knowledge graph ──────────────────────────────────────────────
     try:
@@ -851,6 +892,11 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _ast_data = json.load(_af)
             _ast_files = _ast_data.get("files", {})
             _sym_count = sum(len(v.get("symbols", [])) for v in _ast_files.values())
+            from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+            from core.config.paths import get_cognirepo_dir as _store_dir  # pylint: disable=import-outside-toplevel
+            _foreign = foreign_store_warning(_ast_data, _store_dir())
+            if _foreign:
+                _warn(f"AST index — {_foreign.rsplit(' Run: ', 1)[0]}", "Run: cognirepo index-repo .")
             if _sym_count == 0 and len(_ast_files) > 0:
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
@@ -1154,6 +1200,19 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         import fastembed as _fe  # pylint: disable=import-outside-toplevel
         _fe_ver = getattr(_fe, "__version__", "unknown")
         _ok(f"fastembed — v{_fe_ver} importable")
+        # Check 13b (#501): is the model itself cached? Looks at the disk only, never downloads.
+        from data.memory.embeddings import (  # pylint: disable=import-outside-toplevel
+            EMBED_MODEL_NAME, embedding_cache_dir, find_cached_model,
+        )
+        _model_path = find_cached_model()
+        if _model_path:
+            _ok(f"Embedding model — {EMBED_MODEL_NAME} cached in {embedding_cache_dir()}")
+        else:
+            _warn(
+                f"Embedding model — {EMBED_MODEL_NAME} not cached in {embedding_cache_dir()}",
+                "It is downloaded (~90 MB) on first use. Offline, set FASTEMBED_CACHE_PATH "
+                "to a directory that already holds it.",
+            )
     except ImportError:
         _fail(
             "fastembed — not installed",
@@ -1330,8 +1389,8 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
         if _children3:
             _calls_api_edges = sum(
                 1 for _c in _children3
-                for _nb in _og3.G.successors(_c)
-                if _og3.G[_c][_nb].get("kind") == "CALLS_API"
+                for _, _nb, _ed in _og3.G.out_edges(_c, data=True)
+                if _ed.get("kind") == "CALLS_API"
             )
             if _calls_api_edges == 0:
                 _warn(
@@ -1581,6 +1640,24 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
             _ok(f"Install — metadata version matches ({_ver})")
     except Exception as _exc:  # pylint: disable=broad-except
         logger.debug("doctor: metadata version check failed: %s", _exc)
+
+    # ── Check 25: private state readable by other users (#352) ───────────────
+    try:
+        from core.security.permissions import loose_private_paths  # pylint: disable=import-outside-toplevel
+        _loose = loose_private_paths()
+        if _loose:
+            _shown = " ".join(shlex.quote(p) for p, _m, _w in _loose[:8])
+            _warn(
+                f"Permissions — {len(_loose)} private path(s) can be read by other users on this machine "
+                f"(e.g. {os.path.basename(_loose[0][0])} is {oct(_loose[0][1])[2:]})",
+                f"Run: chmod go-rwx {_shown}"
+                + (" ..." if len(_loose) > 8 else "")
+                + "  (CogniRepo also tightens each one the next time it writes it)",
+            )
+        elif verbose:
+            _ok("Permissions — private state is user-only")
+    except Exception as _exc:  # pylint: disable=broad-except
+        logger.debug("doctor: permissions check failed: %s", _exc)
 
     # ── Check N: AI tool MCP configs (informational, not failures) ───────────
     _tool_checks = [
@@ -2419,8 +2496,9 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
     from core.security.migrate import migrate  # pylint: disable=import-outside-toplevel
     enabled = get_storage_config()[0]
     if not decrypt and not enabled:
-        print("storage.encrypt is off in .cognirepo/config.json — turn it on first, otherwise the "
-              "next save would write these stores back as plaintext.")
+        print("storage.encrypt is off in .cognirepo/config.json, so the next save would write these stores "
+              'back as plaintext. Set "storage": {"encrypt": true} in that file (see docs/CONFIGURATION.md), '
+              "then run: cognirepo encrypt-stores")
         return 1
     if decrypt and enabled:
         print("note: storage.encrypt is still on, so the next save will re-encrypt these stores.")
@@ -2430,6 +2508,98 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
     if not results:
         print("  nothing to migrate")
     return 1 if any(r.action in ("failed", "skipped") for r in results) else 0
+
+
+def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[str] | None" = None) -> int:
+    """List (and with --delete remove) keychain entries left by deleted projects (#560).
+
+    Dry run by default. A key is removed only when every store recorded for it is certainly gone;
+    a store that is only unreachable (unplugged drive, unmounted share, unreadable folder) keeps its
+    key out of a bulk delete, and ids without a record are removed only when named with --id.
+    Exit 1 on a refusal, an unknown id, an unanswerable prompt or a failure.
+    """
+    from core.security import key_owners  # pylint: disable=import-outside-toplevel
+    try:
+        candidates = key_owners.find_candidates()
+        unrecorded = key_owners.find_unrecorded()
+    except ImportError as exc:
+        print(str(exc))
+        return 1
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"could not read the keychain: {exc}")
+        return 1
+    orphans = [c for c in candidates if not c.unreachable]
+    unreachable = [c for c in candidates if c.unreachable]
+
+    warned: list[str] = []
+    if ids:
+        targets = []
+        problems = 0
+        for key_id in dict.fromkeys(ids):
+            reason = key_owners.refusal(key_id)
+            if reason:
+                print(f"  kept       {key_id}  ({reason})")
+                problems += 1
+            else:
+                try:
+                    present = key_owners.has_entry(key_id)
+                except Exception as exc:  # pylint: disable=broad-except
+                    print(f"could not read the keychain: {exc}")
+                    return 1
+                if not present:
+                    print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
+                    problems += 1
+                    continue
+                targets.append(key_id)
+                if key_owners.unreachable_stores(key_id):
+                    warned.append(key_id)
+        if problems:
+            return 1
+    else:
+        targets = [o.key_id for o in orphans]
+
+    for o in orphans:
+        print(f"  orphaned   {o.key_id}  (store gone: {', '.join(o.stores)})")
+    for o in unreachable:
+        print(f"  unreachable {o.key_id}  (cannot confirm the store is gone: {', '.join(o.stores)}; "
+              "a drive or share may be unmounted. Kept by --delete; remove only with --id)")
+    if unrecorded is None:
+        print("  this keyring backend cannot list its entries, so keys made before owners were recorded "
+              "are not shown; remove one by name with --id")
+    else:
+        for key_id in unrecorded:
+            print(f"  unknown    {key_id}  (no owner on record; remove only with --id if you are sure "
+                  "its project is gone)")
+    if not candidates and not unrecorded:
+        print("  no orphaned keys")
+    if not targets:
+        return 0
+    caution = (" Data encrypted with a removed key can never be read again. A project that was moved "
+               "must be opened at its new path first, or its key looks orphaned.")
+    if warned:
+        caution += (f" {len(warned)} of them belong to a store that may only be unreachable "
+                    "(a drive or share not mounted): mount it first if it still exists.")
+    if not delete:
+        print(f"\n{len(targets)} key(s) can be removed. Run with --delete to remove them.{caution}")
+        return 0
+    if not assume_yes:
+        try:
+            answer = input(f"Remove {len(targets)} key(s) from the keychain?{caution} [y/N] ").strip().lower()
+        except EOFError:
+            print("\nnothing removed: no terminal to confirm; add --yes to remove without asking")
+            return 1
+        if answer not in ("y", "yes"):
+            print("nothing removed")
+            return 0
+    failed = 0
+    for key_id in targets:
+        try:
+            key_owners.delete_key(key_id)
+            print(f"  removed    {key_id}")
+        except Exception as exc:  # pylint: disable=broad-except
+            failed += 1
+            print(f"  failed     {key_id}  ({exc})")
+    return 1 if failed else 0
 
 
 def _cmd_prime(as_json: bool = False) -> None:
@@ -2672,7 +2842,8 @@ def _enter_index_target(args) -> "str | None":
     """
     target = os.path.abspath(args.path)
     if not os.path.isdir(target):
-        print(f"Error: index-repo: not a directory: {args.path}", file=sys.stderr)
+        print(f"Error: index-repo: not a directory: {target}. "
+              "Run: cognirepo index-repo . (inside your repo) or cognirepo index-repo /path/to/repo", file=sys.stderr)
         _remove_lock_file(args.remove_lock)
         sys.exit(1)
     if os.path.samefile(target, os.getcwd()):
@@ -3180,6 +3351,62 @@ def _write_last_indexed_sha(repo_path: str) -> None:
         pass  # non-git repos silently skip
 
 
+def _last_indexed_commit(repo_path: str) -> "str | None":
+    """The commit the index was last built from, or ``None`` when nothing usable is recorded.
+
+    ``index/last_indexed.json`` is preferred: the CLI writes it only after a full index or a
+    ``--changed-only`` run that dropped no files, so it is the last *successfully* indexed
+    commit. ``index/manifest.json`` is the fallback for stores that never wrote it; every AST
+    save (full runs, ``--files``, ``--changed-only``, the watcher) stamps ``git_commit`` with
+    HEAD when the save began, including partial/failed incremental runs, so it must not
+    override a successful-run record or a failed file would never be retried.
+
+    The value must still resolve here: after a rebase the recorded commit may be unreachable, and
+    diffing against it would describe a history the caller is no longer on.
+    """
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    for sub_path, key in (
+        ("index/last_indexed.json", "commit_sha"),
+        ("index/manifest.json", "git_commit"),
+    ):
+        try:
+            with open(get_path(sub_path), encoding="utf-8") as fh:
+                recorded = str(json.load(fh).get(key) or "").strip()
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if not recorded or recorded == "unknown":
+            continue
+        try:
+            sha = _sp.check_output(
+                ["git", "rev-parse", "--verify", "--quiet", f"{recorded}^{{commit}}"],
+                cwd=repo_path, text=True, stderr=_sp.DEVNULL,
+            ).strip()
+        except (_sp.CalledProcessError, FileNotFoundError):
+            continue
+        if sha:
+            return sha
+    return None
+
+
+def _is_ancestor(ancestor: str, descendant: str, repo_path: str) -> bool:
+    """True if *ancestor* is reachable from *descendant* (``git merge-base --is-ancestor``)."""
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    try:
+        return _sp.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=repo_path, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, check=False,
+        ).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def _git_name_only(*args: str, repo_path: str) -> "list[str]":
+    """Run ``git <args>`` and return its NUL-separated file names (relative to *repo_path*)."""
+    import subprocess as _sp  # pylint: disable=import-outside-toplevel
+    out = _sp.check_output(["git", *args], cwd=repo_path, stderr=_sp.DEVNULL)
+    return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
 def _watcher_service_argv(repo: str) -> "list[str]":
     """Command a service manager runs: ``watch --serve`` in the foreground, no fork."""
     import shutil  # pylint: disable=import-outside-toplevel
@@ -3602,6 +3829,7 @@ def _print_help() -> None:
     _row("setup-env",         "(deprecated) Interactive wizard to set and verify API keys")
     _row("org",               "Manage local repository organizations (cross-repo context)")
     _row("org link-repos",   "Declare dependency edge between two repos in org graph")
+    _row("org unlink-repos", "Remove a dependency edge between two repos")
     _row("org graph",        "Print org-level bidirectional dependency graph")
     _row("list",              "List / inspect / stop running watcher daemons")
     _row("install-hooks",      "Install git hooks (commit/checkout/merge/rebase) for incremental reindex")
@@ -3738,7 +3966,7 @@ def _cmd_repos(args) -> int:
     if cmd == "add":
         path = os.path.abspath(args.path)
         if not os.path.isdir(path):
-            print(f"repos add: not a directory: {path}", file=sys.stderr)
+            print(f"repos add: not a directory: {path}. Run: cognirepo repos add /path/to/repo", file=sys.stderr)
             return 1
         path = repo_registry.root_of(path)
         if not repo_registry.is_initialised(path):
@@ -4251,6 +4479,9 @@ def _enter_repo_root(args) -> None:
         args.scope = os.path.abspath(args.scope.replace("\\", os.sep))
     if args.command == "seed" and args.path != ".":
         args.path = os.path.abspath(args.path)
+    if args.command == "benchmark" and os.environ.get("COGNIREPO_DIR"):
+        # Keep a relative store such as ../.cognirepo anchored to the caller's directory.
+        os.environ["COGNIREPO_DIR"] = os.path.abspath(os.environ["COGNIREPO_DIR"])
     os.chdir(root)
 
 #: Commands that only exist to configure or test calling a model. `cognirepo ask` answers from the local index and
@@ -4297,8 +4528,13 @@ def main():
             _stream.reconfigure(errors="replace")
         except (AttributeError, ValueError, OSError):
             pass
+    from data.memory.embeddings import EmbeddingModelUnavailable
     try:
         _main()
+    except EmbeddingModelUnavailable as exc:
+        # no cached model and no network: one actionable line instead of fastembed's traceback (#500)
+        print(f"cognirepo: {exc}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted, closing gracefully.")
         # 130 = 128 + SIGINT, what a shell reports for an interrupted command. Exit 0 told `cmd && next` and CI
@@ -4439,6 +4675,9 @@ def _main():
                        help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
+    p_ret.add_argument("--include-archived", action="store_true",
+                       help="Also list memories moved out by `prune --archive` (keyword match, "
+                            "marked archived)")
 
     # user-prefs
     p_prefs = sub.add_parser("user-prefs", help="View/set global user preferences (~/.cognirepo/)")
@@ -4591,8 +4830,13 @@ def _main():
         action="store_true",
         default=False,
         help=(
-            "Auto-detect changed files via git (git diff --name-only HEAD + "
-            "untracked files) and reindex only those. Ideal for post-commit hooks."
+            "Re-index everything changed since the last index: uncommitted edits "
+            "(git diff --name-only HEAD + untracked files) plus every file touched by "
+            "commits made after the commit recorded by the last successful index "
+            "(index/last_indexed.json commit_sha, else index/manifest.json git_commit). "
+            "When that commit is missing, no longer resolves, or is not an ancestor of "
+            "HEAD, and no source file changed in the working tree, the last commit is "
+            "used (HEAD~1..HEAD). Ideal for post-commit hooks."
         ),
     )
     p_idx.add_argument(
@@ -4821,6 +5065,19 @@ def _main():
     p_encstores.add_argument("--dry-run", action="store_true", default=False,
                              help="Show what would change without writing.")
 
+    # keys — keychain entries left behind by deleted projects (#560)
+    p_keys = sub.add_parser("keys", help="Manage encryption keys in the OS keychain")
+    keys_sub = p_keys.add_subparsers(dest="keys_command")
+    p_keys_prune = keys_sub.add_parser(
+        "prune", help="List keys whose project store is gone; --delete removes them after confirmation")
+    p_keys_prune.add_argument("--delete", action="store_true", default=False,
+                              help="Remove the listed orphaned keys (asks first).")
+    p_keys_prune.add_argument("--yes", action="store_true", default=False,
+                              help="With --delete: do not ask for confirmation.")
+    p_keys_prune.add_argument("--id", dest="ids", action="append", metavar="KEY_ID",
+                              help="Remove only this key id (repeatable); also how to remove a key "
+                                   "made before owners were recorded.")
+
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
     p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
@@ -4869,6 +5126,18 @@ def _main():
         "--type", dest="edge_type", default="IMPORTS",
         choices=["IMPORTS", "CALLS_API", "SHARES_SCHEMA"],
         help="Edge kind (default: IMPORTS)",
+    )
+
+    p_org_unlink_repos = org_sub.add_parser(
+        "unlink-repos",
+        help="Remove a dependency edge between two repos in the org graph",
+    )
+    p_org_unlink_repos.add_argument("repo_a", help="Source repo path")
+    p_org_unlink_repos.add_argument("repo_b", help="Destination repo path")
+    p_org_unlink_repos.add_argument(
+        "--type", dest="edge_type", default=None,
+        choices=["IMPORTS", "CALLS_API", "SHARES_SCHEMA"],
+        help="Only remove this edge kind (default: any)",
     )
 
     p_org_graph = org_sub.add_parser("graph", help="Print the org dependency graph")
@@ -5126,7 +5395,7 @@ def _main():
 
     # ── init guard: require .cognirepo/config.json for all storage commands ──
     _INIT_EXEMPT = {"init", "setup", "doctor", "migrate-config", "setup-env", "metrics",
-                    "list", "delete", "ui", "repos", "daemon", "agents", "models", None}
+                    "list", "delete", "ui", "repos", "daemon", "agents", "models", "keys", None}
     if args.command not in _INIT_EXEMPT:
         import pathlib  # pylint: disable=import-outside-toplevel
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -5355,20 +5624,25 @@ def _main():
             from intelligence.indexer.language_registry import supported_extensions  # pylint: disable=import-outside-toplevel
             _supported_exts = set(supported_extensions())  # COGNIREPO-154: one source of truth
             _remove_lock = getattr(args, "remove_lock", None)
+            _repo = os.path.abspath(getattr(args, "path", "."))
             try:
                 try:
                     # staged + unstaged changes relative to HEAD. --no-renames: with rename detection
                     # (git's default) a `git mv` lists only the NEW path, so the old path's symbols
                     # were never tombstoned (COG-34). Now it is one deletion plus one addition.
-                    _diff = _sp.check_output(
-                        ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"],
-                        stderr=_sp.DEVNULL,
-                    ).decode("utf-8", "surrogateescape").split("\0")
-                    # untracked files (new files not yet committed)
-                    _untracked = _sp.check_output(
-                        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                        stderr=_sp.DEVNULL,
-                    ).decode("utf-8", "surrogateescape").split("\0")
+                    # --relative keeps paths relative to the indexed directory (not the git
+                    # top-level) when PATH is a subdirectory.
+                    _diff = _git_name_only(
+                        "diff", "--no-renames", "--relative", "--name-only", "-z", "HEAD",
+                        repo_path=_repo,
+                    )
+                    # untracked files (new files not yet committed); already relative to _repo
+                    _untracked = _git_name_only(
+                        "ls-files", "--others", "--exclude-standard", "-z", repo_path=_repo,
+                    )
+                    _head = _sp.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=_repo, text=True, stderr=_sp.DEVNULL,
+                    ).strip()
                 except (_sp.CalledProcessError, FileNotFoundError):
                     # COGNIREPO-155: fail honestly — no silent "fallback", no last-indexed sha.
                     print(
@@ -5378,13 +5652,48 @@ def _main():
                         file=sys.stderr,
                     )
                     sys.exit(1)
+                # Source files touched in the working tree. Untracked non-source files (README, the
+                # store's own .gitignore) must not count as "dirty" here, or the post-commit case
+                # below would never be reached.
+                _worktree = [f for f in _diff + _untracked if os.path.splitext(f)[1] in _supported_exts]
+                # COG-156: the post-commit case. Right after `git commit` the working tree is clean,
+                # so `git diff HEAD` lists nothing — diff against the commit the index was last built
+                # from instead. With no usable recorded commit and no working-tree source changes, fall
+                # back to the last commit (`HEAD~1..HEAD`, or the root commit's files).
+                _committed: list[str] = []
+                _base = _last_indexed_commit(_repo)
+                try:
+                    if _base == _head:
+                        pass  # index already records HEAD; only working-tree edits are new
+                    elif _base and _is_ancestor(_base, _head, _repo):
+                        _committed = _git_name_only(
+                            "diff", "--no-renames", "--relative", "--name-only", "-z",
+                            f"{_base}..HEAD", repo_path=_repo,
+                        )
+                    elif not _worktree:
+                        try:
+                            _committed = _git_name_only(
+                                "diff", "--no-renames", "--relative", "--name-only", "-z",
+                                "HEAD~1", "HEAD", repo_path=_repo,
+                            )
+                        except _sp.CalledProcessError:
+                            # Root commit: `HEAD~1` does not exist; diff-tree --root lists its files.
+                            _committed = _git_name_only(
+                                "diff-tree", "--root", "--no-renames", "--relative",
+                                "--no-commit-id", "-r", "--name-only", "-z",
+                                "HEAD", repo_path=_repo,
+                            )
+                except (_sp.CalledProcessError, FileNotFoundError):
+                    _committed = []  # base commit gone (shallow clone / GC) — index what we can
+                # De-duplicate: a file committed and then edited again appears in both sets.
+                _paths = list(dict.fromkeys(_diff + _untracked + _committed))
                 _changed = [
-                    f for f in _diff + _untracked
+                    f for f in _paths
                     if f and os.path.splitext(f)[1] in _supported_exts and os.path.isfile(f)
                 ]
                 # Files deleted since HEAD (COGNIREPO-169): handed over as paths that are not on disk.
                 _deleted = [
-                    f for f in _diff
+                    f for f in _paths
                     if f and os.path.splitext(f)[1] in _supported_exts and not os.path.exists(f)
                 ]
                 if _changed or _deleted:
@@ -5446,17 +5755,8 @@ def _main():
         return
 
     if args.command == "benchmark":
-        from interface.tools.benchmark import run_benchmark, print_report, load_last_run  # pylint: disable=import-outside-toplevel
-        metrics = run_benchmark()
-        if metrics.get("aborted"):
-            # run_benchmark already printed the abort reason + partial result;
-            # the full report would KeyError on the missing metric fields.
-            return
-        if args.json:
-            print(json.dumps({k: v for k, v in metrics.items() if k != "_details"}, indent=2))
-        else:
-            prev = load_last_run() if args.compare else None
-            print_report(metrics, compare=prev)
+        from interface.tools.benchmark import run_and_report  # pylint: disable=import-outside-toplevel
+        run_and_report(as_json=args.json, compare=args.compare)
         return
 
     if args.command == "migrate-config":
@@ -5651,6 +5951,12 @@ def _main():
         _cmd_prime(as_json=getattr(args, "json", False))
         return
 
+    if args.command == "keys":
+        if args.keys_command != "prune":
+            p_keys.print_help()
+            sys.exit(1)
+        sys.exit(_cmd_keys_prune(delete=args.delete, assume_yes=args.yes, ids=args.ids))
+
     if args.command == "encrypt-stores":
         sys.exit(_cmd_encrypt_stores(decrypt=args.decrypt, dry_run=args.dry_run))
 
@@ -5732,6 +6038,19 @@ def _main():
                 f"→ {os.path.basename(os.path.abspath(args.repo_b))} "
                 f"[{args.edge_type}]"
             )
+        elif args.org_command == "unlink-repos":
+            from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
+            invalidate_org_graph()
+            og = get_org_graph()
+            a, b = os.path.abspath(args.repo_a), os.path.abspath(args.repo_b)
+            edges = og.find_edges(a, b, kind=args.edge_type)
+            if not edges:
+                kind = f" of type {args.edge_type}" if args.edge_type else ""
+                print(f"Error: no edge{kind} between {a} and {b}.", file=sys.stderr)
+                sys.exit(1)
+            og.remove_edges(edges)
+            og.save(removed=edges)
+            print(f"Unlinked {os.path.basename(a)} and {os.path.basename(b)}")
         elif args.org_command == "rewire":
             from data.graph.org_graph import get_org_graph, invalidate_org_graph  # pylint: disable=import-outside-toplevel
             from intelligence.indexer.http_call_scanner import wire_cross_service_edges  # pylint: disable=import-outside-toplevel
@@ -5957,13 +6276,22 @@ def _main():
     # ── routable commands ─────────────────────────────────────────────────
     if True:
         if args.command == "store-memory":
+            if not (args.text or "").strip():
+                _exit_empty_text("Memory text", 'cognirepo store-memory "your note"')
             try:
                 _print_results(_direct_store(args.text, args.source, getattr(args, "global_scope", False)))
             except StoreUnreadableError as exc:
                 _exit_store_unreadable(exc)
 
         elif args.command == "retrieve-memory":
-            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
+            if not (args.query or "").strip():
+                _exit_empty_text("Search query", 'cognirepo retrieve-memory "what you are looking for"')
+            if getattr(args, "global_scope", False) and getattr(args, "include_archived", False):
+                print("--include-archived searches the project store's archive; it cannot be "
+                      "combined with --global", file=sys.stderr)
+                sys.exit(2)
+            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False),
+                                       getattr(args, "include_archived", False))
             _print_results(results)
             if not results:
                 _maybe_tip_index_repo()
@@ -6031,6 +6359,7 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
+                _warn_if_foreign_store(_srv._get_indexer().index_data)  # pylint: disable=protected-access
                 for _loc in _locs:
                     if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
                         print(_loc["hint"])

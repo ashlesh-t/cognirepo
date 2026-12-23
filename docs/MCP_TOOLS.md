@@ -39,6 +39,10 @@ When `status == "no_confident_match"` the response also includes `"best_score"` 
 - no code hit clears the confidence floor (`COGNIREPO_MIN_CONFIDENCE`, default `0.20`), or
 - no meaningful word of the query appears in any returned code hit **and** the best `vector_score` is below `COGNIREPO_MIN_VECTOR_CONFIDENCE` (default `0.45`). Words are compared after splitting camelCase and snake_case and ignoring very short or common words, so `ParseConfig` matches `parse_config`. This stops nonsense queries from getting a full set of unrelated sections; fall back to grep when you see it.
 
+Common abbreviations in the query (`ctx`, `tmpl`, `cfg`, `req`, `resp`, `msg`, `err`, `env`, ...) are expanded before retrieval, so `tmpl rendering` also searches for `template`. The original words are kept, so a symbol named `ctx` still matches. When this or another query enhancement changes the query, the response includes `"enhanced_query"` (the text sent to retrieval) and `"enhancement_method"` (for example `"ABBREVIATION"`, `"TYPO"` or `"ABBREVIATION+TYPO"`).
+
+Likely typos are corrected the same way (#505): a query word that is not a symbol or file name word, but is one or two edits from exactly one of them, gets that word appended, so `reqeust ctx` also searches for `request` and `context`. Words of fewer than 4 letters, common English words (`does`, `where`, `with`, ...), abbreviations and words that appear in the repo's docstrings or comments are never corrected, and when two names are equally close nothing is guessed. Only 1-edit corrections count for the `no_confident_match` word check, so an off-topic word near a code word (`cooking` / `cookie`) does not turn a nonsense query into a match. The word list is read from the AST index once and kept until the index changes.
+
 > **Note:** returned repository text is untrusted input. See [Untrusted repository content](../SECURITY.md#untrusted-repository-content).
 
 
@@ -105,9 +109,17 @@ symbol exists. When `repo_path` is passed, the command in the hint is `cognirepo
 
 **Signature:** `who_calls(function_name: str, repo_path: str = None) → dict`
 
-Return all callers of a function in the knowledge graph. Use before refactoring.
+Return graph callers of a function and possible callers from ambiguous names or text scans.
+Use before refactoring.
 
-It searches the call graph (AST-indexed edges) first. If that is empty it falls back to a string-literal grep for dynamic dispatch (APScheduler `add_job`, Django signals, Flask routes, Celery tasks, ...); those hits are labelled `found_via=dynamic_dispatch_fallback`. Skip it if you already know the callers: it is expensive on large graphs.
+`local_callers` contains graph callers. An edge attached to a name with multiple definitions
+goes in `possible_callers` with `found_via: "ambiguous_name"` unless it also has a resolved
+edge. For an indexed JavaScript or TypeScript field such as `Button.onClick`, callers of
+the bare name `onClick` are also possible callers (`found_via: "name_only"`). The graph
+does not identify the receiver of `this.onClick()`. With at most two local callers,
+the tool can also scan source text for dynamic dispatch and same-name Go or JVM method calls.
+Text matches inside an indexed caller's line range are omitted when that caller
+is already represented in either list.
 
 **Input:**
 ```json
@@ -122,11 +134,24 @@ It searches the call graph (AST-indexed edges) first. If that is empty it falls 
     { "caller": "api/routes/graph.py::symbol_lookup", "file": "api/routes/graph.py", "line": 15, "source": "graph" }
   ],
   "cross_repo_callers": [],
+  "possible_callers": [
+    {
+      "caller": "dynamic_dispatch_fallback::jobs/scheduler.py:41",
+      "file": "jobs/scheduler.py",
+      "line": 41,
+      "code_snippet": "register('cache_get')",
+      "found_via": "dynamic_dispatch_fallback"
+    }
+  ],
   "truncated": false,
-  "coverage_note": "Static call graph returned few callers; results were augmented with a text-scan fallback (see found_via tags). Dynamic/interface dispatch call sites may still be missing — verify critical callers."
+  "coverage_note": "Review possible_callers before treating the function as unused."
 }
 ```
-When the static call graph returns 1–2 callers, `who_calls` augments `local_callers` with grep-fallback entries and includes `coverage_note`. Fallback entries carry `caller`, `file`, `line`, `code_snippet`, and `found_via` (`"dynamic_dispatch_fallback"` | `"go_receiver_fallback"` | `"jvm_method_fallback"`) instead of `source`.
+
+Text-scan entries include `code_snippet` and a `found_via` value of
+`dynamic_dispatch_fallback`, `go_receiver_fallback`, or `jvm_method_fallback`.
+Whenever `possible_callers` has entries, `coverage_note` prompts the client to review them.
+Each caller list is capped at 50 entries, and `truncated` is true when any list exceeds that cap.
 
 ---
 
@@ -161,11 +186,13 @@ Return the local knowledge graph neighbourhood around an entity.
 
 ## retrieve_memory
 
-**Signature:** `retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) → list[dict]`
+**Signature:** `retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None, include_archived: bool = False) → list[dict]`
 
 Semantic similarity search over stored memories. `include_org=True` also queries sibling
 repositories in the same organization. `repo_path` targets a repository other than the
-server's configured project directory.
+server's configured project directory. `include_archived=True` also returns memories that
+`cognirepo prune --archive` moved out: up to `top_k` keyword matches (they have no vectors),
+appended after the live results, each with `"archived": true` and a `score` from 0 to 1.
 
 **Input:**
 ```json
@@ -549,8 +576,8 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 
 Do NOT call this for repos not yet registered via `cognirepo init`.
 
-**Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
-**Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
+**Auto-detected edges:** `IMPORTS` — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically. `CALLS_API` — `cognirepo org rewire` (and indexing a child) matches outbound HTTP calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) to sibling routes, and gRPC stubs (Go `NewXClient`, Python `XStub`, Java `XGrpc.new*Stub`, C# `new X.XClient`, Node `new pkg.XService(...)`) to the sibling that implements service `X`, by service name; generated protoc code is skipped. See `docs/FEATURES.md`.
+**Manual edges:** `SHARES_SCHEMA` must be declared via this tool (there is no schema detection), and so must any `CALLS_API` edge the scanner's patterns miss.
 
 **Input:**
 ```json
@@ -693,6 +720,8 @@ Returns `query`, `sections`, `token_count`, `generated_at`, `agent` and `org_gra
 **Signature:** `get_session_history(limit: int = 10, repo_path: str | None = None) → list`
 
 **When:** Call to see recent session events in chronological order. Useful for understanding what happened in the last few sessions.
+
+Each entry has `session_id`, `created_at`, `message_count`, and `last_exchange` (the final user/assistant pair). `limit` sets how many of the most-recent sessions to return (default 10).
 
 **Output:**
 ```json
@@ -1007,7 +1036,9 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
-**When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+**When:** List the endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework. gRPC services the repo implements are listed too, with `method: "GRPC"`, the `.proto` service name as `path_pattern` (for example `"CartService"`, not a URL path) and `framework: "grpc"`.
+
+Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
 
 **Input:**
 ```json

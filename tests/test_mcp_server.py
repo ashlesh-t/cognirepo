@@ -19,6 +19,8 @@ import json
 import os
 import sys
 
+import pytest
+
 
 class TestMCPToolFunctions:
     def test_store_memory_tool(self):
@@ -113,6 +115,7 @@ class TestNewMCPTools:
             assert isinstance(result, dict), f"Expected dict, got {type(result)}"
             assert "local_callers" in result
             assert "cross_repo_callers" in result
+            assert "possible_callers" in result
             assert "truncated" in result
             assert isinstance(result["local_callers"], list)
             assert isinstance(result["cross_repo_callers"], list)
@@ -128,6 +131,7 @@ class TestNewMCPTools:
         assert "local_callers" in result
         assert result["local_callers"] == []
         assert result["cross_repo_callers"] == []
+        assert result["possible_callers"] == []
         assert result["truncated"] is False
 
     def test_who_calls_entries_have_required_fields(self):
@@ -571,6 +575,173 @@ class TestAgentBootstrapFraming:
 
         mock_popen.assert_not_called()
 
+    def test_agent_bootstrap_uses_repo_path_for_children_and_repo_name(self, tmp_path, monkeypatch):
+        """repo_path must scope both child_services and the repo_name fallback (#473)."""
+        from unittest.mock import patch, MagicMock
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "cwd-repo"
+        other_repo = tmp_path / "other-repo"
+        cwd_child = tmp_path / "cwd-svc"
+        other_child = tmp_path / "other-svc"
+        for d in (fake_home, cwd_dir, other_repo, cwd_child, other_child):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+
+        other_store = tmp_path / "stores" / "other-repo"
+        cwd_store = tmp_path / "stores" / "cwd-repo"
+        other_store.mkdir(parents=True, exist_ok=True)
+        cwd_store.mkdir(parents=True, exist_ok=True)
+        # config.json without project_name so fallback must inspect target repo basename
+        (other_store / "config.json").write_text("{}", encoding="utf-8")
+        (cwd_store / "config.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("COGNIREPO_DIR", str(cwd_store))
+
+        mock_og = MagicMock()
+        mock_og.G.nodes.get.return_value = {}
+
+        def fake_get_children(path):
+            abs_p = os.path.abspath(path)
+            if abs_p == os.path.abspath(str(other_repo)):
+                return [str(other_child)]
+            if abs_p == os.path.abspath(str(cwd_dir)):
+                return [str(cwd_child)]
+            return []
+
+        mock_og.get_children.side_effect = fake_get_children
+
+        def fake_gcdr(path):
+            if os.path.abspath(path) == os.path.abspath(str(other_repo)):
+                return str(other_store)
+            return str(tmp_path / "stores" / os.path.basename(path))
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr):
+            from interface.server.mcp_server import get_agent_bootstrap
+            other_res = get_agent_bootstrap(repo_path=str(other_repo))
+            default_res = get_agent_bootstrap()
+
+        assert other_res["repo"] == "other-repo"
+        assert [c["name"] for c in other_res["child_services"]] == ["other-svc"]
+        assert default_res["repo"] == "cwd-repo"
+        assert [c["name"] for c in default_res["child_services"]] == ["cwd-svc"]
+
+    def test_get_last_context_uses_repo_path_name_fallback(self, tmp_path, monkeypatch):
+        """get_last_context must fall back to repo_path basename when project_name is absent (#473)."""
+        from unittest.mock import patch
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "cwd-repo"
+        other_repo = tmp_path / "other-repo"
+        other_store = tmp_path / "stores" / "other-repo"
+        other_ctx_dir = fake_home / ".cognirepo" / "other-repo"
+        for d in (cwd_dir, other_repo, other_store, other_ctx_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+
+        (other_store / "config.json").write_text("{}", encoding="utf-8")
+        expected = {"query": "where is bootstrap", "sections": [{"file": "mcp_server.py"}]}
+        (other_ctx_dir / "last_context.json").write_text(json.dumps(expected), encoding="utf-8")
+
+        with patch(
+            "core.config.paths.get_cognirepo_dir_for_repo",
+            return_value=str(other_store),
+        ):
+            from interface.server.mcp_server import get_last_context
+            result = get_last_context(repo_path=str(other_repo))
+
+        assert result == expected
+
+    def test_context_pack_and_get_last_context_roundtrip_without_project_name(self, tmp_path, monkeypatch):
+        """context_pack(repo_path=B) and get_last_context(repo_path=B) share ~/.cognirepo/<B>/ when project_name is absent."""
+        from unittest.mock import patch, MagicMock
+        fake_home = tmp_path / "home"
+        cwd_dir = tmp_path / "repo-a"
+        other_repo = tmp_path / "repo-b"
+        a_store = tmp_path / "stores" / "repo-a"
+        b_store = tmp_path / "stores" / "repo-b"
+        for d in (fake_home, cwd_dir, other_repo, a_store, b_store):
+            d.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.chdir(cwd_dir)
+        from core.config import repo_registry  # repo_path must be registered (#361/#446)
+        repo_registry.register_repo(str(other_repo))
+
+        # Neither config defines project_name
+        (a_store / "config.json").write_text('{"autosave_context": true}', encoding="utf-8")
+        (b_store / "config.json").write_text('{"autosave_context": true}', encoding="utf-8")
+        monkeypatch.setenv("COGNIREPO_DIR", str(a_store))
+
+        def fake_gcdr(path):
+            if os.path.abspath(path) == os.path.abspath(str(other_repo)):
+                return str(b_store)
+            return str(a_store)
+
+        mock_og = MagicMock()
+        mock_og.summary.return_value = {}
+
+        with patch("core.config.paths.get_cognirepo_dir_for_repo", side_effect=fake_gcdr), \
+             patch("interface.tools.context_pack.hybrid_retrieve", return_value=[]), \
+             patch("interface.tools.context_pack.is_index_cold", return_value=True), \
+             patch("interface.tools.context_pack.enhance_query", side_effect=lambda q, _bt: MagicMock(text=q, was_enhanced=False)), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("interface.server.mcp_server._auto_store_hook"), \
+             patch("interface.server.mcp_server._behaviour_record_query"):
+            from interface.server.mcp_server import context_pack, get_last_context, search_docs
+            packed = context_pack("roundtrip query", repo_path=str(other_repo))
+            res = get_last_context(repo_path=str(other_repo))
+
+            assert packed["query"] == "roundtrip query"
+            assert res["query"] == "roundtrip query"
+            assert res["repo"] == "repo-b"
+            assert (fake_home / ".cognirepo" / "repo-b" / "last_context.json").exists()
+            assert not (fake_home / ".cognirepo" / "repo-a" / "last_context.json").exists()
+
+            with patch("interface.server.mcp_server._search_docs", return_value=[]):
+                search_docs("docs query", repo_path=str(other_repo))
+            res_after_docs = get_last_context(repo_path=str(other_repo))
+            assert res_after_docs["query"] == "docs query"
+            assert not (fake_home / ".cognirepo" / "repo-a" / "last_context.json").exists()
+
+    def test_agent_bootstrap_resolves_realpath_for_children(self, tmp_path, monkeypatch):
+        """A symlinked repo_path looks its children up under the real path (#473)."""
+        from unittest.mock import patch, MagicMock
+        from core.config import repo_registry  # repo_path must be registered (#361/#446)
+        fake_home = tmp_path / "home"
+        real_repo = tmp_path / "real-repo"
+        link = tmp_path / "link-to-repo"
+        child = tmp_path / "svc-a"
+        store = tmp_path / "store"
+        for d in (fake_home, real_repo, child, store):
+            d.mkdir()
+        link.symlink_to(real_repo, target_is_directory=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv("COGNIREPO_DIR", str(store))
+        repo_registry.register_repo(str(real_repo))
+
+        mock_og = MagicMock()
+        mock_og.G.nodes.get.return_value = {}
+        mock_og.get_children.return_value = [str(child)]
+
+        with patch("interface.server.mcp_server._behaviour_enabled", return_value=False), \
+             patch("interface.server.mcp_server._index_is_stale", return_value=False), \
+             patch("data.graph.org_graph.get_org_graph", return_value=mock_og), \
+             patch("core.config.paths.get_cognirepo_dir_for_repo", return_value=str(store)):
+            from interface.server.mcp_server import get_agent_bootstrap
+            res = get_agent_bootstrap(repo_path=str(link))
+
+        mock_og.get_children.assert_called_with(os.path.realpath(str(real_repo)))
+        assert [c["name"] for c in res["child_services"]] == ["svc-a"]
+
 
 # ── T5.3 search_token ─────────────────────────────────────────────────────────
 
@@ -771,8 +942,7 @@ class TestContextPackRepoPaths:
 # ── T5.2 who_calls extended coverage ──────────────────────────────────────────
 
 class TestWhoCallsAllPaths:
-    def test_who_calls_with_dynamic_fallback_still_returns_dict(self, isolated_cognirepo, tmp_path, monkeypatch):
-        """Even when grep fallback fires, who_calls must return dict not list."""
+    def test_who_calls_without_graph_symbol_reports_possible_callers(self):
         from unittest.mock import patch
         from interface.server.mcp_server import who_calls
 
@@ -787,14 +957,13 @@ class TestWhoCallsAllPaths:
             mock_g.return_value.G.number_of_nodes.return_value = 5
             result = who_calls("my_fn")
 
-        assert isinstance(result, dict), f"Expected dict, got {type(result)}: {result}"
-        assert "local_callers" in result
-        assert "cross_repo_callers" in result
-        assert "truncated" in result
-        assert len(result["local_callers"]) == 1
+        assert result["local_callers"] == []
+        assert result["cross_repo_callers"] == []
+        assert result["possible_callers"] == fake_fallback
+        assert result["truncated"] is False
+        assert "possible_callers" in result["coverage_note"]
 
-    def test_who_calls_truncated_flag_set_above_50(self, isolated_cognirepo, monkeypatch):
-        """When fallback returns >50 callers, truncated must be True."""
+    def test_who_calls_caps_possible_callers_at_50(self):
         from unittest.mock import patch
         from interface.server.mcp_server import who_calls
 
@@ -811,7 +980,112 @@ class TestWhoCallsAllPaths:
             result = who_calls("big_fn")
 
         assert result["truncated"] is True
-        assert len(result["local_callers"]) == 50
+        assert result["local_callers"] == []
+        assert result["possible_callers"] == big_fallback[:50]
+
+    @staticmethod
+    def _index_java_callers(tmp_path, monkeypatch):
+        pytest.importorskip("tree_sitter_java")
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+
+        monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+        indexer = ASTIndexer(KnowledgeGraph())
+        indexer.index_repo(str(tmp_path), embed=False)
+        return indexer.graph
+
+    @pytest.mark.parametrize("bare_definition", ["", "function onClick() {}"], ids=["stub", "resolved"])
+    def test_who_calls_qualified_field_includes_name_only_callers(
+        self, tmp_path, monkeypatch, bare_definition
+    ):
+        pytest.importorskip("tree_sitter_typescript")
+        from data.graph.knowledge_graph import KnowledgeGraph
+        from intelligence.indexer.ast_indexer import ASTIndexer
+        from interface.server import mcp_server
+
+        monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+        (tmp_path / "buttons.ts").write_text(
+            "class Button {\n"
+            "    onClick = () => submit();\n"
+            "    press() { this.onClick(); }\n"
+            "}\n"
+            "class Link {\n"
+            "    onClick = () => follow();\n"
+            "    visit() { this.onClick(); }\n"
+            "}\n" + bare_definition, encoding="utf-8",
+        )
+        ASTIndexer(KnowledgeGraph()).index_repo(str(tmp_path), embed=False)
+
+        result = mcp_server.who_calls("Button.onClick")
+        assert result["local_callers"] == []
+        assert sorted(result["possible_callers"], key=lambda c: c["line"]) == [
+            {"caller": "buttons.ts::press", "file": "buttons.ts", "line": 3, "found_via": "name_only"},
+            {"caller": "buttons.ts::visit", "file": "buttons.ts", "line": 7, "found_via": "name_only"},
+        ]
+        assert not mcp_server.who_calls("Missing.onClick")["possible_callers"]
+        bare = mcp_server.who_calls("onClick")
+        assert {c["caller"] for c in bare["local_callers"]} == {"buttons.ts::press", "buttons.ts::visit"}
+        assert not bare["possible_callers"]
+
+    def test_who_calls_separates_ambiguous_graph_callers(self, tmp_path, monkeypatch):
+        from interface.server import mcp_server
+
+        (tmp_path / "Target.java").write_text(
+            "class Target { void runTask() {} }\n", encoding="utf-8"
+        )
+        (tmp_path / "Unrelated.java").write_text(
+            "class Unrelated {\n"
+            "    void runTask() {}\n"
+            "    void run() {\n"
+            "        this.runTask();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        graph = self._index_java_callers(tmp_path, monkeypatch)
+        assert graph.node_attrs("symbol::runTask")["ambiguous"] is True
+
+        result = mcp_server.who_calls("runTask")
+
+        assert result["local_callers"] == []
+        assert result["possible_callers"] == [{
+            "caller": "Unrelated.java::run",
+            "file": "Unrelated.java",
+            "line": 3,
+            "found_via": "ambiguous_name",
+        }]
+        assert "possible_callers" in result["coverage_note"]
+
+    @pytest.mark.parametrize("has_graph_caller", [False, True])
+    def test_who_calls_uses_multiline_caller_ranges(self, tmp_path, monkeypatch, has_graph_caller):
+        from interface.server import mcp_server
+
+        (tmp_path / "Target.java").write_text(
+            "class Target { void runTask() {} }\n", encoding="utf-8"
+        )
+        call = "        target.runTask();\n" if has_graph_caller else "\n"
+        (tmp_path / "Caller.java").write_text(
+            "class Caller {\n"
+            "    void run(Target target) {\n"
+            f"{call}"
+            "    }\n"
+            "    void other() {\n"
+            "        // other.runTask();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self._index_java_callers(tmp_path, monkeypatch)
+
+        result = mcp_server.who_calls("runTask")
+
+        expected_callers = [("Caller.java", 2)] if has_graph_caller else []
+        assert [(match["file"], match["line"]) for match in result["local_callers"]] == expected_callers
+        assert [(match["file"], match["line"], match["found_via"]) for match in result["possible_callers"]] == [
+            ("Caller.java", 6, "jvm_method_fallback"),
+        ]
+        assert result["truncated"] is False
+        assert "possible_callers" in result["coverage_note"]
 
 
 # ── folded from a standalone file to keep the FEATURES.md test-file count stable ──

@@ -11,6 +11,8 @@ import logging
 import sys
 from data.memory.semantic_memory import SemanticMemory
 from data.memory.episodic_memory import ensure_writable, log_event
+from core.config.paths import get_path
+from core.config.safe_read import ensure_config_readable
 from core.metrics import MEMORY_OPS_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -24,8 +26,19 @@ def store_memory(text: str, source: str = "") -> dict:
     (detected by word-overlap + numeral-change heuristics).  Callers can use
     ``supersede_learning`` to replace conflicting entries.
 
-    Raises ``StoreUnreadableError`` without writing anything if the episodic store cannot be read.
+    Raises ``StoreUnreadableError`` without writing anything if the episodic store cannot be read,
+    and ``ConfigUnreadableError`` (a subclass) if ``config.json`` exists but cannot be parsed.
     """
+    if not (text or "").strip():
+        # Blank text is never stored (#535). Return before touching any store: nothing is written.
+        return {
+            "error": "Memory text is empty.",
+            "code": "empty_text",
+            "hint": "Pass the note to remember as `text`, e.g. store_memory(text=\"use blueprints\").",
+        }
+    # The backend and encryption settings live in config.json. Writing with defaults when it is
+    # unreadable would put the memory in the wrong backend or in plaintext (#498), so refuse first.
+    ensure_config_readable(get_path("config.json"))
     # Validate every store this call will write BEFORE writing any of them: the vector store is
     # written first and the episodic log last, and there is no transaction across the two. An
     # unreadable episodic store (e.g. encrypted under a key that is no longer available) raises

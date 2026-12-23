@@ -319,3 +319,98 @@ class TestNoBareStoreWrites:
         live = {(rel, fn) for rel, _l, _k, fn in _scan()}
         stale = sorted(set(_ALLOWED) - live)
         assert not stale, f"remove from _ALLOWED (no bare write there any more): {stale}"
+
+
+# ── #352: private modes for the stores that hold the user's queries and memories ──────────────
+
+def _mode(path) -> int:
+    return os.stat(path).st_mode & 0o777
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+class TestPrivateModes:
+    def test_mode_sets_a_new_file_and_tightens_an_existing_one(self, tmp_path):
+        fresh = tmp_path / "fresh.json"
+        atomic_json_dump(str(fresh), {"a": 1}, mode=0o600)
+        assert _mode(fresh) == 0o600
+
+        old = tmp_path / "old.json"
+        old.write_text("{}")
+        old.chmod(0o644)
+        atomic_json_dump(str(old), {"a": 1}, mode=0o600)
+        assert _mode(old) == 0o600
+
+        keep = tmp_path / "keep.json"           # without mode the old behaviour is unchanged
+        keep.write_text("{}")
+        keep.chmod(0o640)
+        atomic_json_dump(str(keep), {"a": 1})
+        assert _mode(keep) == 0o640
+
+    def test_ensure_private_dir_creates_and_tightens(self, tmp_path):
+        from core.config.atomic import ensure_private_dir
+        d = tmp_path / "a" / "b"
+        ensure_private_dir(str(d))
+        assert _mode(d) == 0o700
+        loose = tmp_path / "loose"
+        loose.mkdir()
+        loose.chmod(0o755)
+        ensure_private_dir(str(loose))
+        assert _mode(loose) == 0o700
+
+    def test_orgs_json_and_the_global_dir_are_private_and_old_ones_are_tightened(self, tmp_path, monkeypatch):
+        from core.config import orgs
+        from core.config.paths import set_global_dir
+        g = tmp_path / "global"
+        g.mkdir()
+        g.chmod(0o755)
+        (g / "orgs.json").write_text("{}")
+        (g / "orgs.json").chmod(0o644)
+        set_global_dir(str(g))
+        assert orgs.create_org("acme")
+        assert _mode(g) == 0o700 and _mode(g / "orgs.json") == 0o600
+
+    def test_last_context_dir_and_file_are_private(self, isolated_cognirepo, tmp_path, monkeypatch):
+        from interface.tools.context_pack import save_query_context
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        (tmp_path / ".cognirepo" / "config.json").write_text(json.dumps({"project_name": "demo"}))
+        save_query_context("where is the cache", tool="test")
+        ctx = home / ".cognirepo" / "demo" / "last_context.json"
+        assert ctx.exists()
+        assert _mode(ctx) == 0o600 and _mode(ctx.parent) == 0o700
+
+    def test_episodic_log_is_private(self, isolated_cognirepo, tmp_path):
+        from data.memory.episodic_memory import log_event
+        log_event("a private event")
+        store = tmp_path / ".cognirepo" / "memory"
+        assert _mode(store / "episodic.json") == 0o600 and _mode(store) == 0o700
+
+    def test_semantic_metadata_is_private(self, isolated_cognirepo, tmp_path):
+        import faiss
+        from core.vector_db.local_vector_db import publish_semantic
+        publish_semantic(faiss.IndexFlatL2(4), b"[]")
+        assert _mode(tmp_path / ".cognirepo" / "memory" / "semantic_metadata.json") == 0o600
+
+    def test_ui_dir_session_and_audit_log_are_private(self, isolated_cognirepo, tmp_path):
+        from interface.ui.audit import AuditLog
+        from interface.ui.session import session_path, write_session
+        write_session("tok", "127.0.0.1", 1234, os.getpid(), str(tmp_path))
+        ui = os.path.dirname(session_path())
+        assert _mode(ui) == 0o700 and _mode(session_path()) == 0o600
+        log = AuditLog(os.path.join(ui, "audit.log"))
+        assert _mode(ui) == 0o700 and log is not None
+
+    def test_doctor_helper_lists_loose_paths_and_nothing_once_tightened(self, isolated_cognirepo, tmp_path):
+        from core.config.paths import get_global_dir
+        from core.security.permissions import loose_private_paths
+        g = get_global_dir()
+        os.makedirs(g, exist_ok=True)
+        orgs_file = os.path.join(g, "orgs.json")
+        pathlib.Path(orgs_file).write_text("{}")
+        os.chmod(orgs_file, 0o644)
+        os.chmod(g, 0o755)
+        assert {p for p, _m, _w in loose_private_paths()} >= {orgs_file, g}
+        os.chmod(orgs_file, 0o600)
+        os.chmod(g, 0o700)
+        assert not [p for p, _m, _w in loose_private_paths() if p in (orgs_file, g)]

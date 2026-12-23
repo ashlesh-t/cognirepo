@@ -34,7 +34,7 @@ import numpy as np
 
 from core._bm25 import BM25 as _BM25, Document as _Document
 from data.graph.behaviour_tracker import BehaviourTracker
-from data.graph.graph_utils import extract_entities_from_text, make_node_id
+from data.graph.graph_utils import behaviour_key, extract_entities_from_text, make_node_id
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
@@ -45,6 +45,7 @@ from intelligence.retrieval.ranking import downweight_test_score
 from core.vector_db.local_vector_db import LocalVectorDB
 
 from core.config.paths import get_path
+from core.config.safe_read import CONFIG_RECOVERY_HINT
 
 log = logging.getLogger(__name__)
 
@@ -214,7 +215,15 @@ def _load_weights() -> dict[str, float]:
     try:
         with open(_config_file(), encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError are both ValueErrors (#498).
+        log.warning(
+            "%s could not be read (%s); using default retrieval weights. "
+            "%s.",
+            _config_file(), type(exc).__name__, CONFIG_RECOVERY_HINT,
+        )
+        return dict(DEFAULT_WEIGHTS)
+    except OSError:
         return dict(DEFAULT_WEIGHTS)
 
     if not isinstance(cfg, dict) or "retrieval_weights" not in cfg:
@@ -329,14 +338,19 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         # 6b. independence grouping (COGNIREPO-501) — annotates component_id in place,
         # never reorders or rescores; strips its own internal "_symbol" field when done.
+        # Keys under which these hits are recorded: taken BEFORE 6b strips "_symbol", and
+        # identical to the key _behaviour_score() looks up (#383).
+        behaviour_keys = [k for k in (self._behaviour_key(c) for c in top) if k]
         top = self._annotate_independence_groups(top)
+        for r in top:
+            r.pop("_bkey", None)  # internal, like _symbol: never returned
 
         # 7. record query for user-behaviour profiling (never breaks retrieval)
         try:
             self.behaviour.record_query(
                 query_id=str(abs(hash(query))),
                 query_text=query,
-                retrieved_symbols=[c.get("source", "") for c in top],
+                retrieved_symbols=behaviour_keys,
                 faiss_rows=None,
             )
             self.behaviour.save()
@@ -419,6 +433,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                         "vector_score": 0.0,
                         "_id": key,
                         "_symbol": make_node_id(sym_type, entity, file_path),
+                        "_bkey": behaviour_key(entity, file_path),
                     })
         return results
 
@@ -476,6 +491,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 "vector_score": score,
                 "_id": key,
                 "_symbol": make_node_id(sym_type, name, file_path),
+                "_bkey": behaviour_key(name, file_path),
                 "_crawl_weight": crawl_weight,
             })
             if len(results) >= k:
@@ -528,7 +544,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         all_counts: dict[str, dict],
         query: str = "",
     ) -> list[dict]:
-        max_count = max((v["hit_count"] for v in all_counts.values()), default=0.0)
+        # Only real symbol keys (file::name) set the scale: legacy "ast"/"memory" labels from older
+        # installs must not weaken the boost for code symbols.
+        max_count = max((v["hit_count"] for k, v in all_counts.items() if "::" in k), default=0.0)
         scored = []
         for c in candidates:
             v_score = c.get("vector_score", 0.0)
@@ -549,6 +567,11 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     + self.weights["graph"] * g_score
                     + self.weights["behaviour"] * b_score
                 ) * 0.85 + importance * 0.15
+            if b_score > 0.0:
+                    # Hits only ever add to the score an unhit candidate would get, so they
+                    # cannot rank below it and no unhit candidate's score changes (#383).
+                    cold = v_score * 0.7 + importance * 0.3
+                    final = min(1.0, max(final, cold) + self.weights["behaviour"] * b_score * 0.85)
             # Test files mention the feature under test densely and can fill
             # the top results for an implementation question; down-weight
             # them unless the query is about tests (issue #503).
@@ -753,6 +776,12 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         return 0.5 ** (age_days / half_life_days)
 
     @staticmethod
+    def _behaviour_key(candidate: dict) -> str:
+        """Key a result's hits are recorded and looked up under: the graph node id, else text."""
+        # No text fallback: memory/doc snippets are not symbols and must not enter symbol_weights.
+        return candidate.get("_bkey") or candidate.get("_symbol") or ""
+
+    @staticmethod
     def _behaviour_score(
         candidate: dict,
         all_counts: dict[str, dict],
@@ -766,7 +795,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         if max_count <= 0:
             return 0.0
         # use _symbol node id if available, else text as fallback key
-        sym_id = candidate.get("_symbol") or candidate.get("text", "")[:80]
+        sym_id = HybridRetriever._behaviour_key(candidate)
         entry = all_counts.get(sym_id) or {}
         raw = entry.get("hit_count", 0.0)
         base = math.log(1.0 + raw) / math.log(1.0 + max_count)
