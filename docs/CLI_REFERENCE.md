@@ -158,6 +158,8 @@ cognirepo doctor [OPTIONS]
 
 `doctor` also reports whether the **embedding model** (`sentence-transformers/all-MiniLM-L6-v2`) is in fastembed's cache, with the cache path (`FASTEMBED_CACHE_PATH`, else `<tmp>/fastembed_cache`). It only looks at the disk and never downloads the model. A missing model is a warning (exit `1`), not an error: it is downloaded on first use, which `index-repo` does unless `--no-embed` is given.
 
+`doctor` warns when the **`.cognirepo/` store looks copied from another repository**: the AST index was built in another directory, and most of the indexed files it checks (up to 50) are not in this repo. A moved repo, whose files are all still there, does not warn, including one indexed with `index-repo <subdir>`. The fix is `cognirepo index-repo .`: on a copied store it (like any full index, including the one `cognirepo init` runs) first removes the other repository's code graph (file, function, class and endpoint nodes) and its pending Tier 2 queue, then rebuilds the index and graph for this repo. A store chosen with `COGNIREPO_DIR` is never reported as copied, since it may live outside the repo. Memories, episodes and learnings copied with the store are kept; for a clean store, delete `.cognirepo/` and run `cognirepo init`. `lookup-symbol` prints the same warning on stderr.
+
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
@@ -211,6 +213,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 | `QUERY` | Natural language search query. An empty or whitespace-only query is rejected with exit `2` |
 | `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
+| `--include-archived` | Also list memories that `prune --archive` moved to `.cognirepo/archive/`, after the live results and marked `archived: yes`. They have no vectors any more, so up to `--top-k` of them are matched by the words they share with the query. Encrypted archives are decrypted as usual. Cannot be combined with `--global` (exit `2`) |
 
 ---
 
@@ -260,14 +263,15 @@ cognirepo prune [OPTIONS]
 |------|---------|-------------|
 | `--dry-run` | `False` | Show what would be pruned without removing |
 | `--archive` | `False` | Archive pruned entries instead of deleting |
-| `--aggressive` | `False` | Use a lower threshold (0.05) |
-| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.05` |
+| `--aggressive` | `False` | Use a higher threshold (0.30), so it prunes more than the default (0.15) |
+| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.30` |
 | `--verbose` | `False` | List every memory considered (implied by `--dry-run`) |
 | `--json` | `False` | Print the summary as one JSON line (the last line of output); the console parses it. A dry run's summary includes a `preview` of what would be pruned |
 
 The memory store is read, scored and rewritten under one store lock, copying vectors from the existing FAISS index (no
 embedding model needed), so concurrent `store_memory` calls are not lost. It works with `storage.encrypt` on, and archives are
-encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
+encrypted too. `retrieve-memory --include-archived` searches archived entries again. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
+encrypted too. `--aggressive` runs once at threshold 0.30 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
 
 ---
 
@@ -321,7 +325,8 @@ cognirepo ask "QUERY" [OPTIONS]
 | `--top-k N` | `5` | Maximum number of locations for `where is` or callers for `who calls` (positive integer). Truncated answers show the total and how to request all results. |
 
 What it can answer: `where is <symbol>`, `who calls <function>`, `list files`, `graph stats` / `how many nodes`,
-`recent history` / `what did I do`, and how-to questions about CogniRepo (the embedded docs index).
+and `recent history` / `what did I do`. It does not answer how-to questions about CogniRepo itself: see the
+[README](../README.md) and the rest of this reference.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -500,6 +505,8 @@ cognirepo lookup-symbol NAME [OPTIONS]
 |------|---------|-------------|
 | `NAME` | — | Symbol name to look up |
 | `--include-org` | `False` | Also search sibling repos in the same organization |
+
+If the local `.cognirepo/` looks copied from another repository (indexed elsewhere, and most indexed files are missing here), a warning naming the original directory and `cognirepo index-repo .` is printed on stderr before the results. A moved repo does not warn.
 
 ---
 

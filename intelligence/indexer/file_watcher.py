@@ -184,7 +184,10 @@ class RepoFileHandler(FileSystemEventHandler):
         does not flood the queue; if it is already indexed it is removed. Paths git ignores are
         dropped later, per batch, with one ``git check-ignore`` call (see ``_drop_ignored``).
         """
-        if os.path.basename(abs_path) == ".gitignore" or self._is_info_exclude(abs_path):
+        is_gitignore = os.path.basename(abs_path) == ".gitignore"
+        if is_gitignore and self._in_skip_dir(abs_path):
+            return      # cannot change what is indexed; an `npm install` writes many of these
+        if is_gitignore or self._is_info_exclude(abs_path):
             self._remove_unwanted_indexed()
             return
         if not is_supported(Path(abs_path)):
@@ -753,6 +756,8 @@ def _git_ignored(repo_root: str, rel_paths: list[str]) -> set[str] | None:
                 ["git", "check-ignore", "-z", "--stdin"],
                 cwd=repo_root, input=("\0".join(paths) + "\0").encode("utf-8", "surrogateescape"),
                 capture_output=True, timeout=15, check=False,
+                # the submodule message is parsed below, so it must not be translated
+                env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
             )
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
             return None

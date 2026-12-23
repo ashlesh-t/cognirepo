@@ -233,6 +233,29 @@ class TestNotAGitRepo:
         assert _indexed_paths(indexer) == ["app.py"]
 
 
+class TestSkipDirGitignore:
+    def test_a_gitignore_under_a_skip_dir_does_not_recheck_the_index(self, repo, monkeypatch):
+        handler, _ = _make_handler(repo, indexed=["app.py"])
+        rechecks = []
+        monkeypatch.setattr(handler, "_remove_unwanted_indexed", lambda: rechecks.append(1))
+        handler.on_created(FileCreatedEvent(_write(repo / "node_modules" / "pkg" / ".gitignore", "x\n")))
+        assert not rechecks
+
+
+class TestGitLocale:
+    def test_git_is_asked_for_untranslated_messages(self, repo, monkeypatch):
+        seen = {}
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            seen.update(kwargs.get("env") or {})
+            return real_run(cmd, **kwargs)
+        monkeypatch.setenv("LANGUAGE", "de")
+        monkeypatch.setattr(subprocess, "run", run)
+        file_watcher._git_ignored(str(repo), ["app.py"])
+        assert seen["LC_ALL"] == "C" and seen["LANGUAGE"] == "C"
+
+
 class TestGitIgnored:
     def test_reports_only_ignored_paths(self, repo):
         assert file_watcher._git_ignored(str(repo), ["app.py", os.path.join("build", "x.py")]) == {"build/x.py"}

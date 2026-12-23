@@ -69,6 +69,8 @@ def _print_results(results):
                 print(r.get("text", r))
                 if "importance" in r:
                     print("  importance:", r["importance"])
+                if r.get("archived"):
+                    print("  archived: yes (moved out by prune --archive)")
             else:
                 print(r)
     else:
@@ -144,7 +146,7 @@ def _direct_store(text, source, global_scope=False):
     return store_memory(text, source)
 
 
-def _direct_retrieve(query, top_k, global_scope=False):
+def _direct_retrieve(query, top_k, global_scope=False, include_archived=False):
     """Call retrieve_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
     if global_scope:
@@ -162,7 +164,7 @@ def _direct_retrieve(query, top_k, global_scope=False):
         return results[:top_k]
     from interface.tools.retrieve_memory import retrieve_memory  # pylint: disable=import-outside-toplevel
     record_action("retrieve")
-    return retrieve_memory(query, top_k)
+    return retrieve_memory(query, top_k, include_archived=include_archived)
 
 
 def _direct_search(query):
@@ -672,6 +674,15 @@ def _cmd_coverage() -> int:
     return 0
 
 
+def _warn_if_foreign_store(index_data: dict) -> None:
+    """Warn on stderr when the local .cognirepo/ was copied from another repo (#558)."""
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    warning = foreign_store_warning(index_data, get_cognirepo_dir())
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
 def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: bool = False) -> int:
     """
     Run system health checks. Returns exit code 0 (all pass) or 1 (any fail).
@@ -881,6 +892,11 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _ast_data = json.load(_af)
             _ast_files = _ast_data.get("files", {})
             _sym_count = sum(len(v.get("symbols", [])) for v in _ast_files.values())
+            from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+            from core.config.paths import get_cognirepo_dir as _store_dir  # pylint: disable=import-outside-toplevel
+            _foreign = foreign_store_warning(_ast_data, _store_dir())
+            if _foreign:
+                _warn(f"AST index — {_foreign.rsplit(' Run: ', 1)[0]}", "Run: cognirepo index-repo .")
             if _sym_count == 0 and len(_ast_files) > 0:
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
@@ -4567,6 +4583,9 @@ def _main():
                        help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
+    p_ret.add_argument("--include-archived", action="store_true",
+                       help="Also list memories moved out by `prune --archive` (keyword match, "
+                            "marked archived)")
 
     # user-prefs
     p_prefs = sub.add_parser("user-prefs", help="View/set global user preferences (~/.cognirepo/)")
@@ -6156,7 +6175,12 @@ def _main():
         elif args.command == "retrieve-memory":
             if not (args.query or "").strip():
                 _exit_empty_text("Search query", 'cognirepo retrieve-memory "what you are looking for"')
-            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
+            if getattr(args, "global_scope", False) and getattr(args, "include_archived", False):
+                print("--include-archived searches the project store's archive; it cannot be "
+                      "combined with --global", file=sys.stderr)
+                sys.exit(2)
+            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False),
+                                       getattr(args, "include_archived", False))
             _print_results(results)
             if not results:
                 _maybe_tip_index_repo()
@@ -6224,6 +6248,7 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
+                _warn_if_foreign_store(_srv._get_indexer().index_data)  # pylint: disable=protected-access
                 for _loc in _locs:
                     if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
                         print(_loc["hint"])
