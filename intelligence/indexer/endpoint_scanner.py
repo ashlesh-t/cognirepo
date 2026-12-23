@@ -76,20 +76,28 @@ _JS_EXPRESS = re.compile(
 _SPRING_ANNOTATION = re.compile(r'(Get|Post|Put|Delete|Patch|Request)Mapping')
 # JAX-RS (Jersey, Quarkus, RESTEasy): @Path("/owners") on the class, @GET / @POST on methods.
 _JAXRS_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
-_SPRING_METHOD = re.compile(r'RequestMethod\.(\w+)')
+# RequestMethod.POST, or a statically imported POST (#576 review)
+_SPRING_METHOD = re.compile(r'(?:\bRequestMethod\.|(?<![\w.]))(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE)\b')
 _JVM_CLASS = re.compile(r'\b(?:class|interface|object)\s+\w+')
+_JVM_CLIENT_ANNOTATIONS = {"FeignClient", "RegisterRestClient", "HttpExchange"}
 _KOTLIN_FUN = re.compile(r'\bfun\s+(?:<[^>]*>\s*)?(\w+)\s*\(')
 _JAVA_METHOD = re.compile(r'(\w+)\s*\(')
 
 # ASP.NET Core minimal APIs: app.MapGet("/items", handler), var api = app.MapGroup("/api").
-_CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(\s*@?"([^"]*)"')
-_CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(\s*@?"([^"]*)"')
+# The path is the first argument, read with _go_split_args and _path_expr, so a constant or
+# "a" + B is kept visible and marked unresolved; the patterns run over the whole file (comments
+# blanked), so a call continued on the next line (var api = app\n    .MapGroup("/api")) is found.
+_CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(')
+_CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(')
 # ASP.NET Core controllers: [Route("api/[controller]")], [HttpGet], [HttpPost("{id}")].
 # The argument list after the opening paren is read with _go_split_args, so a constant such as
 # [HttpGet(ApiRoutes.Get)] is seen (and marked unresolved) instead of looking like no template.
 _CS_ROUTE_ATTR = re.compile(r'[\[,]\s*Route(?:Attribute)?\s*\(')
 _CS_HTTP_ATTR = re.compile(r'[\[,]\s*Http(Get|Post|Put|Delete|Patch|Head|Options)(?:Attribute)?\b(\s*\()?')
-_CS_CLASS = re.compile(r'\bclass\s+(\w+)')
+_CS_CLASS = re.compile(r'\bclass\s+(\w+)(?:\s*<[^>{]*>)?(?:\s*\([^){]*\))?(?:\s*:\s*([\w.]+))?')
+# Base classes that carry no route of their own.
+_CS_FRAMEWORK_BASES = {"ControllerBase", "Controller", "Microsoft.AspNetCore.Mvc.ControllerBase",
+                       "Microsoft.AspNetCore.Mvc.Controller"}
 _CS_STRING = re.compile(r'[$@]*"(?:[^"\\]|\\.|"")*"')
 _CS_METHOD = re.compile(r'\b(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:<[^>]*>)?\s*\(')
 
@@ -275,7 +283,7 @@ def _split_plus(expr: str) -> list[str]:
     return [p.strip() for p in parts]
 
 
-def _path_expr(expr: str) -> tuple[str, bool]:
+def _path_expr(expr: str, jvm: bool = False) -> tuple[str, bool]:
     """The route a path argument gives, and whether it was fully resolved.
 
     String literals (``"/a"``, C# ``@"/a"``, ``"/a" + "/b"``) resolve. Anything else (a constant
@@ -288,10 +296,17 @@ def _path_expr(expr: str) -> tuple[str, bool]:
         lit = re.fullmatch(r'@?"((?:[^"\\]|\\.|"")*)"', part)
         if lit and "$" not in part.split('"', 1)[0]:
             out.append(lit.group(1))
+            # Spring "${api.base}/x" placeholders and Kotlin "$BASE/x" templates are filled in
+            # at run time, so the literal is not the route (#576 review).
+            if jvm and _JVM_TEMPLATE.search(lit.group(1)):
+                resolved = False
         elif part:
             out.append("{" + part + "}")
             resolved = False
     return "".join(out), resolved
+
+
+_JVM_TEMPLATE = re.compile(r"(?<!\\)\$(?:\{|[A-Za-z_])")
 
 
 def _path_values(expr: str) -> list[tuple[str, bool]]:
@@ -306,8 +321,8 @@ def _path_values(expr: str) -> list[tuple[str, bool]]:
         if m:
             inner = m.group(1)
     if inner is None:
-        return [_path_expr(expr)]
-    return [_path_expr(p) for p in _go_split_args(inner)[0]]
+        return [_path_expr(expr, jvm=True)]
+    return [_path_expr(p, jvm=True) for p in _go_split_args(inner)[0]]
 
 
 def _join_parts(prefix: tuple[str, bool], path: tuple[str, bool]) -> tuple[str, bool]:
@@ -379,7 +394,7 @@ def _jaxrs_path(args: str) -> tuple[str, bool]:
     if not found:
         return "", True
     key = re.match(r"value\s*=\s*", found[0])
-    return _path_expr(found[0][key.end():] if key else found[0])
+    return _path_expr(found[0][key.end():] if key else found[0], jvm=True)
 
 
 def _endpoint(verb: str, path: tuple[str, bool], name: str, rel_path: str, line: int,
@@ -411,6 +426,7 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
     lines = source.splitlines()
     no_prefix = ("", True)
     spring_bases, jaxrs_base = [no_prefix], no_prefix
+    client = False
 
     def add(verb: str, path: tuple[str, bool], name: str, line: int, framework: str) -> None:
         endpoints.append(_endpoint(verb, path, name, rel_path, line + 1, framework))
@@ -421,7 +437,7 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
         if not line.lstrip().startswith("@"):
             if _JVM_CLASS.search(line) and not line[:1].isspace() and not line.startswith(("//", "*", "/*")):
                 # A top-level class without annotations of its own; nested ones keep the prefix.
-                spring_bases, jaxrs_base = [no_prefix], no_prefix
+                spring_bases, jaxrs_base, client = [no_prefix], no_prefix, False
             i += 1
             continue
         annotations, kind, name, decl_line = _jvm_block(lines, i)
@@ -431,6 +447,10 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
         verbs = [(a, at) for a, _args, at in annotations if a in _JAXRS_VERBS]
         if kind == "class":
             top_level = not lines[decl_line][:1].isspace()
+            if top_level or client:
+                # Feign / MicroProfile REST clients declare the routes of the service they call,
+                # not routes this service serves (#576 review).
+                client = any(a in _JVM_CLIENT_ANNOTATIONS for a, _args, _at in annotations)
             if mappings:
                 spring_bases = _spring_mapping(mappings[0][0], mappings[0][1])[0]
             elif top_level:
@@ -439,7 +459,7 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
                 jaxrs_base = paths[0][0]
             elif top_level:
                 jaxrs_base = no_prefix
-        elif kind == "method":
+        elif kind == "method" and not client:
             for mapping, args, at in mappings:
                 mapped, methods = _spring_mapping(mapping, args)
                 for base in spring_bases:
@@ -473,12 +493,79 @@ def _aspnet_route(base: str, path: str, controller: str, action: str) -> str:
 
 def _cs_attr_path(code: str, open_paren: int) -> tuple[str, bool] | None:
     """The template of an attribute whose ``(`` is at ``open_paren``: its first positional
-    argument (named ones such as ``Name = "x"`` and ``Order = 1`` are skipped), or None."""
-    args = _go_split_args(code[open_paren + 1:])[0]
+    argument (named ones such as ``Name = "x"`` and ``Order = 1`` are skipped), or None.
+    ``code`` runs past the line, so an argument list spread over several lines is read whole."""
+    args = _go_split_args(code[open_paren + 1:open_paren + 4000])[0]
     for arg in args:
         if not re.match(r"\w+\s*=(?!=)", arg):
             return _path_expr(arg)
     return None
+
+
+def _cs_lex(source: str) -> tuple[str, str]:
+    """``source`` with comments blanked (``code``), and also with the inside of every string and
+    character literal blanked (``bare``). Offsets and newlines are kept.
+
+    One pass, so whichever starts first wins: ``"*/*"`` and ``"https://x"`` are strings, not
+    comments, and ``'}'`` is a character, not a brace (#576 review). Verbatim (``@"..."`` with
+    ``""``), interpolated (``$"..."``) and raw (``\"\"\"...\"\"\"``) strings are handled.
+    """
+    code, bare = list(source), list(source)
+    i, n = 0, len(source)
+
+    def blank(buf: list, a: int, b: int) -> None:
+        for k in range(a, b):
+            if buf[k] != "\n":
+                buf[k] = " "
+
+    while i < n:
+        ch = source[i]
+        if source.startswith("//", i):
+            j = source.find("\n", i)
+            j = n if j < 0 else j
+            blank(code, i, j)
+            blank(bare, i, j)
+            i = j
+        elif source.startswith("/*", i):
+            j = source.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(code, i, j)
+            blank(bare, i, j)
+            i = j
+        elif ch == '"' or (ch in "@$" and re.match(r'[@$]{1,3}"', source[i:i + 4])):
+            q = source.index('"', i)
+            prefix = source[i:q]
+            if source.startswith('"""', q):  # raw string literal
+                fence = re.match(r'"{3,}', source[q:]).group(0)
+                j = source.find(fence, q + len(fence))
+                j = n if j < 0 else j + len(fence)
+            else:
+                j, verbatim = q + 1, "@" in prefix
+                while j < n:
+                    if source[j] == "\\" and not verbatim:
+                        j += 2
+                        continue
+                    if source[j] == '"':
+                        if verbatim and source.startswith('""', j):
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    if source[j] == "\n" and not verbatim:
+                        break
+                    j += 1
+            blank(bare, q + 1, max(q + 1, j - 1))
+            i = j
+        elif ch == "'":
+            m = re.match(r"'(?:\\.[^']*|[^'\\\n])'", source[i:])
+            if m:
+                blank(bare, i + 1, i + m.end() - 1)
+                i += m.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return "".join(code), "".join(bare)
 
 
 def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
@@ -486,63 +573,92 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
 
     Minimal APIs: ``app.MapGet("/items", handler)`` and the other verbs; ``app.Map("/x", h)``
     matches any verb. A group assigned to a variable (``var api = app.MapGroup("/api")``)
-    prefixes the routes mapped on that variable, nested groups included.
+    prefixes the routes mapped on that variable, nested groups included. Paths that are not
+    plain literals (``ApiRoutes.Base``, ``"/items" + Suffix``) are kept visible and marked
+    unresolved, and so are the routes of such a group.
 
     Controllers: every class-level ``[Route("api/[controller]")]`` prefixes the actions marked
     ``[HttpGet]``/``[HttpPost("{id}")]``/..., with a method-level ``[Route("...")]`` when the
     verb attribute has no template of its own; an action with only ``[Route]`` answers any verb
-    (``ANY``). Braces are counted outside strings and comments, so a nested class (a request
-    DTO inside the controller) does not reset the controller's routes, and the word ``class``
-    inside an attribute string is not a declaration.
+    (``ANY``). A controller without ``[Route]`` that derives from a class in the same file uses
+    that class's routes; one that derives from any other class but ``ControllerBase`` or
+    ``Controller`` may inherit routes we cannot see, so its relative routes are unresolved.
+    Strings, characters and comments are told apart in one pass (:func:`_cs_lex`), so braces
+    and comment markers inside literals change nothing.
     """
     endpoints: list[dict] = []
-    groups: dict[str, str] = {}
+    code_all, bare_all = _cs_lex(source)
+    line_starts = [0] + [k + 1 for k, c in enumerate(code_all) if c == "\n"]
+
+    def line_of(offset: int) -> int:
+        lo, hi = 0, len(line_starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if line_starts[mid] <= offset:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo + 1
+
+    def first_arg(open_paren: int) -> tuple[list[str], tuple[str, bool]]:
+        args = _go_split_args(code_all[open_paren + 1:open_paren + 4000])[0]
+        return args, (_path_expr(args[0]) if args else ("", False))
+
+    # ── minimal APIs ─────────────────────────────────────────────────────
+    groups: dict[str, tuple[str, bool]] = {}
+    calls = [(m.start(), "group", m) for m in _CS_GROUP.finditer(code_all)]
+    calls += [(m.start(), "map", m) for m in _CS_MAP.finditer(code_all)]
+    for _pos, kind, m in sorted(calls, key=lambda c: c[0]):
+        if kind == "group":
+            _args, path = first_arg(m.end() - 1)
+            parent = groups.get(m.group(2), ("", True))
+            groups[m.group(1)] = _join_parts(parent, path)
+            continue
+        receiver, verb = m.group(1), m.group(2) or "ANY"
+        args, path = first_arg(m.end() - 1)
+        if not args:
+            continue
+        handler = args[1] if len(args) > 1 else ""
+        ref = re.fullmatch(r"[\w.]+", handler)
+        endpoints.append(_endpoint(verb, _join_parts(groups.get(receiver, ("", True)), path),
+                                   handler.rsplit(".", 1)[-1] if ref else "unknown",
+                                   rel_path, line_of(m.start()), "aspnet"))
+
+    # ── controllers ──────────────────────────────────────────────────────
     no_prefix = ("", True)
+    inherited = ("", False)
+    class_routes: dict[str, list[tuple[str, bool]]] = {}
     # (depth before the class body, its routes, controller name, body opened yet)
     classes: list[list] = []
     depth = 0
     pending_routes: list[tuple[str, bool]] = []
     pending_verbs: list[tuple[str, tuple[str, bool] | None, int]] = []
-    in_block_comment = False
-    for i, line in enumerate(source.splitlines(), 1):
-        g = _CS_GROUP.search(line)
-        if g:
-            groups[g.group(1)] = _join_route(groups.get(g.group(2), ""), g.group(3))
-            continue
-        for m in _CS_MAP.finditer(line):
-            receiver, verb, path = m.group(1), m.group(2) or "ANY", m.group(3)
-            args = _go_call_args(line, m.end())
-            handler = args[0] if args else ""
-            ref = re.fullmatch(r"[\w.]+", handler)
-            endpoints.append(_endpoint(verb, (_join_route(groups.get(receiver, ""), path), True),
-                                       handler.rsplit(".", 1)[-1] if ref else "unknown",
-                                       rel_path, i, "aspnet"))
-        code = line
-        if in_block_comment:
-            close = code.find("*/")
-            if close < 0:
-                continue
-            code, in_block_comment = code[close + 2:], False
-        code = re.sub(r"/\*.*?\*/", " ", code.split("//", 1)[0])
-        if "/*" in code:
-            code, in_block_comment = code.split("/*", 1)[0], True
-        bare = _CS_STRING.sub('""', code)  # no braces or keywords from inside strings
-        for r in _CS_ROUTE_ATTR.finditer(code):
-            found = _cs_attr_path(code, r.end() - 1)
+    for i, bare in enumerate(bare_all.split("\n"), 1):
+        offset = line_starts[i - 1]
+        for r in _CS_ROUTE_ATTR.finditer(bare):
+            found = _cs_attr_path(code_all, offset + r.end() - 1)
             if found is not None:
                 pending_routes.append(found)
-        for v in _CS_HTTP_ATTR.finditer(code):
-            template = _cs_attr_path(code, v.end() - 1) if v.group(2) else None
+        for v in _CS_HTTP_ATTR.finditer(bare):
+            template = _cs_attr_path(code_all, offset + v.end() - 1) if v.group(2) else None
             pending_verbs.append((v.group(1), template, i))
         cls = _CS_CLASS.search(bare)
         method = None if cls else _CS_METHOD.search(bare)
         if cls:
-            name = cls.group(1)
-            if pending_routes or not classes:
-                routes = pending_routes or [no_prefix]
-                controller = re.sub(r"Controller$", "", name)
-            else:  # a nested class without routes of its own keeps the controller's
-                routes, controller = classes[-1][1], classes[-1][2]
+            name, base_type = cls.group(1), cls.group(2) or ""
+            if pending_routes:
+                routes = pending_routes
+            elif classes:  # a nested class without routes of its own keeps the controller's
+                routes = classes[-1][1]
+            elif base_type in class_routes:
+                routes = class_routes[base_type]
+            elif base_type and base_type not in _CS_FRAMEWORK_BASES:
+                routes = [inherited]  # a base class elsewhere may carry [Route]
+            else:
+                routes = [no_prefix]
+            controller = classes[-1][2] if classes and not pending_routes else re.sub(r"Controller$", "", name)
+            if not classes:
+                class_routes[name] = routes
             classes.append([depth, routes, controller, "{" in bare[cls.end():]])
             pending_routes, pending_verbs = [], []
         elif method and (pending_verbs or pending_routes):

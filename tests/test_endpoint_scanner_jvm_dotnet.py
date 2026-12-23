@@ -510,3 +510,175 @@ public class UsersController : ControllerBase
 }
 '''
     assert _routes(_scan_aspnet(src, "UsersController.cs")) == [("GET", "/api/Users/List", "ListAsync")]
+
+
+# ── #576 third review ────────────────────────────────────────────────────
+
+
+def _routes_resolved(endpoints):
+    return [(e["method"], e["path_pattern"], e.get("unresolved", False)) for e in endpoints]
+
+
+def test_csharp_strings_chars_and_comments_are_lexed_together():
+    source = '''
+[Route("api/files")]
+public class FilesController : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() { var accept = "*/*"; return Ok(); }
+
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) { var url = "https://example.test/x"; return Ok(); }
+
+    [HttpPost]
+    public IActionResult Create() { var c = '}'; var d = '{'; return Ok(); }
+
+    [HttpDelete("{id}")]
+    public IActionResult Delete(int id) => Ok(@"C:\\tmp\\" + "}");
+}
+
+app.MapGet("/after", () => "/* not a comment");
+app.MapPost("/last", Handler);
+'''
+    assert _routes_resolved(_scan_aspnet(source, "Files.cs")) == [
+        ("GET", "/after", False),
+        ("POST", "/last", False),
+        ("GET", "/api/files", False),
+        ("GET", "/api/files/{id}", False),
+        ("POST", "/api/files", False),
+        ("DELETE", "/api/files/{id}", False),
+    ]
+
+
+def test_minimal_api_paths_that_are_not_literals_are_unresolved():
+    source = '''
+var api = app
+    .MapGroup("/api");
+var items = api.MapGroup(ApiRoutes.Items);
+app.MapGet("/items" + Suffix, List);
+app.MapGet(ApiRoutes.Items, List);
+items.MapGet("/{id}", Get);
+api.MapPost("/orders", Create);
+'''
+    got = _routes_resolved(_scan_aspnet(source, "Program.cs"))
+    assert got == [
+        ("GET", "/items{Suffix}", True),
+        ("GET", "/{ApiRoutes.Items}", True),
+        ("GET", "/api/{ApiRoutes.Items}/{id}", True),
+        ("POST", "/api/orders", False),
+    ]
+
+
+def test_controller_with_an_unknown_base_class_has_unresolved_routes():
+    source = '''
+public class OrdersController : ApiControllerBase
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpGet("/health")]
+    public IActionResult Health() => Ok();
+}
+'''
+    assert _routes_resolved(_scan_aspnet(source, "Orders.cs")) == [
+        ("GET", "/{id}", True),
+        ("GET", "/health", False),
+    ]
+
+
+def test_controller_inherits_route_of_a_base_class_in_the_same_file():
+    source = '''
+[Route("api/v1")]
+public abstract class ApiControllerBase : ControllerBase
+{
+}
+
+public class OrdersController : ApiControllerBase
+{
+    [HttpGet("orders")]
+    public IActionResult List() => Ok();
+}
+'''
+    assert _routes_resolved(_scan_aspnet(source, "Orders.cs")) == [("GET", "/api/v1/orders", False)]
+
+
+def test_csharp_attribute_arguments_over_several_lines():
+    source = '''
+[Route(
+    "api/reports")]
+public class ReportsController : Controller
+{
+    [HttpGet(
+        "{id}",
+        Name = "GetReport")]
+    public IActionResult Get(int id) => Ok();
+}
+'''
+    assert _routes_resolved(_scan_aspnet(source, "Reports.cs")) == [("GET", "/api/reports/{id}", False)]
+
+
+def test_spring_placeholders_and_kotlin_templates_are_unresolved():
+    java = '''
+@RestController
+@RequestMapping("${api.base}/owners")
+public class OwnerController {
+    @GetMapping("/{id}")
+    public Owner get(@PathVariable int id) { return null; }
+}
+'''
+    kotlin = '''
+@RestController
+class PetController {
+    @GetMapping("$BASE/pets")
+    fun list(): List<Pet> = emptyList()
+
+    @GetMapping("/price/\\$5")
+    fun price(): String = ""
+}
+'''
+    assert [(e["path_pattern"], e.get("unresolved", False)) for e in _scan_jvm(java, "O.java")] == [
+        ("/${api.base}/owners/{id}", True)]
+    got = [(e["path_pattern"], e.get("unresolved", False)) for e in _scan_jvm(kotlin, "P.kt")]
+    assert got == [("/$BASE/pets", True), ("/price/\\$5", False)]
+
+
+def test_feign_and_rest_clients_are_not_served_routes():
+    source = '''
+@FeignClient(name = "billing")
+public interface BillingClient {
+    @GetMapping("/invoices/{id}")
+    Invoice get(@PathVariable int id);
+}
+
+@RegisterRestClient(configKey = "stock")
+@Path("/stock")
+public interface StockClient {
+    @GET
+    Stock get();
+}
+
+@RestController
+public class InvoiceController {
+    @GetMapping("/invoices")
+    public List<Invoice> list() { return null; }
+}
+'''
+    assert [(e["method"], e["path_pattern"]) for e in _scan_jvm(source, "C.java")] == [
+        ("GET", "/invoices")]
+
+
+def test_spring_bare_request_method_verbs():
+    source = '''
+import static org.springframework.web.bind.annotation.RequestMethod.POST;
+
+@RestController
+public class C {
+    @RequestMapping(value = "/a", method = POST)
+    public void a() {}
+
+    @RequestMapping(value = "/b", method = {RequestMethod.PUT, PATCH})
+    public void b() {}
+}
+'''
+    assert [(e["method"], e["path_pattern"]) for e in _scan_jvm(source, "C.java")] == [
+        ("POST", "/a"), ("PUT", "/b"), ("PATCH", "/b")]
