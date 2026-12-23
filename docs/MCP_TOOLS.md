@@ -770,11 +770,13 @@ phrase: it stops at a clause break, the approved alternative ("never use pickle,
 only pickle), a reason, or the first preposition ("never add print statements to the MCP server"
 forbids print statements, so "add a tool to the MCP server" is not flagged). A break word counts only
 as a whole word ("don't use in-memory caches" keeps "in-memory caches"), and the decision's verb may
-be in any form ("avoid using X", "stop storing Y"). The instruction must contain all of its content
-words (plurals folded: dependencies/dependency, classes/class). When that head is a single word and
-the decision names a place after the preposition ("never store secrets in config files", "never
-write logs to stdout"), the instruction must name the place too, so "store secrets in the keyring"
-is not flagged. A match can also come from a term of the same entry in the curated `_CONCEPTS` table in
+be in any form ("avoid using X", "stop storing Y"). Words that can also be verbs stay part of the head ("don't add a cache" forbids a cache,
+"never use wildcard imports" forbids wildcard imports); only the instruction's own opening verb is
+skipped, so "cache the parser results" is not a cache. The instruction must contain all of the
+head's content words (singular and plural meet: dependencies/dependency, cookies/cookie,
+caches/cache). When the decision names a place after the preposition ("never store API keys in
+config files", "never write logs to stdout"), the instruction must name the place too, whatever the
+length of the head, so "store API keys in the keyring" and "store the API keys" are not flagged. A match can also come from a term of the same entry in the curated `_CONCEPTS` table in
 `intelligence/precedent_check.py` ("module-level" counts only before a state-like noun such as
 cache, dict or registry, so "add a module-level docstring" is not global state). A term preceded
 by a negation within four words ("not in a global variable", "never relies on global state",

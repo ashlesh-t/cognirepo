@@ -223,24 +223,30 @@ _WORD = re.compile(r"[\w'-]+")
 
 
 def _norm(word: str) -> str:
-    """Lower-case and fold simple plurals: statements, dependencies, classes, caches (#581 review)."""
+    """Lower-case and fold singular and plural to one key (#581 reviews).
+
+    A final ``s`` (not ``ss``/``us``/``is``), then a final ``e``, are dropped and a final ``y``
+    becomes ``i``, so cache/caches, cookie/cookies, dependency/dependencies, class/classes and
+    size/sizes each meet on one key.
+    """
     word = word.lower().strip("'-")
-    if len(word) > 4 and word.endswith("ies"):
-        return word[:-3] + "y"
-    if len(word) > 4 and word.endswith(("sses", "ches", "shes", "xes", "zes")):
-        return word[:-2]
     if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
-        return word[:-1]
+        word = word[:-1]
+    if len(word) > 3 and word.endswith("e"):
+        word = word[:-1]
+    if len(word) > 3 and word.endswith("y"):
+        word = word[:-1] + "i"
     return word
 
 
 def _content_words(text: str) -> set[str]:
-    return {_norm(w) for w in _WORD.findall(text)
-            if len(w) >= 3 and w.lower() not in _STOPWORDS and w.lower() not in _VERB_WORDS}
+    """Content words of a decision's phrase. Words that can also be verbs stay: the leading
+    verb is already stripped by _PROHIBITION, so "cache" in "don't add a cache" is the noun."""
+    return {_norm(w) for w in _WORD.findall(text) if len(w) >= 3 and w.lower() not in _STOPWORDS}
 
 
 def _forbidden_words(phrase: str) -> set[str]:
-    """Content words of the forbidden thing at the head of ``phrase`` (action verbs ignored)."""
+    """Content words of the forbidden thing at the head of ``phrase``."""
     return _content_words(_cut(phrase, _PHRASE_END)[0])
 
 
@@ -252,6 +258,15 @@ def _forbidden_context(phrase: str) -> set[str]:
     return _content_words(_cut(rest, _CLAUSE_END)[0])
 
 
+def _instruction_words(instruction: str) -> list[str]:
+    """The instruction's words after its opening verb, so "cache the results" does not offer
+    the noun "cache" (#581 review). Empty when the instruction does not open with an action."""
+    start = _ACTION_START.search(instruction)
+    if not start:
+        return []
+    return [w.lower() for w in _WORD.findall(instruction[start.end():])]
+
+
 def _negated(words: list[str], index: int) -> bool:
     """Whether the word at ``index`` follows a negator within the window."""
     before = words[max(0, index - _NEGATION_WINDOW):index]
@@ -260,7 +275,7 @@ def _negated(words: list[str], index: int) -> bool:
 
 def _proposes_words(instruction: str, wanted: set[str]) -> bool:
     """Every forbidden word appears in the instruction, and not only under a negation."""
-    words = [w.lower() for w in _WORD.findall(instruction)]
+    words = _instruction_words(instruction)
     normed = [_norm(w) for w in words]
     if not wanted or not wanted <= set(normed):
         return False
@@ -330,10 +345,10 @@ def _prohibition_matches(instruction: str, decisions: list[dict]) -> list[dict]:
         clause = _cut(phrase, _CLAUSE_END)[0]
         wanted = _forbidden_words(phrase)
         context = _forbidden_context(phrase)
-        # A one-word head says little on its own: "never store secrets in config files" is about
-        # where, so "store secrets in the keyring" complies. The instruction must then also name
-        # the place (#581 review). A longer head ("print statements") stands on its own.
-        if wanted and len(wanted) == 1 and context and not context & _content_words(instruction):
+        # A decision that names a place is about where: "never store API keys in config files"
+        # leaves "store API keys in the keyring" and "store the API keys" alone. The instruction
+        # must then name the place too, whatever the length of the head (#581 reviews).
+        if wanted and context and not context & {_norm(w) for w in _instruction_words(instruction)}:
             wanted = set()
         if _proposes_words(instruction, wanted) or proposed & _concepts(clause):
             matches.append(entry)

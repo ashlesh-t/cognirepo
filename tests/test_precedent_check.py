@@ -249,7 +249,7 @@ class TestProhibitiveDecisions:
                             "write logs to stdout",
                             "call the API from the integration tests"):
             assert len(self._decision_conflicts(instruction)) == 1, instruction
-        # a longer head still matches without the place
+        # a longer head still matches when the place is named
         self._record("never add print statements to the MCP server")
         assert len(self._decision_conflicts("add a print statement to the server")) == 1
 
@@ -258,6 +258,42 @@ class TestProhibitiveDecisions:
         self._record("never introduce new classes")
         assert len(self._decision_conflicts("add a dependency on requests")) == 1
         assert len(self._decision_conflicts("introduce a class for retries")) == 1
+
+    def test_nouns_that_are_also_verbs_stay_in_the_phrase(self):
+        # #581 review: "cache" and "import" are proposing verbs too, but here they are the
+        # forbidden thing; only the instruction's opening verb is skipped
+        self._record("don't add a cache")
+        self._record("never use wildcard imports")
+        self._record("don't use in-memory caches")
+        assert len(self._decision_conflicts("add a cache")) == 1
+        assert len(self._decision_conflicts("add a cache for the parsed files")) == 1
+        assert len(self._decision_conflicts("use wildcard imports in the tests")) == 1
+        # contradicts both "don't add a cache" and "don't use in-memory caches"
+        assert len(self._decision_conflicts("use an in-memory cache")) == 2
+        for instruction in ("add a wildcard route",
+                            "use in-memory SQLite for the tests",
+                            "cache the results of the parser"):
+            assert self._decision_conflicts(instruction) == [], instruction
+
+    def test_a_named_place_is_needed_whatever_the_head_length(self):
+        # #581 review: multi-word heads and instructions that drop the place
+        self._record("never store API keys in config files")
+        for instruction in ("store API keys in the keyring",
+                            "store the API keys"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        assert len(self._decision_conflicts("store API keys in the config file")) == 1
+
+    def test_singular_and_plural_meet_on_one_key(self):
+        # #581 review: cookies/cookie and sizes/size no longer drifted apart
+        self._record("don't use cookies")
+        self._record("never hardcode page sizes")
+        self._record("don't add new dependencies")
+        assert len(self._decision_conflicts("add a cookie for the session")) == 1
+        assert len(self._decision_conflicts("add a dependency on requests")) == 1
+        from intelligence.precedent_check import _norm
+        for one, many in (("cookie", "cookies"), ("size", "sizes"), ("cache", "caches"),
+                          ("class", "classes"), ("dependency", "dependencies"), ("box", "boxes")):
+            assert _norm(one) == _norm(many), (one, many)
 
     def test_non_prohibitive_decisions_never_match_on_this_path(self):
         from data.memory.episodic_memory import log_event
