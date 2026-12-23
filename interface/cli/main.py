@@ -2510,6 +2510,98 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
     return 1 if any(r.action in ("failed", "skipped") for r in results) else 0
 
 
+def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[str] | None" = None) -> int:
+    """List (and with --delete remove) keychain entries left by deleted projects (#560).
+
+    Dry run by default. A key is removed only when every store recorded for it is certainly gone;
+    a store that is only unreachable (unplugged drive, unmounted share, unreadable folder) keeps its
+    key out of a bulk delete, and ids without a record are removed only when named with --id.
+    Exit 1 on a refusal, an unknown id, an unanswerable prompt or a failure.
+    """
+    from core.security import key_owners  # pylint: disable=import-outside-toplevel
+    try:
+        candidates = key_owners.find_candidates()
+        unrecorded = key_owners.find_unrecorded()
+    except ImportError as exc:
+        print(str(exc))
+        return 1
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"could not read the keychain: {exc}")
+        return 1
+    orphans = [c for c in candidates if not c.unreachable]
+    unreachable = [c for c in candidates if c.unreachable]
+
+    warned: list[str] = []
+    if ids:
+        targets = []
+        problems = 0
+        for key_id in dict.fromkeys(ids):
+            reason = key_owners.refusal(key_id)
+            if reason:
+                print(f"  kept       {key_id}  ({reason})")
+                problems += 1
+            else:
+                try:
+                    present = key_owners.has_entry(key_id)
+                except Exception as exc:  # pylint: disable=broad-except
+                    print(f"could not read the keychain: {exc}")
+                    return 1
+                if not present:
+                    print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
+                    problems += 1
+                    continue
+                targets.append(key_id)
+                if key_owners.unreachable_stores(key_id):
+                    warned.append(key_id)
+        if problems:
+            return 1
+    else:
+        targets = [o.key_id for o in orphans]
+
+    for o in orphans:
+        print(f"  orphaned   {o.key_id}  (store gone: {', '.join(o.stores)})")
+    for o in unreachable:
+        print(f"  unreachable {o.key_id}  (cannot confirm the store is gone: {', '.join(o.stores)}; "
+              "a drive or share may be unmounted. Kept by --delete; remove only with --id)")
+    if unrecorded is None:
+        print("  this keyring backend cannot list its entries, so keys made before owners were recorded "
+              "are not shown; remove one by name with --id")
+    else:
+        for key_id in unrecorded:
+            print(f"  unknown    {key_id}  (no owner on record; remove only with --id if you are sure "
+                  "its project is gone)")
+    if not candidates and not unrecorded:
+        print("  no orphaned keys")
+    if not targets:
+        return 0
+    caution = (" Data encrypted with a removed key can never be read again. A project that was moved "
+               "must be opened at its new path first, or its key looks orphaned.")
+    if warned:
+        caution += (f" {len(warned)} of them belong to a store that may only be unreachable "
+                    "(a drive or share not mounted): mount it first if it still exists.")
+    if not delete:
+        print(f"\n{len(targets)} key(s) can be removed. Run with --delete to remove them.{caution}")
+        return 0
+    if not assume_yes:
+        try:
+            answer = input(f"Remove {len(targets)} key(s) from the keychain?{caution} [y/N] ").strip().lower()
+        except EOFError:
+            print("\nnothing removed: no terminal to confirm; add --yes to remove without asking")
+            return 1
+        if answer not in ("y", "yes"):
+            print("nothing removed")
+            return 0
+    failed = 0
+    for key_id in targets:
+        try:
+            key_owners.delete_key(key_id)
+            print(f"  removed    {key_id}")
+        except Exception as exc:  # pylint: disable=broad-except
+            failed += 1
+            print(f"  failed     {key_id}  ({exc})")
+    return 1 if failed else 0
+
+
 def _cmd_prime(as_json: bool = False) -> None:
     """Generate a session brief for agent bootstrap — thin wrapper over prime_session()."""
     from interface.tools.prime_session import prime_session  # pylint: disable=import-outside-toplevel
@@ -4979,6 +5071,19 @@ def _main():
     p_encstores.add_argument("--dry-run", action="store_true", default=False,
                              help="Show what would change without writing.")
 
+    # keys — keychain entries left behind by deleted projects (#560)
+    p_keys = sub.add_parser("keys", help="Manage encryption keys in the OS keychain")
+    keys_sub = p_keys.add_subparsers(dest="keys_command")
+    p_keys_prune = keys_sub.add_parser(
+        "prune", help="List keys whose project store is gone; --delete removes them after confirmation")
+    p_keys_prune.add_argument("--delete", action="store_true", default=False,
+                              help="Remove the listed orphaned keys (asks first).")
+    p_keys_prune.add_argument("--yes", action="store_true", default=False,
+                              help="With --delete: do not ask for confirmation.")
+    p_keys_prune.add_argument("--id", dest="ids", action="append", metavar="KEY_ID",
+                              help="Remove only this key id (repeatable); also how to remove a key "
+                                   "made before owners were recorded.")
+
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
     p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
@@ -5296,7 +5401,7 @@ def _main():
 
     # ── init guard: require .cognirepo/config.json for all storage commands ──
     _INIT_EXEMPT = {"init", "setup", "doctor", "migrate-config", "setup-env", "metrics",
-                    "list", "delete", "ui", "repos", "daemon", "agents", "models", None}
+                    "list", "delete", "ui", "repos", "daemon", "agents", "models", "keys", None}
     if args.command not in _INIT_EXEMPT:
         import pathlib  # pylint: disable=import-outside-toplevel
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -5851,6 +5956,12 @@ def _main():
     if args.command == "prime":
         _cmd_prime(as_json=getattr(args, "json", False))
         return
+
+    if args.command == "keys":
+        if args.keys_command != "prune":
+            p_keys.print_help()
+            sys.exit(1)
+        sys.exit(_cmd_keys_prune(delete=args.delete, assume_yes=args.yes, ids=args.ids))
 
     if args.command == "encrypt-stores":
         sys.exit(_cmd_encrypt_stores(decrypt=args.decrypt, dry_run=args.dry_run))
