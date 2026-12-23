@@ -88,6 +88,25 @@ def _fresh_process_lookup(tmp_path, name: str, *, store=None, cwd=None) -> list:
     return json.loads(out.strip().splitlines()[-1])
 
 
+@pytest.mark.parametrize(("code", "expected"), [
+    ("def later():\n    return Base()\n", ["b.py", "later.py"]),
+    ("class Derived(Base):\n    pass\n", ["b.py"]),
+], ids=["caller", "subclass"])
+def test_new_stub_keeps_existing_callers_visible(tmp_path, monkeypatch, no_model, code, expected):
+    """Incremental indexing can split callers between a stub and the real definition."""
+    from interface.server.mcp_server import who_calls
+
+    monkeypatch.setenv("COGNIREPO_ROOT", str(tmp_path))
+    (tmp_path / "a.py").write_text("class Base:\n    pass\n")
+    (tmp_path / "b.py").write_text("from a import Base\n\ndef caller():\n    return Base()\n")
+    _run_cli(monkeypatch, "index-repo", ".", "--no-embed", "--no-watch")
+
+    (tmp_path / "later.py").write_text("from a import Base\n\n" + code)
+    _run_cli(monkeypatch, "index-repo", "--files", "later.py", "--no-embed", "--no-watch")
+
+    assert sorted(c["file"] for c in who_calls("Base")["local_callers"]) == expected
+
+
 class TestFilesPersistsAstIndex:
     def test_new_symbol_visible_to_a_fresh_process(self, indexed_repo, monkeypatch):
         (indexed_repo / "hookfile.py").write_text("def only_via_hook():\n    return 42\n")
