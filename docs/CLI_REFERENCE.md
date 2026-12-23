@@ -111,7 +111,7 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). Linking a second kind between the same two repos keeps the first. |
 | `unlink-repos REPO_A REPO_B` | Remove the edge between two repos, in both stored directions (argument order does not matter). `--type` removes only that edge kind. Exits non-zero if there is no such edge. |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
-| `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
+| `rewire` | Re-run cross-service `CALLS_API` detection (HTTP calls and gRPC stubs) for every indexed repo (run it after indexing all services). gRPC services are found at index time, so a service indexed before gRPC support needs one `cognirepo index-repo .` before `rewire` can link it |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
 
 **Examples:**
