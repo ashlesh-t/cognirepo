@@ -16,6 +16,7 @@ so a missing keyring or a bad key aborts that file untouched instead of destroyi
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,7 +94,36 @@ def _convert(raw: bytes, path: str, fmt: str, key_id: str | None, decrypt: bool)
     return b"".join(entry + b"\n" for entry in out)
 
 
+def _semantic_copies() -> list[str]:
+    """Every copy of semantic_metadata.json on disk: the flat file and one per kept generation."""
+    from core.vector_db.local_vector_db import _meta_file, _semantic_store  # pylint: disable=import-outside-toplevel
+    store = _semantic_store()
+    paths = [_meta_file()] + [os.path.join(store.gen_dir(n), "semantic_metadata.json") for n in store.generations()]
+    return [p for p in paths if os.path.exists(p)]
+
+
+def _republish_semantic(content: bytes) -> None:
+    """Publish ``content`` as the semantic metadata and drop older generations, which hold the old form."""
+    from core.vector_db.local_vector_db import (  # pylint: disable=import-outside-toplevel
+        _read_paths, _semantic_store, publish_semantic)
+    index_path, meta_path = _read_paths()
+    if not os.path.exists(index_path):
+        atomic_write(meta_path, content)
+        return
+    publish_semantic(None, content, keep_index=True)
+    store = _semantic_store()
+    for n in store.generations():
+        if n != store.current():
+            shutil.rmtree(store.gen_dir(n), ignore_errors=True)
+
+
+def _wrong_form(path: str, decrypt: bool) -> bool:
+    with open(path, "rb") as f:
+        return looks_encrypted(f.read()) == decrypt
+
+
 def migrate(*, decrypt: bool = False, dry_run: bool = False) -> list[Result]:
+    from core.vector_db.local_vector_db import _read_paths  # pylint: disable=import-outside-toplevel
     results: list[Result] = []
     lease = WriterLease(get_path("graph/graph.journal"))
     try:
@@ -111,11 +141,16 @@ def migrate(*, decrypt: bool = False, dry_run: bool = False) -> list[Result]:
                     with open(path, "rb") as f:
                         raw = f.read()
                     new = _convert(raw, path, fmt, key_id, decrypt)
-                    if new == raw:
+                    semantic = path == _read_paths()[1]
+                    stale = semantic and any(_wrong_form(c, decrypt) for c in _semantic_copies())
+                    if new == raw and not stale:
                         results.append(Result(path, "unchanged", "already " + ("plaintext" if decrypt else "encrypted")))
                         continue
                     if not dry_run:
-                        atomic_write(path, new)
+                        if semantic:
+                            _republish_semantic(new)
+                        else:
+                            atomic_write(path, new)
                     results.append(Result(path, "decrypted" if decrypt else "encrypted", "dry run" if dry_run else ""))
             except StoreUnreadableError as exc:
                 results.append(Result(path, "skipped", f"locked — {exc.reason}"))

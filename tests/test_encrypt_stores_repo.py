@@ -63,3 +63,22 @@ def test_ciphertext_is_read_after_the_flag_is_turned_off(repo):
     flag(False)
     assert "secret event" in json.dumps(episodic_memory.get_history(5))
     assert [seq for seq, _ops, _end in journal.iter_segments(journal_path, None)] == [1]
+
+
+def test_no_copy_of_the_memory_store_keeps_the_old_form(repo):
+    import numpy as np
+    from core.vector_db.local_vector_db import LocalVectorDB
+    db = LocalVectorDB()
+    for i in range(3):
+        db.add(np.full(384, i, dtype="float32"), f"SECRETMEMORY{i}", 0.5)
+
+    def copies():
+        return [_read(os.path.join(d, n)) for d, _dirs, files in os.walk(".cognirepo")
+                for n in files if n == "semantic_metadata.json"]
+
+    repo[0](True)
+    migrate()
+    assert not any(b"SECRETMEMORY" in c for c in copies())
+    assert len(LocalVectorDB().metadata) == 3
+    migrate(decrypt=True)
+    assert all(b"SECRETMEMORY" in c for c in copies())

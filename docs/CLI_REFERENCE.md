@@ -180,7 +180,7 @@ Encrypts (or, with `--decrypt`, restores to plaintext) this repo's graph, graph 
 metadata and behaviour files, project and global learnings and every org project-memory file immediately,
 rather than on each store's next save. It refuses to run while an index run holds the graph journal. Each file is encrypted,
 decrypted again and compared before it replaces the original; a locked or unverifiable file is left
-untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
+untouched and reported. Older generations of the memory store are removed, so no copy of it keeps the previous form. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
 Exit code 1 if any file failed or was skipped.
 
 ---
