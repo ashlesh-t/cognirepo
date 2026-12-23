@@ -49,6 +49,28 @@ def _write_gitignore() -> None:
         f.write(GITIGNORE_CONTENT)
 
 
+def _inside_git_repo(start_dir: Path) -> bool:
+    return any((folder / ".git").exists() for folder in [start_dir, *start_dir.parents])
+
+
+def _ignore_dotenv_in_git_repo() -> None:
+    """Add .env to ./.gitignore (append only, no duplicates) when cwd is in a git repo."""
+    if not _inside_git_repo(Path.cwd()):
+        return
+    gitignore_path = Path(".gitignore")
+    try:
+        existing_text = gitignore_path.read_text(encoding="utf-8") if gitignore_path.exists() else ""
+    except UnicodeDecodeError:
+        print("Could not read .gitignore (not utf-8), add .env to it yourself so keys dont get committed.")
+        return
+    already_ignored = {line.strip() for line in existing_text.splitlines()} & {".env", "/.env"}
+    if already_ignored:
+        return
+    separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
+    atomic_write(str(gitignore_path), f"{existing_text}{separator}.env\n")
+    print(".env added to .gitignore so real keys dont get committed.")
+
+
 def _seed_dotenv() -> None:
     """Copy .env.example → .env on first init so users discover all env vars."""
     dotenv_dest = Path(".env")
@@ -66,6 +88,7 @@ def _seed_dotenv() -> None:
             example = Path("")
     if example.exists() and example.is_file():
         shutil.copy(example, dotenv_dest)
+        _ignore_dotenv_in_git_repo()
         print(".env created from .env.example — review it to tune circuit breaker limits.")
     else:
         # Not fatal — all settings have built-in defaults (RSS limit = 80% of
