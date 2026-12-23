@@ -121,11 +121,18 @@ _REVERSAL_CUES = re.compile(
 
 # ── prohibitive-decision check (#556) ─────────────────────────────────────────
 # A decision takes part only when its summary opens with a prohibition. What follows the
-# cue (and an optional verb) is the decision's forbidden phrase: "never use global state"
-# forbids "global state".
+# cue (and an optional verb) is the decision's forbidden phrase, and only its head is the
+# forbidden thing: "never add print statements to the MCP server" forbids "print statements",
+# and "never use pickle, use JSON" forbids "pickle" (the approved alternative is not part of it).
+_PROPOSE_VERBS = (
+    "add", "use", "store", "introduce", "create", "keep", "put", "make", "cache", "save",
+    "implement", "write", "build", "move", "set", "define", "switch", "enable", "register",
+    "persist", "share", "hold", "wrap", "convert", "turn", "rely", "call", "import", "load",
+)
+_VERB_FORMS = r"(?:" + "|".join(_PROPOSE_VERBS) + r")(?:s|es|ed|d|ing|ting|ping)?"
 _PROHIBITION = re.compile(
-    r"^\s*(?:never|don\'?t|do\s+not|must\s+not|avoid|no|stop)\s+"
-    r"(?:(?:use|using|add|adding|introduce|introducing|keep|keeping|store|storing|put|putting)\s+)?"
+    r"^\s*(?:never|don\'?t|do\s+not|must\s+not|should\s+not|shouldn\'?t|avoid|no|stop)\s+"
+    r"(?:" + _VERB_FORMS + r"\s+(?:to\s+|on\s+|in\s+)?)?"
     r"(?P<phrase>.+)$",
     re.IGNORECASE,
 )
@@ -133,23 +140,98 @@ _PROHIBITION = re.compile(
 # with the decision) and questions ("why do we avoid global state?") never match.
 _ACTION_START = re.compile(
     r"^\s*(?:(?:please|just|let\'?s|let\s+us|we\s+should|i\s+want\s+to)\s+)*"
-    r"(?:add|use|store|introduce|create|keep|put|make|cache|save)\b",
+    r"(?:" + "|".join(_PROPOSE_VERBS) + r")\b",
     re.IGNORECASE,
 )
+# Where the forbidden thing ends: a clause break, the approved alternative ("..., use JSON",
+# "... instead"), a reason, or the first preposition ("to the MCP server" is only context).
+_PHRASE_END = re.compile(
+    r"[,;:.!?()]|\s[-\u2013\u2014]\s|\b(?:but|instead|because|since|unless|except|use|using|prefer|"
+    r"rather|to|in|into|inside|within|on|at|from|for|across|between|with|via|over|under|"
+    r"throughout|outside|when|where|if)\b",
+    re.IGNORECASE,
+)
+# The clause of the forbidden phrase that concepts are read from: up to a clause break, the
+# approved alternative or a reason, so "never use pickle, use a global cache" is not global state.
+_CLAUSE_END = re.compile(
+    r"[,;:.!?()]|\s[-\u2013\u2014]\s|\b(?:but|instead|because|since|unless|except|use|using|prefer|"
+    r"rather)\b",
+    re.IGNORECASE,
+)
+# A forbidden term preceded by one of these (within _NEGATION_WINDOW words) is being kept
+# out, not proposed: "store it in the context, not in a global variable".
+_NEGATORS = frozenset({"not", "never", "without", "no", "avoid", "avoiding", "instead", "rather",
+                       "nor", "dont", "don't", "stop", "remove", "removing", "drop", "eliminate"})
+_NEGATION_WINDOW = 4
 # Curated synonym groups for ideas that are routinely paraphrased with no shared words. A
-# decision and an instruction that each mention a term of the same group match. Keep the
-# terms specific (multi-word where a single word is too common); extend here.
+# decision and an instruction that each mention a term of the same group match. Terms are
+# regular expressions; keep them specific: "module-level" only counts before a state-like
+# noun, so "add a module-level docstring" is not global state.
+_STATE_NOUN = (r"(?:[\w-]+\s+)?(?:cache|state|variable|dict|dictionary|registry|instance|object|"
+               r"singleton|counter|list|map|store|config|connection|session|client|buffer|pool)s?")
 _CONCEPTS: dict[str, tuple[str, ...]] = {
     "global_state": (
-        "global state", "global variable", "global variables", "globals", "global cache",
-        "module-level", "module level", "module-wide", "process-wide", "singleton",
+        r"global\s+(?:state|variables?|caches?|config|instances?|registry|counters?|dict|"
+        r"dictionary|maps?|sessions?|clients?|connections?|pool)",
+        r"globals",
+        r"module[- ]level\s+" + _STATE_NOUN,
+        r"module[- ]wide\s+" + _STATE_NOUN,
+        r"process[- ]wide\s+" + _STATE_NOUN,
+        r"singletons?",
     ),
 }
 _CONCEPT_PATTERNS = {
-    name: re.compile(r"\b(?:" + "|".join(re.escape(t) for t in terms) + r")\b", re.IGNORECASE)
+    name: re.compile(r"\b(?:" + "|".join(terms) + r")\b", re.IGNORECASE)
     for name, terms in _CONCEPTS.items()
 }
-_STOPWORDS = frozenset({"the", "and", "for", "any", "all", "new", "with", "into", "from", "our", "this", "that"})
+_STOPWORDS = frozenset({"the", "and", "for", "any", "all", "new", "with", "into", "from", "our", "this",
+                        "that", "its", "their", "more", "some"})
+_WORD = re.compile(r"[\w'-]+")
+
+
+def _norm(word: str) -> str:
+    """Lower-case and drop a plural ``s`` so "statement" and "statements" compare equal."""
+    word = word.lower().strip("'-")
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _forbidden_words(phrase: str) -> set[str]:
+    """Content words of the forbidden thing at the head of ``phrase`` (action verbs ignored)."""
+    head = _PHRASE_END.split(phrase, maxsplit=1)[0]
+    verbs = set(_PROPOSE_VERBS)
+    return {_norm(w) for w in _WORD.findall(head)
+            if len(w) >= 3 and w.lower() not in _STOPWORDS and _norm(w) not in verbs}
+
+
+def _negated(words: list[str], index: int) -> bool:
+    """Whether the word at ``index`` follows a negator within the window."""
+    before = words[max(0, index - _NEGATION_WINDOW):index]
+    return any(w in _NEGATORS or w.endswith("n't") for w in before)
+
+
+def _proposes_words(instruction: str, wanted: set[str]) -> bool:
+    """Every forbidden word appears in the instruction, and not only under a negation."""
+    words = [w.lower() for w in _WORD.findall(instruction)]
+    normed = [_norm(w) for w in words]
+    if not wanted or not wanted <= set(normed):
+        return False
+    first = min(wanted, key=normed.index)
+    return any(not _negated(words, i) for i, w in enumerate(normed) if w == first)
+
+
+def _proposed_concepts(text: str) -> set[str]:
+    """Concept groups mentioned in ``text`` at least once without a negation before them."""
+    found = set()
+    for name, pattern in _CONCEPT_PATTERNS.items():
+        for match in pattern.finditer(text):
+            words = [w.lower() for w in _WORD.findall(text[:match.end()])]
+            start = len(_WORD.findall(text[:match.start()]))
+            if not _negated(words, start):
+                found.add(name)
+                break
+    return found
 
 
 def _concepts(text: str) -> set[str]:
@@ -173,29 +255,33 @@ def _decision_conflict(entry: dict, matched_by: str, description: str) -> dict:
         "citation": citation,
         "rationale": rationale,
         "description": description,
-        "suggested_alternative": (
-            "If this is intentional, record the new decision (and consider "
-            "supersede_learning on the old one) so the precedent stays current; if not, "
-            "the original decision's rationale may still apply."
-        ),
+        "suggested_alternative": _SUGGESTED_ALTERNATIVE,
     }
 
 
-def _prohibition_matches(instruction: str, decisions: list[dict], tokenize) -> list[dict]:
-    """Prohibitive decisions whose forbidden phrase the instruction proposes to do."""
+# Decisions live in the episodic log and cannot be retired (supersede_learning only covers the
+# vector and learning stores), so the advice must not promise that recording a new one silences
+# the old one (#581 review).
+_SUGGESTED_ALTERNATIVE = (
+    "If this is intentional, record the new decision with record_decision so its rationale is on "
+    "file; the old decision stays in the episodic log and will still be cited for similar "
+    "requests. If not, the original decision's rationale may still apply."
+)
+
+
+def _prohibition_matches(instruction: str, decisions: list[dict]) -> list[dict]:
+    """Prohibitive decisions whose forbidden thing the instruction proposes to do."""
     if not _ACTION_START.search(instruction):
         return []
-    words = set(tokenize(instruction)) - _STOPWORDS
-    concepts = _concepts(instruction)
+    proposed = _proposed_concepts(instruction)
     matches = []
     for entry in decisions:
         found = _PROHIBITION.match(_decision_summary(entry))
         if not found:
             continue
         phrase = found.group("phrase")
-        phrase_words = set(tokenize(phrase)) - _STOPWORDS
-        shared = len(words & phrase_words)
-        if (phrase_words and shared >= min(2, len(phrase_words))) or concepts & _concepts(phrase):
+        clause = _CLAUSE_END.split(phrase, maxsplit=1)[0]
+        if _proposes_words(instruction, _forbidden_words(phrase)) or proposed & _concepts(clause):
             matches.append(entry)
     return matches
 
@@ -243,7 +329,7 @@ def _check_decisions(instruction: str) -> list[dict]:
                 ))
 
     seen = {c["episode_id"] for c in conflicts}
-    for entry in _prohibition_matches(instruction, decisions, _tokenize):
+    for entry in _prohibition_matches(instruction, decisions):
         if entry.get("id") in seen:
             continue
         seen.add(entry.get("id"))

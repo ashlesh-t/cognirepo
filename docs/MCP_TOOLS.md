@@ -762,10 +762,17 @@ rules"), or a decision match — the latter gated behind a reversal/replacement 
 ("instead of", "replace", "stop using", ...) in the instruction itself, so an ordinary request
 never even triggers the decision search. A second narrow path covers decisions phrased as a
 prohibition ("never use global state", "don't add ...", "avoid ..."): when the instruction opens
-by proposing an action ("add a module-level cache") and that action matches the forbidden phrase,
-by shared content words or by a shared entry in the curated `_CONCEPTS` table in
-`intelligence/precedent_check.py`, the decision is reported too. Decisions that aren't
-prohibitions never take part in that path, and a decision found by both paths is reported once.
+by proposing an action ("add", "use", "implement", "write", "move", "build", ...) and proposes the
+forbidden thing, the decision is reported too. The forbidden thing is the head of the decision's
+phrase: it stops at a clause break, the approved alternative ("never use pickle, use JSON" forbids
+only pickle), a reason, or the first preposition ("never add print statements to the MCP server"
+forbids print statements, so "add a tool to the MCP server" is not flagged). The instruction must
+contain all of its content words, or a term of the same entry in the curated `_CONCEPTS` table in
+`intelligence/precedent_check.py` ("module-level" counts only before a state-like noun such as
+cache, dict or registry, so "add a module-level docstring" is not global state). A term preceded
+by a negation within four words ("not in a global variable", "never relies on global state",
+"without a singleton") does not count. Decisions that aren't prohibitions never take part in that
+path, and a decision found by both paths is reported once.
 
 Each decision conflict carries `matched_by` (`"reversal"` or `"prohibition"`) and the recorded
 `rationale` (empty string if none was given), and its `citation` reads
@@ -779,9 +786,12 @@ Each decision conflict carries `matched_by` (`"reversal"` or `"prohibition"`) an
   "citation": "record_decision id=e_0: never use global state — because: global state broke test isolation",
   "rationale": "global state broke test isolation",
   "description": "This instruction proposes something a previously recorded decision rules out — confirm this is an intentional supersession, not an accidental contradiction.",
-  "suggested_alternative": "If this is intentional, record the new decision (and consider supersede_learning on the old one) so the precedent stays current; if not, the original decision's rationale may still apply."
+  "suggested_alternative": "If this is intentional, record the new decision with record_decision so its rationale is on file; the old decision stays in the episodic log and will still be cited for similar requests. If not, the original decision's rationale may still apply."
 }
 ```
+
+Recorded decisions cannot be retired yet: `supersede_learning` covers the vector and learning
+stores, not the episodic log, so an old decision keeps being cited after a newer one is recorded.
 
 **Input:**
 ```json

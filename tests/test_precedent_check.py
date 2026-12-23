@@ -170,6 +170,59 @@ class TestProhibitiveDecisions:
                             "make the index rebuild faster"):
             assert self._decision_conflicts(instruction) == [], instruction
 
+    @staticmethod
+    def _record(summary, rationale="recorded for a test"):
+        from data.memory.episodic_memory import log_event
+
+        log_event(f"decision: {summary}",
+                  metadata={"type": "decision", "summary": summary, "rationale": rationale})
+
+    def test_longer_decisions_match_only_their_forbidden_thing(self):
+        # #581 review: the approved alternative and the context words are not forbidden
+        self._record("never use pickle, use JSON for anything written to disk")
+        self._record("never add print statements to the MCP server")
+        for instruction in ("use JSON for the config",
+                            "write the index to disk as JSON",
+                            "add a tool to the MCP server",
+                            "add logging to the MCP server"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        assert [c["citation"].split(": ", 1)[1] for c in
+                self._decision_conflicts("add a print statement to the server")] == [
+            "never add print statements to the MCP server — because: recorded for a test"]
+        assert len(self._decision_conflicts("use pickle to save the graph")) == 1
+
+    def test_instructions_that_negate_the_forbidden_thing_are_not_flagged(self):
+        self._record_global_state_decision()
+        for instruction in ("make sure the router never relies on global state",
+                            "store request data in the context, not in a global variable",
+                            "build the cache without a singleton",
+                            "write the handler without a module-level cache"):
+            assert self._decision_conflicts(instruction) == [], instruction
+
+    def test_module_level_needs_a_state_like_noun(self):
+        self._record_global_state_decision()
+        for instruction in ("add a module-level docstring",
+                            "add module-level type aliases",
+                            "use module-level constants for the defaults"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        assert len(self._decision_conflicts("add a module-level dict of handlers")) == 1
+
+    def test_other_proposing_verbs_are_found(self):
+        self._record_global_state_decision()
+        for instruction in ("implement a module-level cache",
+                            "write a singleton for the config",
+                            "move the config into a global variable",
+                            "build a process-wide connection pool",
+                            "switch to a global registry for plugins"):
+            # "switch to" is also a reversal cue, so that one is reported by the reversal path
+            assert len(self._decision_conflicts(instruction)) == 1, instruction
+
+    def test_advice_does_not_promise_that_a_decision_can_be_retired(self):
+        self._record_global_state_decision()
+        (conflict,) = self._decision_conflicts("add a module-level cache")
+        assert "supersede_learning" not in conflict["suggested_alternative"]
+        assert "record_decision" in conflict["suggested_alternative"]
+
     def test_non_prohibitive_decisions_never_match_on_this_path(self):
         from data.memory.episodic_memory import log_event
 
