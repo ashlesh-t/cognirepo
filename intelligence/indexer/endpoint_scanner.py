@@ -12,7 +12,12 @@ Supported:
   JS/TS   — Express (app.get/post/...), Fastify (fastify.get/post/...)
   Java/Kotlin — Spring (@GetMapping/@PostMapping/..., @RequestMapping on the class
              and on methods)
-  C#      — ASP.NET Core minimal APIs (app.MapGet/MapPost/..., MapGroup prefixes)
+  Java/Kotlin — JAX-RS (@Path on the class and methods, @GET/@POST/...)
+  C#      — ASP.NET Core minimal APIs (app.MapGet/MapPost/..., MapGroup prefixes) and
+             attribute-routed controllers ([Route] + [HttpGet]/...)
+
+Paths always start with "/". A path that is a constant or an expression rather than a string
+literal is kept in braces (``/api/{ApiPaths.X}``) and the entry is marked ``unresolved``.
 
 Source files in other server languages (Ruby, PHP, Rust, ...) are not scanned; their
 languages are listed in ``unsupported_languages`` so a 0 does not read as "no routes".
@@ -72,7 +77,6 @@ _SPRING_ANNOTATION = re.compile(r'(Get|Post|Put|Delete|Patch|Request)Mapping')
 # JAX-RS (Jersey, Quarkus, RESTEasy): @Path("/owners") on the class, @GET / @POST on methods.
 _JAXRS_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
 _SPRING_METHOD = re.compile(r'RequestMethod\.(\w+)')
-_JAVA_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _JVM_CLASS = re.compile(r'\b(?:class|interface|object)\s+\w+')
 _KOTLIN_FUN = re.compile(r'\bfun\s+(?:<[^>]*>\s*)?(\w+)\s*\(')
 _JAVA_METHOD = re.compile(r'(\w+)\s*\(')
@@ -81,10 +85,12 @@ _JAVA_METHOD = re.compile(r'(\w+)\s*\(')
 _CS_MAP = re.compile(r'\b(\w+)\s*\.\s*Map(Get|Post|Put|Delete|Patch)?\s*\(\s*@?"([^"]*)"')
 _CS_GROUP = re.compile(r'\b(\w+)\s*=\s*(\w+)\s*\.\s*MapGroup\s*\(\s*@?"([^"]*)"')
 # ASP.NET Core controllers: [Route("api/[controller]")], [HttpGet], [HttpPost("{id}")].
-_CS_ROUTE_ATTR = re.compile(r'[\[,]\s*Route\s*\(\s*@?"([^"]*)"')
-_CS_HTTP_ATTR = re.compile(r'[\[,]\s*Http(Get|Post|Put|Delete|Patch|Head|Options)(?:Attribute)?\b'
-                           r'(?:\s*\(\s*@?"([^"]*)")?')
+# The argument list after the opening paren is read with _go_split_args, so a constant such as
+# [HttpGet(ApiRoutes.Get)] is seen (and marked unresolved) instead of looking like no template.
+_CS_ROUTE_ATTR = re.compile(r'[\[,]\s*Route(?:Attribute)?\s*\(')
+_CS_HTTP_ATTR = re.compile(r'[\[,]\s*Http(Get|Post|Put|Delete|Patch|Head|Options)(?:Attribute)?\b(\s*\()?')
 _CS_CLASS = re.compile(r'\bclass\s+(\w+)')
+_CS_STRING = re.compile(r'[$@]*"(?:[^"\\]|\\.|"")*"')
 _CS_METHOD = re.compile(r'\b(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:<[^>]*>)?\s*\(')
 
 
@@ -239,6 +245,75 @@ def _join_route(prefix: str, path: str) -> str:
     return prefix.rstrip("/") + "/" + path.lstrip("/")
 
 
+def _slash(path: str) -> str:
+    """Routes are stored with a leading ``/`` (``owners/{id}`` -> ``/owners/{id}``) so callers'
+    URL paths match them (#576 review)."""
+    return path if path.startswith("/") else "/" + path
+
+
+def _split_plus(expr: str) -> list[str]:
+    """Split ``BASE + "/x"`` on the ``+`` signs outside strings and brackets."""
+    parts, depth, start, quote, i = [], 0, 0, "", 0
+    while i < len(expr):
+        ch = expr[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "+" and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+        i += 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts]
+
+
+def _path_expr(expr: str) -> tuple[str, bool]:
+    """The route a path argument gives, and whether it was fully resolved.
+
+    String literals (``"/a"``, C# ``@"/a"``, ``"/a" + "/b"``) resolve. Anything else (a constant
+    such as ``ApiPaths.OWNER_BY_ID``, ``BASE + "/x"``, ``nameof(X)``, an interpolated string) is
+    kept visible in braces, ``{ApiPaths.OWNER_BY_ID}`` and ``{BASE}/x``, and the route is
+    reported as unresolved rather than guessed (#576 review).
+    """
+    out, resolved = [], True
+    for part in _split_plus(expr):
+        lit = re.fullmatch(r'@?"((?:[^"\\]|\\.|"")*)"', part)
+        if lit and "$" not in part.split('"', 1)[0]:
+            out.append(lit.group(1))
+        elif part:
+            out.append("{" + part + "}")
+            resolved = False
+    return "".join(out), resolved
+
+
+def _path_values(expr: str) -> list[tuple[str, bool]]:
+    """Paths of one annotation argument: a single expression or an array of them
+    (``{"/a", "/b"}``, Kotlin ``["/a", "/b"]`` / ``arrayOf("/a", "/b")``)."""
+    expr = expr.strip()
+    inner = None
+    if len(expr) >= 2 and (expr[0], expr[-1]) in (("{", "}"), ("[", "]")):
+        inner = expr[1:-1]
+    else:
+        m = re.fullmatch(r"arrayOf\s*\((.*)\)", expr, re.DOTALL)
+        if m:
+            inner = m.group(1)
+    if inner is None:
+        return [_path_expr(expr)]
+    return [_path_expr(p) for p in _go_split_args(inner)[0]]
+
+
+def _join_parts(prefix: tuple[str, bool], path: tuple[str, bool]) -> tuple[str, bool]:
+    return _join_route(prefix[0], path[0]), prefix[1] and path[1]
+
+
 def _jvm_block(lines: list[str], idx: int) -> tuple[list[tuple[str, str, int]], str, str, int]:
     """The annotations starting at ``lines[idx]`` and the declaration they belong to.
 
@@ -285,23 +360,42 @@ def _jvm_block(lines: list[str], idx: int) -> tuple[list[tuple[str, str, int]], 
     return annotations, "method", m.group(1) if m else "unknown", decl_line
 
 
-def _spring_mapping(kind: str, args: str) -> tuple[list[str], list[str]]:
-    """Paths and HTTP methods of one Spring mapping annotation."""
-    paths: list[str] = []
+def _spring_mapping(kind: str, args: str) -> tuple[list[tuple[str, bool]], list[str]]:
+    """Paths (each with its resolved flag) and HTTP methods of one Spring mapping annotation."""
+    paths: list[tuple[str, bool]] = []
     methods: list[str] = [] if kind == "Request" else [kind.upper()]
     for arg in _go_split_args(args)[0] if args else []:
-        key = re.match(r"(\w+)\s*=\s*", arg)
+        key = re.match(r"(\w+)\s*=(?!=)\s*", arg)
         if key is None or key.group(1) in ("value", "path"):
-            paths.extend(_JAVA_STRING.findall(arg[key.end():] if key else arg))
+            paths.extend(_path_values(arg[key.end():] if key else arg))
         elif key.group(1) == "method" and kind == "Request":
             methods.extend(m.upper() for m in _SPRING_METHOD.findall(arg))
-    return paths or [""], methods or ["ANY"]
+    return paths or [("", True)], methods or ["ANY"]
 
 
-def _jaxrs_path(args: str) -> str:
-    """The path of a JAX-RS ``@Path("...")`` / ``@Path(value = "...")``."""
-    found = _JAVA_STRING.findall(args)
-    return found[0] if found else ""
+def _jaxrs_path(args: str) -> tuple[str, bool]:
+    """The path of a JAX-RS ``@Path("...")`` / ``@Path(value = "...")`` / ``@Path(Paths.X)``."""
+    found = _go_split_args(args)[0] if args else []
+    if not found:
+        return "", True
+    key = re.match(r"value\s*=\s*", found[0])
+    return _path_expr(found[0][key.end():] if key else found[0])
+
+
+def _endpoint(verb: str, path: tuple[str, bool], name: str, rel_path: str, line: int,
+              framework: str) -> dict:
+    """One endpoints.json entry; ``unresolved: true`` when the path came from a constant."""
+    entry = {
+        "method": _normalize_method(verb),
+        "path_pattern": _slash(path[0]),
+        "function": name,
+        "file": rel_path,
+        "line": line,
+        "framework": framework,
+    }
+    if not path[1]:
+        entry["unresolved"] = True
+    return entry
 
 
 def _scan_jvm(source: str, rel_path: str) -> list[dict]:
@@ -315,17 +409,11 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
     """
     endpoints: list[dict] = []
     lines = source.splitlines()
-    spring_bases, jaxrs_base = [""], ""
+    no_prefix = ("", True)
+    spring_bases, jaxrs_base = [no_prefix], no_prefix
 
-    def add(verb: str, path: str, name: str, line: int, framework: str) -> None:
-        endpoints.append({
-            "method": _normalize_method(verb),
-            "path_pattern": path,
-            "function": name,
-            "file": rel_path,
-            "line": line + 1,
-            "framework": framework,
-        })
+    def add(verb: str, path: tuple[str, bool], name: str, line: int, framework: str) -> None:
+        endpoints.append(_endpoint(verb, path, name, rel_path, line + 1, framework))
 
     i = 0
     while i < len(lines):
@@ -333,7 +421,7 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
         if not line.lstrip().startswith("@"):
             if _JVM_CLASS.search(line) and not line[:1].isspace() and not line.startswith(("//", "*", "/*")):
                 # A top-level class without annotations of its own; nested ones keep the prefix.
-                spring_bases, jaxrs_base = [""], ""
+                spring_bases, jaxrs_base = [no_prefix], no_prefix
             i += 1
             continue
         annotations, kind, name, decl_line = _jvm_block(lines, i)
@@ -346,20 +434,20 @@ def _scan_jvm(source: str, rel_path: str) -> list[dict]:
             if mappings:
                 spring_bases = _spring_mapping(mappings[0][0], mappings[0][1])[0]
             elif top_level:
-                spring_bases = [""]
+                spring_bases = [no_prefix]
             if paths:
                 jaxrs_base = paths[0][0]
             elif top_level:
-                jaxrs_base = ""
+                jaxrs_base = no_prefix
         elif kind == "method":
             for mapping, args, at in mappings:
                 mapped, methods = _spring_mapping(mapping, args)
                 for base in spring_bases:
                     for path in mapped:
                         for verb in methods:
-                            add(verb, _join_route(base, path), name, at, "spring")
+                            add(verb, _join_parts(base, path), name, at, "spring")
             for verb, at in verbs:
-                add(verb, _join_route(jaxrs_base, paths[0][0] if paths else ""), name, at, "jaxrs")
+                add(verb, _join_parts(jaxrs_base, paths[0][0] if paths else no_prefix), name, at, "jaxrs")
         i = max(decl_line, i) + 1 if kind else i + 1
     return endpoints
 
@@ -369,8 +457,11 @@ def _aspnet_route(base: str, path: str, controller: str, action: str) -> str:
 
     An action route starting with ``/`` or ``~/`` ignores the controller route; the
     ``[controller]`` and ``[action]`` tokens are replaced by the class name without its
-    ``Controller`` suffix and by the method name.
+    ``Controller`` suffix and by the method name without an ``Async`` suffix, which ASP.NET
+    Core removes by default (``ListAsync`` -> ``List``).
     """
+    if action.endswith("Async") and action != "Async":
+        action = action[:-len("Async")]
     if path.startswith(("/", "~/")):
         route = "/" + path.lstrip("~/")
     else:
@@ -380,6 +471,16 @@ def _aspnet_route(base: str, path: str, controller: str, action: str) -> str:
     return route if route.startswith("/") else "/" + route
 
 
+def _cs_attr_path(code: str, open_paren: int) -> tuple[str, bool] | None:
+    """The template of an attribute whose ``(`` is at ``open_paren``: its first positional
+    argument (named ones such as ``Name = "x"`` and ``Order = 1`` are skipped), or None."""
+    args = _go_split_args(code[open_paren + 1:])[0]
+    for arg in args:
+        if not re.match(r"\w+\s*=(?!=)", arg):
+            return _path_expr(arg)
+    return None
+
+
 def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
     """ASP.NET Core routes in a C# file: minimal APIs and attribute-routed controllers.
 
@@ -387,15 +488,22 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
     matches any verb. A group assigned to a variable (``var api = app.MapGroup("/api")``)
     prefixes the routes mapped on that variable, nested groups included.
 
-    Controllers: a class-level ``[Route("api/[controller]")]`` prefixes the actions marked
+    Controllers: every class-level ``[Route("api/[controller]")]`` prefixes the actions marked
     ``[HttpGet]``/``[HttpPost("{id}")]``/..., with a method-level ``[Route("...")]`` when the
-    verb attribute has no template of its own.
+    verb attribute has no template of its own; an action with only ``[Route]`` answers any verb
+    (``ANY``). Braces are counted outside strings and comments, so a nested class (a request
+    DTO inside the controller) does not reset the controller's routes, and the word ``class``
+    inside an attribute string is not a declaration.
     """
     endpoints: list[dict] = []
     groups: dict[str, str] = {}
-    base, controller = "", ""
-    pending_routes: list[str] = []
-    pending_verbs: list[tuple[str, str | None, int]] = []
+    no_prefix = ("", True)
+    # (depth before the class body, its routes, controller name, body opened yet)
+    classes: list[list] = []
+    depth = 0
+    pending_routes: list[tuple[str, bool]] = []
+    pending_verbs: list[tuple[str, tuple[str, bool] | None, int]] = []
+    in_block_comment = False
     for i, line in enumerate(source.splitlines(), 1):
         g = _CS_GROUP.search(line)
         if g:
@@ -406,38 +514,59 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
             args = _go_call_args(line, m.end())
             handler = args[0] if args else ""
             ref = re.fullmatch(r"[\w.]+", handler)
-            endpoints.append({
-                "method": _normalize_method(verb),
-                "path_pattern": _join_route(groups.get(receiver, ""), path),
-                "function": handler.rsplit(".", 1)[-1] if ref else "unknown",
-                "file": rel_path,
-                "line": i,
-                "framework": "aspnet",
-            })
-        code = line.split("//", 1)[0]
-        pending_routes.extend(r.group(1) for r in _CS_ROUTE_ATTR.finditer(code))
-        pending_verbs.extend((v.group(1), v.group(2), i) for v in _CS_HTTP_ATTR.finditer(code))
-        cls = _CS_CLASS.search(code)
+            endpoints.append(_endpoint(verb, (_join_route(groups.get(receiver, ""), path), True),
+                                       handler.rsplit(".", 1)[-1] if ref else "unknown",
+                                       rel_path, i, "aspnet"))
+        code = line
+        if in_block_comment:
+            close = code.find("*/")
+            if close < 0:
+                continue
+            code, in_block_comment = code[close + 2:], False
+        code = re.sub(r"/\*.*?\*/", " ", code.split("//", 1)[0])
+        if "/*" in code:
+            code, in_block_comment = code.split("/*", 1)[0], True
+        bare = _CS_STRING.sub('""', code)  # no braces or keywords from inside strings
+        for r in _CS_ROUTE_ATTR.finditer(code):
+            found = _cs_attr_path(code, r.end() - 1)
+            if found is not None:
+                pending_routes.append(found)
+        for v in _CS_HTTP_ATTR.finditer(code):
+            template = _cs_attr_path(code, v.end() - 1) if v.group(2) else None
+            pending_verbs.append((v.group(1), template, i))
+        cls = _CS_CLASS.search(bare)
+        method = None if cls else _CS_METHOD.search(bare)
         if cls:
-            base = pending_routes[0] if pending_routes else ""
-            controller = re.sub(r"Controller$", "", cls.group(1))
+            name = cls.group(1)
+            if pending_routes or not classes:
+                routes = pending_routes or [no_prefix]
+                controller = re.sub(r"Controller$", "", name)
+            else:  # a nested class without routes of its own keeps the controller's
+                routes, controller = classes[-1][1], classes[-1][2]
+            classes.append([depth, routes, controller, "{" in bare[cls.end():]])
             pending_routes, pending_verbs = [], []
-            continue
-        method = _CS_METHOD.search(code)
-        if method and (pending_verbs or pending_routes):
+        elif method and (pending_verbs or pending_routes):
             action = method.group(1)
-            route = pending_routes[0] if pending_routes else ""
-            for verb, template, line_no in pending_verbs:
-                endpoints.append({
-                    "method": _normalize_method(verb),
-                    "path_pattern": _aspnet_route(base, template if template is not None else route,
-                                                  controller, action),
-                    "function": action,
-                    "file": rel_path,
-                    "line": line_no,
-                    "framework": "aspnet",
-                })
+            bases = classes[-1][1] if classes else [no_prefix]
+            controller = classes[-1][2] if classes else ""
+            verbs = pending_verbs or [("ANY", None, i)]
+            for verb, template, line_no in verbs:
+                for template_part in [template] if template is not None else pending_routes or [no_prefix]:
+                    for base in bases:
+                        route = _aspnet_route(base[0], template_part[0], controller, action)
+                        resolved = template_part[1] and (base[1] or template_part[0].startswith(("/", "~/")))
+                        endpoints.append(_endpoint(verb, (route, resolved), action, rel_path, line_no,
+                                                   "aspnet"))
             pending_routes, pending_verbs = [], []
+        depth += bare.count("{") - bare.count("}")
+        while classes:  # close the classes whose body has ended
+            top = classes[-1]
+            if depth > top[0]:
+                top[3] = True
+                break
+            if not top[3]:
+                break  # declaration seen, body not opened yet (brace on the next line)
+            classes.pop()
     return endpoints
 
 

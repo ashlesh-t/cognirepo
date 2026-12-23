@@ -318,3 +318,195 @@ def test_non_server_languages_do_not_count_as_unsupported(tmp_path, monkeypatch)
     })
     assert result["count"] == 0
     assert saved["unsupported_languages"] == []
+
+
+# ── #576 second review: wrong paths ────────────────────────────────────────────────────────────
+
+
+def test_paths_without_a_leading_slash_get_one():
+    jaxrs = ('@Path("owners")\npublic class OwnerResource {\n'
+             '    @GET\n    @Path("{id}")\n    public Owner get(@PathParam("id") int id) { return null; }\n}\n')
+    spring = ('@RestController\n@RequestMapping("api/owners")\npublic class OwnerController {\n'
+              '    @GetMapping("{id}")\n    public Owner show() { return null; }\n'
+              '    @GetMapping\n    public List<Owner> all() { return null; }\n}\n')
+    minimal = 'var app = builder.Build();\nvar g = app.MapGroup("api");\napp.MapGet("items", ListItems);\n' \
+              'g.MapPost("orders", Create);\n'
+    assert _routes(_scan_jvm(jaxrs, "OwnerResource.java")) == [("GET", "/owners/{id}", "get")]
+    assert _routes(_scan_jvm(spring, "OwnerController.java")) == [
+        ("GET", "/api/owners/{id}", "show"), ("GET", "/api/owners", "all")]
+    assert _routes(_scan_aspnet(minimal, "Program.cs")) == [
+        ("GET", "/items", "ListItems"), ("POST", "/api/orders", "Create")]
+
+
+def test_slashless_routes_link_to_callers():
+    from intelligence.indexer.http_call_scanner import _path_matches
+    src = '@Path("owners")\npublic class R {\n    @GET\n    @Path("{id}")\n    public Owner get() { return null; }\n}\n'
+    (ep,) = _scan_jvm(src, "R.java")
+    assert _path_matches("/owners/1", ep["path_pattern"])
+
+
+SPRING_CONSTANTS = '''@RestController
+@RequestMapping("/api")
+public class OwnerController {
+    @GetMapping(ApiPaths.OWNER_BY_ID)
+    public Owner byId() { return null; }
+
+    @GetMapping(BASE + "/x")
+    public Owner x() { return null; }
+
+    @GetMapping("/a" + "/b")
+    public Owner ab() { return null; }
+
+    @PostMapping(value = {"/one", Paths.TWO})
+    public void both() { }
+}
+
+@RestController
+@RequestMapping(ApiPaths.OWNERS)
+class Other {
+    @GetMapping("/{id}")
+    public Owner get() { return null; }
+}
+
+@Path(Paths.PETS)
+class PetResource {
+    @GET
+    public List<Pet> list() { return null; }
+}
+'''
+
+
+def test_constant_paths_are_kept_visible_and_marked_unresolved():
+    eps = _scan_jvm(SPRING_CONSTANTS, "OwnerController.java")
+    got = [(e["method"], e["path_pattern"], e["function"], e.get("unresolved", False)) for e in eps]
+    assert got == [
+        ("GET", "/api/{ApiPaths.OWNER_BY_ID}", "byId", True),
+        ("GET", "/api/{BASE}/x", "x", True),
+        ("GET", "/api/a/b", "ab", False),
+        ("POST", "/api/one", "both", False),
+        ("POST", "/api/{Paths.TWO}", "both", True),
+        ("GET", "/{ApiPaths.OWNERS}/{id}", "get", True),
+        ("GET", "/{Paths.PETS}", "list", True),
+    ]
+
+
+def test_csharp_constant_templates_are_marked_unresolved():
+    src = '''[ApiController]
+[Route(ApiRoutes.Base)]
+public class UsersController : ControllerBase
+{
+    [HttpGet(ApiRoutes.Get, Name = "GetUser")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpGet("/health")]
+    public IActionResult Health() => Ok();
+
+    [HttpPost("{id}", Order = 1)]
+    public IActionResult Post(int id) => Ok();
+}
+'''
+    eps = _scan_aspnet(src, "UsersController.cs")
+    got = [(e["method"], e["path_pattern"], e.get("unresolved", False)) for e in eps]
+    assert got == [
+        ("GET", "/{ApiRoutes.Base}/{ApiRoutes.Get}", True),
+        ("GET", "/health", False),  # an absolute template ignores the unresolved prefix
+        ("POST", "/{ApiRoutes.Base}/{id}", True),
+    ]
+
+
+def test_unresolved_endpoints_are_not_linked():
+    from intelligence.indexer.http_call_scanner import _endpoint_matches, _path_matches
+    (ep,) = _scan_jvm('@RestController\nclass A {\n  @GetMapping("/api/" + ApiPaths.X)\n'
+                      '  public Owner x() { return null; }\n}\n', "A.java")
+    assert ep["path_pattern"] == "/api/{ApiPaths.X}" and ep["unresolved"] is True
+    # "{ApiPaths.X}" reads as a path parameter, so it would match any call
+    assert _path_matches("/api/anything", ep["path_pattern"])
+    assert not _endpoint_matches("/api/anything", ep)
+    assert _endpoint_matches("/api/1", {"path_pattern": "/api/{id}", "method": "GET"})
+
+
+NESTED_CONTROLLER = '''[ApiController]
+[Route("api/[controller]")]
+public class UsersController : ControllerBase
+{
+    public class CreateRequest
+    {
+        public string Name { get; set; }
+    }
+
+    [HttpGet]
+    [SwaggerOperation(Summary = "Get the class roster")]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+
+    /* [HttpDelete] public IActionResult Gone() */
+    [HttpPost]
+    public IActionResult Create(CreateRequest body) { if (body == null) { return BadRequest(); } return Ok(); }
+}
+
+public class Other { }
+
+[Route("admin")]
+public class AdminController
+{
+    [HttpGet("stats")]
+    public IActionResult Stats() => Ok();
+}
+'''
+
+
+def test_nested_class_and_class_in_a_string_keep_the_controller_route():
+    assert _routes(_scan_aspnet(NESTED_CONTROLLER, "UsersController.cs")) == [
+        ("GET", "/api/Users", "List"),
+        ("GET", "/api/Users/{id}", "Get"),
+        ("POST", "/api/Users", "Create"),
+        ("GET", "/admin/stats", "Stats"),
+    ]
+
+
+def test_route_only_action_answers_any_verb():
+    src = '''[Route("api/[controller]")]
+public class HomeController : Controller
+{
+    [Route("/error")]
+    public IActionResult Error() => View();
+
+    [Route("about")]
+    [Route("info")]
+    public IActionResult About() => View();
+}
+'''
+    assert _routes(_scan_aspnet(src, "HomeController.cs")) == [
+        ("ANY", "/error", "Error"),
+        ("ANY", "/api/Home/about", "About"),
+        ("ANY", "/api/Home/info", "About"),
+    ]
+
+
+def test_every_class_level_route_is_used():
+    src = '''[ApiController]
+[Route("api/[controller]")]
+[Route("api/v{version:apiVersion}/[controller]")]
+public class UsersController : ControllerBase
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+}
+'''
+    assert _routes(_scan_aspnet(src, "UsersController.cs")) == [
+        ("GET", "/api/Users/{id}", "Get"),
+        ("GET", "/api/v{version:apiVersion}/Users/{id}", "Get"),
+    ]
+
+
+def test_action_token_drops_the_async_suffix():
+    src = '''[Route("api/[controller]/[action]")]
+public class UsersController : ControllerBase
+{
+    [HttpGet]
+    public async Task<IActionResult> ListAsync() => Ok();
+}
+'''
+    assert _routes(_scan_aspnet(src, "UsersController.cs")) == [("GET", "/api/Users/List", "ListAsync")]
