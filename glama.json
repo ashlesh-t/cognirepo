@@ -612,7 +612,7 @@
     },
     {
       "name": "retrieve_memory",
-      "description": "Top-k memories most similar to the query. include_org also queries sibling repos.",
+      "description": "Top-k memories most similar to the query. include_org also queries sibling repos. include_archived adds keyword hits from `prune --archive`.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -629,6 +629,10 @@
           "repo_path": {
             "default": null,
             "type": "string"
+          },
+          "include_archived": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [

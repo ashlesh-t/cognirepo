@@ -47,6 +47,7 @@ def retrieve_memory(
     top_k: int = 5,
     structured: bool = False,
     min_score: float | None = None,
+    include_archived: bool = False,
 ) -> list | dict:
     """
     Search for memories using hybrid retrieval.
@@ -66,6 +67,11 @@ def retrieve_memory(
     min_score: filter results below this threshold (default 0.35).
                Pass 0.0 to disable. Configurable via COGNIREPO_MIN_RETRIEVAL_SCORE.
 
+    include_archived: also return memories that `prune --archive` moved to
+               archive/ (default False). They have no vectors, so up to top_k of them
+               are matched by keyword overlap and appended after the live results,
+               each tagged {"archived": True}. Ignored when structured=True.
+
     Degrades gracefully: if the graph/index are empty (cold start),
     returns pure vector results with graph_score=0, behaviour_score=0.
     """
@@ -81,6 +87,9 @@ def retrieve_memory(
 
         if structured:
             return _structure_results(results)
+        if include_archived:
+            from data.memory.memory_archive import search_archived_memories  # pylint: disable=import-outside-toplevel
+            results = results + search_archived_memories(query, top_k)
         return results
     except Exception:
         MEMORY_OPS_TOTAL.labels(op="retrieve", result="error").inc()

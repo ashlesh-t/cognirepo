@@ -912,9 +912,11 @@ def supersede_learning(
 
 
 @mcp.tool()
-def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None) -> list:
+def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_path: str | None = None,
+                    include_archived: bool = False) -> list:
     """
     Top-k memories most similar to the query. include_org also queries sibling repos.
+    include_archived adds keyword hits from `prune --archive`.
     """
     with _repo_ctx(repo_path):
         results = _traced("retrieve_memory", _retrieve_memory, query, top_k)
@@ -926,6 +928,10 @@ def retrieve_memory(query: str, top_k: int = 5, include_org: bool = False, repo_
             results.extend(org_results)
             results.sort(key=lambda x: x.get("final_score", x.get("score", 0.0)), reverse=True)
             results = results[:top_k]
+
+        if include_archived:
+            from data.memory.memory_archive import search_archived_memories  # pylint: disable=import-outside-toplevel
+            results = results + search_archived_memories(query, top_k)
 
         if not results:
             try:
@@ -1654,13 +1660,21 @@ def who_calls(function_name: str, repo_path: str | None = None) -> dict:
         stub = g.node_attrs(callee_node) if _real_callee is None else {}
         ambiguous = stub.get("ambiguous", False)
         candidate_files = stub.get("candidates", [])
-        if result and _real_callee is None and not ambiguous:
+        if has_stub and not ambiguous:
             # Incremental indexing can create a call stub without resolving its name.
             if idx is None:
                 idx = _get_indexer()
             definitions = idx.index_data.get("reverse_index", {}).get(function_name, [])
             candidate_files = [file for file, _ in definitions if file not in _gone]
             ambiguous = len(candidate_files) > 1
+            # A new call or inheritance edge can recreate the stub while older
+            # calls still point at the unique definition in an unchanged file.
+            if len(candidate_files) == 1:
+                real_node = f"{candidate_files[0]}::{function_name}"
+                if g.node_exists(real_node):
+                    seen = {c["caller"] for c in result}
+                    result.extend(c for c in _collect_callers(real_node, "graph")
+                                  if c["caller"] not in seen)
         if ambiguous:
             # Stub edges match the name only. Edges to a concrete definition can stay confirmed.
             stub_callers, result = result, []
