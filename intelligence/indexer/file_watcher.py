@@ -534,7 +534,7 @@ class RepoFileHandler(FileSystemEventHandler):
         # ast_metadata.json record lingers as dead until compact_faiss() reclaims
         # it (see _maybe_compact_faiss()).
         if not getattr(self.indexer, "_skip_graph", False):
-            self.graph.remove_file_nodes(rel_path)
+            self.graph.remove_file_nodes(rel_path, keep_importers=True)
         file_record = self.indexer.index_file(rel_path, abs_path)
         new_names = {s["name"] for s in (file_record or {}).get("symbols", [])}
         self.behaviour.record_file_edit(rel_path, self.session_id)

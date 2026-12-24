@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 def _make_indexer(files: dict) -> MagicMock:
     """Build a mock ASTIndexer with given files dict."""
@@ -133,7 +135,6 @@ class TestDependencyGraph:
         result = self._run(indexer, "a.py", depth=2)
         assert result["depth"] == 2
 
-
     def test_python_uses_import_edges_not_call_names(self):
         files = {
             "src/pkg/__main__.py": {"symbols": []},
@@ -166,30 +167,107 @@ class TestDependencyGraph:
         assert reverse["imported_by"] == ["src/pkg/__main__.py"]
 
 
-def test_indexed_python_imports_end_to_end(tmp_path, monkeypatch):
+_PROJECT = {
+    "cli.py": "def main(): pass\n",
+    "src/pkg/__init__.py": "class App: pass\n",
+    "src/pkg/__main__.py": "from .cli import main\n",
+    "src/pkg/cli.py": "from . import App\ndef main(): pass\n",
+    "src/pkg/sub/__init__.py": "",
+    "src/pkg/sub/tool.py": "from ..cli import main as run_main\n",
+    "src/pkg/loader.py": "from .sub import tool\n",
+    "examples/decoy.py": "def run(): main()\n",
+    "tests/test_cli.py": "from pkg.cli import main\n",
+}
+
+
+@pytest.fixture(params=["networkx", "sqlite"])
+def project(request, tmp_path, monkeypatch):
+    """A src-layout project indexed on each graph backend."""
+    from data.graph.backend import ENV_VAR
     from data.graph.knowledge_graph import KnowledgeGraph
     from intelligence.indexer.ast_indexer import ASTIndexer
-    from interface.tools.dependency_graph import dependency_graph
 
     monkeypatch.setenv("COGNIREPO_DIR", str(tmp_path / "store"))
+    monkeypatch.setenv(ENV_VAR, request.param)
     root = tmp_path / "project"
-    files = {
-        "cli.py": "def main(): pass\n",
-        "src/pkg/__init__.py": "",
-        "src/pkg/__main__.py": "from .cli import main\n",
-        "src/pkg/cli.py": "def main(): pass\n",
-        "examples/decoy.py": "def run(): main()\n",
-    }
-    for name, source in files.items():
+    for name, source in _PROJECT.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
     indexer = ASTIndexer(graph=KnowledgeGraph())
     indexer.index_repo(str(root), embed=False, skip_graph=False)
+    return root, indexer
+
+
+def _imports(indexer, module: str) -> list[str]:
+    from interface.tools.dependency_graph import dependency_graph
     with patch("interface.tools.dependency_graph._load_indexer", return_value=indexer):
-        assert dependency_graph("src/pkg/__main__.py", "imports", 1)["imports"] == [
-            "src/pkg/cli.py",
-        ]
-        assert dependency_graph("src/pkg/cli.py", "imported_by", 1)["imported_by"] == [
-            "src/pkg/__main__.py",
-        ]
+        return dependency_graph(module, "imports", 1)["imports"]
+
+
+def _imported_by(indexer, module: str) -> list[str]:
+    from interface.tools.dependency_graph import dependency_graph
+    with patch("interface.tools.dependency_graph._load_indexer", return_value=indexer):
+        return dependency_graph(module, "imported_by", 1)["imported_by"]
+
+
+def test_indexed_python_imports_match_the_import_statements(project):
+    _, indexer = project
+    assert _imports(indexer, "src/pkg/__main__.py") == ["src/pkg/cli.py"]
+    assert _imports(indexer, "src/pkg/cli.py") == ["src/pkg/__init__.py"]
+    assert _imports(indexer, "src/pkg/sub/tool.py") == ["src/pkg/cli.py"]
+    assert _imports(indexer, "src/pkg/loader.py") == ["src/pkg/sub/__init__.py", "src/pkg/sub/tool.py"]
+    assert _imports(indexer, "examples/decoy.py") == []
+    # tests/ imports the package by its installed name, without the src/ prefix.
+    assert _imported_by(indexer, "src/pkg/cli.py") == [
+        "src/pkg/__main__.py", "src/pkg/sub/tool.py", "tests/test_cli.py",
+    ]
+    assert _imported_by(indexer, "cli.py") == []
+
+
+@pytest.mark.parametrize("via_watcher", [False, True])
+def test_reindexing_an_edited_file_keeps_its_importers(project, via_watcher):
+    root, indexer = project
+    before = _imported_by(indexer, "src/pkg/cli.py")
+    path = root / "src/pkg/cli.py"
+    path.write_text("def main(): return 1\n", encoding="utf-8")
+    if via_watcher:
+        from intelligence.indexer.file_watcher import RepoFileHandler
+        handler = RepoFileHandler(
+            repo_root=str(root), indexer=indexer, graph=indexer.graph,
+            behaviour=MagicMock(), session_id="test", debounce_ms=0,
+        )
+        handler._reindex_mutate(str(path))
+    else:
+        indexer.index_file("src/pkg/cli.py", str(path))
+    assert _imported_by(indexer, "src/pkg/cli.py") == before
+    assert _imports(indexer, "src/pkg/cli.py") == []  # its own import was deleted
+
+
+def test_deleting_a_file_removes_it_from_the_import_graph(project):
+    _, indexer = project
+    indexer.remove_file("src/pkg/cli.py")
+    assert not indexer.graph.node_exists("src/pkg/cli.py")
+    assert _imports(indexer, "src/pkg/__main__.py") == []
+
+
+def test_full_reindex_replaces_old_edges_in_a_saved_graph(project):
+    from data.graph.knowledge_graph import EdgeType
+    from intelligence.indexer.ast_indexer import ASTIndexer
+
+    root, indexer = project
+    graph = indexer.graph
+    # What an older version stored for `from .cli import main`, and an edit-time CO_OCCURS edge.
+    graph.add_edge("src/pkg/__main__.py", "cli.py", EdgeType.IMPORTS)
+    graph.remove_edge("src/pkg/loader.py", "src/pkg/sub/tool.py")
+    graph.add_edge("src/pkg/loader.py", "src/pkg/sub/tool.py", EdgeType.CO_OCCURS)
+    graph.add_edge("src/pkg/loader.py", "cli.py", EdgeType.CO_OCCURS)
+    (root / "tests/test_cli.py").write_text("", encoding="utf-8")
+
+    rebuilt = ASTIndexer(graph=graph)  # `index-repo` starts a new indexer on the saved graph
+    rebuilt.index_repo(str(root), embed=False, skip_graph=False)
+
+    assert _imports(rebuilt, "src/pkg/__main__.py") == ["src/pkg/cli.py"]
+    assert _imports(rebuilt, "src/pkg/loader.py") == ["src/pkg/sub/__init__.py", "src/pkg/sub/tool.py"]
+    assert _imports(rebuilt, "tests/test_cli.py") == []
+    assert graph.edge_data("src/pkg/loader.py", "cli.py")["rel"] == EdgeType.CO_OCCURS

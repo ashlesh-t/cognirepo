@@ -85,5 +85,21 @@ def test_relative_imports_resolve_from_the_importing_package(tmp_path: Path) -> 
     assert resolve(".cli", "main.py", str(tmp_path)) is None
     assert resolve(".missing", "src/pkg/__main__.py", str(tmp_path)) is None
     assert resolve(".cli", "src/pkg/__main__.py", str(tmp_path), tracked_files={"cli.py"}) is None
-    # Non-relative resolution retains the existing repository-root behavior.
-    assert resolve("cli", "src/pkg/__main__.py", str(tmp_path)) == "cli.py"
+    # Dots alone name the package itself.
+    assert resolve(".", "src/pkg/sub/entry.py", str(tmp_path)) == "src/pkg/sub/__init__.py"
+    assert resolve(".", "src/pkg/__main__.py", str(tmp_path)) is None  # no src/pkg/__init__.py
+
+
+def test_absolute_imports_fall_back_to_the_src_layout(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "src/cli.py", "src/pkg/cli.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert resolve("cli", "tests/test_cli.py", str(tmp_path)) == "cli.py"  # the root comes first
+    assert resolve("pkg.cli", "tests/test_cli.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve("json", "tests/test_cli.py", str(tmp_path)) is None
+    (tmp_path / "src/__init__.py").touch()  # now src is itself a package
+    assert resolve("pkg.cli", "tests/test_cli.py", str(tmp_path)) is None
+    assert resolve("src.pkg.cli", "tests/test_cli.py", str(tmp_path)) == "src/pkg/cli.py"

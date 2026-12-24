@@ -1406,26 +1406,25 @@ def _resolve_import_to_file(
     ``vendor/``, ``_vendor/``, ``third_party/``).
     """
     module_clean = module.lstrip(".")
-    if not module_clean:
+    level = len(module) - len(module_clean)
+    if not module:
         return None
 
     active_skip = _effective_skip_dirs(git_tracked=True) if skip_dirs is None else skip_dirs
-    parts = module_clean.split(".")
-    level = len(module) - len(module_clean)
+    parts = module_clean.split(".") if module_clean else []
+    # In the usual src layout, src is the import root, not a package.
+    src_is_root = not os.path.isfile(os.path.join(repo_root, "src", "__init__.py"))
     if level:
         package = current_file.replace("\\", "/").split("/")[:-1]
-        # In the usual src layout, src is the import root, not a package.
-        source_root_depth = int(
-            bool(package) and package[0] == "src"
-            and not os.path.isfile(os.path.join(repo_root, "src", "__init__.py"))
-        )
+        source_root_depth = int(package[:1] == ["src"] and src_is_root)
         if level > len(package) - source_root_depth:
             return None
         parts = package[:len(package) - level + 1] + parts
-    candidates = [
-        "/".join(parts) + ".py",
-        "/".join([*parts, "__init__.py"]),
-    ]
+    candidates = ["/".join([*parts, "__init__.py"])]
+    if module_clean:  # only dots name the package itself, which is always a directory
+        candidates.insert(0, "/".join(parts) + ".py")
+    if not level and src_is_root:
+        candidates += [f"src/{candidate}" for candidate in candidates]
     for candidate in candidates:
         norm_candidate = candidate.replace("\\", "/")
         if not _filter_skip_dirs({norm_candidate}, active_skip):
@@ -2538,6 +2537,21 @@ class ASTIndexer:
         """Number of files recorded in the (loaded) AST index — 0 if none."""
         return len(self.index_data.get("files", {}))
 
+    def _set_import_edges(self, file_node: str, targets: set[str]) -> None:
+        """Make *targets* the only files that *file_node* has IMPORTS edges to.
+
+        A full index reuses the saved graph, so an import that was deleted, or resolved to
+        another file by an older version, would otherwise stay. Two files share one edge and
+        ``add_edge`` keeps an existing ``rel``, so a CO_OCCURS edge is replaced, not updated.
+        """
+        for other in self.graph.successors(file_node):
+            is_import = (self.graph.edge_data(file_node, other) or {}).get("rel") == EdgeType.IMPORTS
+            if is_import != (other in targets):
+                self.graph.remove_edge(file_node, other)
+        for target in sorted(targets):
+            self.graph.add_node(target, NodeType.FILE)
+            self.graph.add_edge(file_node, target, EdgeType.IMPORTS)
+
     def index_file(self, rel_path: str, abs_path: str | None = None, weight: float = 1.0) -> dict:
         """
         Index one file. Skips if sha256 matches existing entry or file > max_file_bytes.
@@ -2583,7 +2597,7 @@ class ASTIndexer:
         # remove stale graph nodes so deleted/renamed symbols don't linger. Not when the graph
         # is disabled (--no-graph): nothing should be written to it, not even removals.
         if existing and not getattr(self, "_skip_graph", False):
-            self.graph.remove_file_nodes(rel_path)
+            self.graph.remove_file_nodes(rel_path, keep_importers=True)
 
         # remove old FAISS entries for this file
         old_ids = [
@@ -2767,14 +2781,19 @@ class ASTIndexer:
                     _imports = _extract_imports_py(_tree_for_imports)
                     _repo_root = self.index_data.get("repo_root") or os.getcwd()
                     file_node = make_node_id("FILE", rel_path)
+                    targets: set[str] = set()
                     for imp in _imports:
                         _target = _resolve_import_to_file(
                             imp["module"], rel_path, _repo_root
                         )
-                        targets = [_target] if _target else []
+                        if not _target and imp["relative"] and "names" not in imp:
+                            # `from . import name`: not a submodule, so the package defines it.
+                            _dots = len(imp["module"]) - len(imp["module"].lstrip("."))
+                            _target = _resolve_import_to_file("." * _dots, rel_path, _repo_root)
+                        if _target:
+                            targets.add(_target)
                         # A from-import can name submodules as well as package attributes.
-                        # Never guess a relative package from the repository root.
-                        if not imp["relative"] and imp.get("names") and (
+                        if imp.get("names") and (
                             not _target or os.path.basename(_target) == "__init__.py"
                         ):
                             for name in imp["names"]:
@@ -2783,12 +2802,10 @@ class ASTIndexer:
                                     f"{imp['module']}.{name}", rel_path, _repo_root,
                                     require_exact_case=True,
                                 )
-                                if child and child != rel_path:
-                                    targets.append(child)
-                        for target in targets:
-                            target_node = make_node_id("FILE", target)
-                            self.graph.add_node(target_node, NodeType.FILE)
-                            self.graph.add_edge(file_node, target_node, EdgeType.IMPORTS)
+                                if child:
+                                    targets.add(child)
+                    targets.discard(rel_path)
+                    self._set_import_edges(file_node, {make_node_id("FILE", t) for t in targets})
                 except (SyntaxError, OSError):
                     pass  # best-effort
             elif ext == ".go":
