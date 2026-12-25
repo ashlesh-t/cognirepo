@@ -955,7 +955,7 @@ class KnowledgeGraph:
             n for n, d in self.G.nodes(data=True) if d.get("file") == file_path
         ]
 
-    def remove_file_nodes(self, file_path: str) -> list[str]:
+    def remove_file_nodes(self, file_path: str, keep_importers: bool = False) -> list[str]:
         """Remove all nodes (and their incident edges) associated with file_path.
 
         Removes:
@@ -969,6 +969,9 @@ class KnowledgeGraph:
         `ASTIndexer._resolve_call_stubs()` pass reconciles the stub: merges it
         back into a real node if one still exists elsewhere, or leaves it
         correctly tagged `unresolved=True` if the symbol is genuinely gone.
+
+        Pass ``keep_importers=True`` when the file is about to be re-indexed: IMPORTS edges
+        from other files belong to those files, which are not re-read, so they are put back.
 
         Returns the list of removed node IDs.
         """
@@ -993,8 +996,16 @@ class KnowledgeGraph:
                 removed.append(nid)
         # FILE node's node_id == rel_path (see make_node_id("FILE", name) → name)
         if self.node_exists(file_path):
+            importers = [
+                src for src in self.predecessors(file_path)
+                if (self.edge_data(src, file_path) or {}).get("rel") == EdgeType.IMPORTS
+            ] if keep_importers else []
             self.remove_node(file_path)
             removed.append(file_path)
+            if importers:
+                self.add_node(file_path, NodeType.FILE)
+            for src in importers:
+                self.add_edge(src, file_path, EdgeType.IMPORTS)
         for stub in maybe_orphaned:
             if self.node_exists(stub) and self.degree(stub) == 0:
                 self.remove_node(stub)

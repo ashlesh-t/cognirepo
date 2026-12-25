@@ -2973,6 +2973,7 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
         except Exception as exc:  # pylint: disable=broad-except
             log.debug("index-repo %s: compact_faiss skipped: %s", mode, exc)
     # Same post-batch bookkeeping as the watcher's flush (file_watcher.py).
+    indexer.link_importers_of_new_files()
     indexer._build_reverse_index()  # pylint: disable=protected-access
     if touched and not graph_off:
         indexer._resolve_call_stubs(names=touched)  # pylint: disable=protected-access

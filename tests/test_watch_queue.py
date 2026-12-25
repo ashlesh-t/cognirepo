@@ -143,6 +143,7 @@ class FakeIndexer:
         self._lock = threading.Lock()
         self._build_reverse_index = MagicMock()
         self._resolve_call_stubs = MagicMock()
+        self.link_importers_of_new_files = MagicMock()
         self.finish_tombstones = MagicMock()
         self.purge_tombstones = MagicMock(return_value=set())
 

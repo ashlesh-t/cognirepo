@@ -69,3 +69,53 @@ def test_index_file_skips_vendor_and_third_party_paths() -> None:
     indexer = ASTIndexer.__new__(ASTIndexer)
     for rel in ("vendor/lib.py", "_vendor/mod.py", "third_party/pkg.py"):
         assert indexer.index_file(rel) == {}
+
+
+def test_relative_imports_resolve_from_the_importing_package(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "src/cli.py", "src/pkg/cli.py", "src/pkg/sub/__init__.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert resolve(".cli", "src/pkg/__main__.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve("..cli", "src/pkg/sub/entry.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve(".sub", "src/pkg/__main__.py", str(tmp_path)) == "src/pkg/sub/__init__.py"
+    assert resolve("..cli", "src/pkg/__main__.py", str(tmp_path)) is None
+    assert resolve(".cli", "main.py", str(tmp_path)) is None
+    assert resolve(".missing", "src/pkg/__main__.py", str(tmp_path)) is None
+    assert resolve(".cli", "src/pkg/__main__.py", str(tmp_path), tracked_files={"cli.py"}) is None
+    # Dots alone name the package itself.
+    assert resolve(".", "src/pkg/sub/entry.py", str(tmp_path)) == "src/pkg/sub/__init__.py"
+    assert resolve(".", "src/pkg/__main__.py", str(tmp_path)) is None  # no src/pkg/__init__.py
+
+
+def test_absolute_imports_fall_back_to_the_src_layout(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "src/cli.py", "src/pkg/cli.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert resolve("cli", "tests/test_cli.py", str(tmp_path)) == "cli.py"  # the root comes first
+    assert resolve("pkg.cli", "tests/test_cli.py", str(tmp_path)) == "src/pkg/cli.py"
+    assert resolve("json", "tests/test_cli.py", str(tmp_path)) is None
+    (tmp_path / "src/__init__.py").touch()  # now src is itself a package
+    assert resolve("pkg.cli", "tests/test_cli.py", str(tmp_path)) is None
+    assert resolve("src.pkg.cli", "tests/test_cli.py", str(tmp_path)) == "src/pkg/cli.py"
+
+
+def test_relative_imports_at_a_root_that_is_itself_a_package(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "sub/tool.py", "src/cli.py", "src/pkg/mod.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert resolve(".cli", "main.py", str(tmp_path)) is None
+
+    (tmp_path / "__init__.py").touch()
+    assert resolve(".cli", "main.py", str(tmp_path)) == "cli.py"
+    assert resolve(".", "main.py", str(tmp_path)) == "__init__.py"
+    assert resolve("..cli", "sub/tool.py", str(tmp_path)) == "cli.py"
+    assert resolve("..cli", "main.py", str(tmp_path)) is None  # above the root
+    assert resolve("..cli", "src/pkg/mod.py", str(tmp_path)) is None  # src is still an import root
