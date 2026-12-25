@@ -434,6 +434,7 @@ class RepoFileHandler(FileSystemEventHandler):
         except Exception as exc:  # pylint: disable=broad-except
             print(f"[watcher] tombstone purge failed: {exc}", file=sys.stderr)
 
+        self.indexer.link_importers_of_new_files()
         self.indexer._build_reverse_index()  # pylint: disable=protected-access
         # Scoped stub resolution: reconcile only the symbols this batch touched
         # (added or removed) instead of a full-graph sweep — keeps orphaned
@@ -618,10 +619,8 @@ class RepoFileHandler(FileSystemEventHandler):
         """
         rel_path = os.path.relpath(abs_path, self.repo_root)
         self._sync_graph_mode()
-        old_names = {
-            s["name"] for s in
-            self.indexer.index_data.get("files", {}).get(rel_path, {}).get("symbols", [])
-        }
+        existing = self.indexer.index_data.get("files", {}).get(rel_path)
+        old_names = {s["name"] for s in (existing or {}).get("symbols", [])}
         # remove_file_nodes (not remove_node_edges) so symbols deleted from the file
         # don't leave orphaned nodes behind — index_file() below re-adds the FILE
         # node and any surviving symbols. index_file() itself already removes this
@@ -629,7 +628,9 @@ class RepoFileHandler(FileSystemEventHandler):
         # so a renamed-away symbol's vector is not left live/searchable — only the
         # ast_metadata.json record lingers as dead until compact_faiss() reclaims
         # it (see _maybe_compact_faiss()).
-        if not getattr(self.indexer, "_skip_graph", False):
+        # An indexed file is left to index_file(), which removes its nodes only after the sha256
+        # check: it returns early for an unchanged file and would not add them back.
+        if not existing and not getattr(self.indexer, "_skip_graph", False):
             self.graph.remove_file_nodes(rel_path, keep_importers=True)
         file_record = self.indexer.index_file(rel_path, abs_path)
         new_names = {s["name"] for s in (file_record or {}).get("symbols", [])}
@@ -706,6 +707,7 @@ class RepoFileHandler(FileSystemEventHandler):
             _, names = self._reindex_mutate(abs_path)
 
             rel_path = os.path.relpath(abs_path, self.repo_root)
+            self.indexer.link_importers_of_new_files()
             self.indexer._build_reverse_index()  # pylint: disable=protected-access
             if names:
                 self.indexer._resolve_call_stubs(names=names)  # pylint: disable=protected-access

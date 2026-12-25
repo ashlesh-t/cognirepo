@@ -103,3 +103,19 @@ def test_absolute_imports_fall_back_to_the_src_layout(tmp_path: Path) -> None:
     (tmp_path / "src/__init__.py").touch()  # now src is itself a package
     assert resolve("pkg.cli", "tests/test_cli.py", str(tmp_path)) is None
     assert resolve("src.pkg.cli", "tests/test_cli.py", str(tmp_path)) == "src/pkg/cli.py"
+
+
+def test_relative_imports_at_a_root_that_is_itself_a_package(tmp_path: Path) -> None:
+    resolve = _import_resolve_fn()
+    for name in ("cli.py", "sub/tool.py", "src/cli.py", "src/pkg/mod.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert resolve(".cli", "main.py", str(tmp_path)) is None
+
+    (tmp_path / "__init__.py").touch()
+    assert resolve(".cli", "main.py", str(tmp_path)) == "cli.py"
+    assert resolve(".", "main.py", str(tmp_path)) == "__init__.py"
+    assert resolve("..cli", "sub/tool.py", str(tmp_path)) == "cli.py"
+    assert resolve("..cli", "main.py", str(tmp_path)) is None  # above the root
+    assert resolve("..cli", "src/pkg/mod.py", str(tmp_path)) is None  # src is still an import root

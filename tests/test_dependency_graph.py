@@ -30,6 +30,7 @@ def _make_indexer(files: dict) -> MagicMock:
 
     kg = MagicMock(spec=KnowledgeGraph)
     kg.G = MagicMock()
+    kg.incremental_base_status.return_value = (True, "")
     with patch("intelligence.indexer.ast_indexer.get_model", return_value=MagicMock()):
         indexer = ASTIndexer(graph=kg)
     indexer.index_data["files"] = files
@@ -225,6 +226,14 @@ def test_indexed_python_imports_match_the_import_statements(project):
     assert _imported_by(indexer, "cli.py") == []
 
 
+def _watcher(root, indexer):
+    from intelligence.indexer.file_watcher import RepoFileHandler
+    return RepoFileHandler(
+        repo_root=str(root), indexer=indexer, graph=indexer.graph,
+        behaviour=MagicMock(), session_id="test", debounce_ms=0,
+    )
+
+
 @pytest.mark.parametrize("via_watcher", [False, True])
 def test_reindexing_an_edited_file_keeps_its_importers(project, via_watcher):
     root, indexer = project
@@ -232,12 +241,7 @@ def test_reindexing_an_edited_file_keeps_its_importers(project, via_watcher):
     path = root / "src/pkg/cli.py"
     path.write_text("def main(): return 1\n", encoding="utf-8")
     if via_watcher:
-        from intelligence.indexer.file_watcher import RepoFileHandler
-        handler = RepoFileHandler(
-            repo_root=str(root), indexer=indexer, graph=indexer.graph,
-            behaviour=MagicMock(), session_id="test", debounce_ms=0,
-        )
-        handler._reindex_mutate(str(path))
+        _watcher(root, indexer)._reindex_mutate(str(path))
     else:
         indexer.index_file("src/pkg/cli.py", str(path))
     assert _imported_by(indexer, "src/pkg/cli.py") == before
@@ -271,3 +275,99 @@ def test_full_reindex_replaces_old_edges_in_a_saved_graph(project):
     assert _imports(rebuilt, "src/pkg/loader.py") == ["src/pkg/sub/__init__.py", "src/pkg/sub/tool.py"]
     assert _imports(rebuilt, "tests/test_cli.py") == []
     assert graph.edge_data("src/pkg/loader.py", "cli.py")["rel"] == EdgeType.CO_OCCURS
+
+
+def test_watcher_keeps_the_imports_of_an_unchanged_file(project):
+    """A touch or a save with no edits: index_file() skips the file, so nothing would add them back."""
+    root, indexer = project
+    imports = _imports(indexer, "src/pkg/cli.py")
+    imported_by = _imported_by(indexer, "src/pkg/cli.py")
+    assert imports and imported_by
+    _watcher(root, indexer)._process_batch({str(root / "src/pkg/cli.py"): "reindex"})
+    assert _imports(indexer, "src/pkg/cli.py") == imports
+    assert _imported_by(indexer, "src/pkg/cli.py") == imported_by
+
+
+@pytest.mark.parametrize("via", ["watcher batch", "watcher event", "--files"])
+def test_a_file_created_after_its_importer_gets_its_importers(project, monkeypatch, via):
+    from data.graph.knowledge_graph import KnowledgeGraph
+    from intelligence.indexer.ast_indexer import ASTIndexer
+    from interface.cli.main import _incremental_index
+
+    root, indexer = project
+    monkeypatch.chdir(root)
+    indexer.graph.save()
+
+    def add(name, source):
+        nonlocal indexer
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        if via == "--files":
+            assert _incremental_index([name], "--files", embed=False) == (1, [])
+            indexer = ASTIndexer(graph=KnowledgeGraph())
+            indexer.load()
+        elif via == "watcher batch":
+            _watcher(root, indexer)._process_batch({str(path): "reindex"})
+        else:
+            _watcher(root, indexer)._reindex(str(path))
+
+    add("src/pkg/user.py", "from pkg import (\n    App,\n    late,\n)\n")
+    add("src/pkg/other.py", "'''A docstring that wraps after\nimport\nlate\n'''\n")
+    assert _imports(indexer, "src/pkg/user.py") == ["src/pkg/__init__.py"]
+    add("src/pkg/late.py", "def run(): pass\n")
+    assert _imported_by(indexer, "src/pkg/late.py") == ["src/pkg/user.py"]
+
+    # A new package is also named by the dots of the files inside it.
+    add("src/ns/mod.py", "from . import Name\n")
+    add("src/ns/__init__.py", "Name = 1\n")
+    assert _imported_by(indexer, "src/ns/__init__.py") == ["src/ns/mod.py"]
+
+
+def test_a_restored_file_gets_its_importers_back(project):
+    root, indexer = project
+    before = _imported_by(indexer, "src/pkg/cli.py")
+    path = root / "src/pkg/cli.py"
+    source = path.read_text(encoding="utf-8")
+    handler = _watcher(root, indexer)
+    path.unlink()
+    handler._process_batch({str(path): "remove"})
+    assert _imports(indexer, "src/pkg/__main__.py") == []
+    path.write_text(source, encoding="utf-8")
+    handler._process_batch({str(path): "reindex"})
+    assert _imported_by(indexer, "src/pkg/cli.py") == before
+
+
+def test_python_without_a_graph_is_an_error_not_an_empty_answer(project):
+    from pathlib import Path
+
+    from core.config.graph_mode import set_graph_disabled
+    from core.config.paths import get_cognirepo_dir
+    from interface.tools.dependency_graph import dependency_graph
+
+    _, indexer = project
+    indexer.save()
+    indexer.graph.save()
+    assert dependency_graph("src/pkg/cli.py")["imports"] == ["src/pkg/__init__.py"]
+
+    # `--no-graph` leaves an older graph on disk, and its edges are no longer updated.
+    set_graph_disabled(True)
+    result = dependency_graph("src/pkg/cli.py")
+    assert "--no-graph" in result["error"]
+    assert "cognirepo index-repo ." in result["hint"]
+    assert "imports" not in result and "imported_by" not in result
+
+    set_graph_disabled(False)
+    for path in (Path(get_cognirepo_dir()) / "graph").iterdir():
+        path.unlink()
+    result = dependency_graph("src/pkg/cli.py")
+    assert "no graph on disk" in result["error"]
+    assert "cognirepo index-repo ." in result["hint"]
+
+
+def test_a_locked_graph_reports_its_own_reason():
+    indexer = _make_indexer({"a.py": {"symbols": []}, "b.js": {"symbols": []}})
+    indexer.graph.incremental_base_status.return_value = (False, "graph.pkl is encrypted and cannot be decrypted")
+    result = TestDependencyGraph()._run(indexer, "a.py")
+    assert "cannot be decrypted" in result["error"]
+    assert TestDependencyGraph()._run(indexer, "b.js")["imports"] == []  # call names need no graph

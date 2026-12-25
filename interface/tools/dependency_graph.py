@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 
+from core.config.graph_mode import graph_disabled
 from data.graph.knowledge_graph import EdgeType, KnowledgeGraph
 from intelligence.indexer.ast_indexer import ASTIndexer
 
@@ -25,6 +26,24 @@ def _load_indexer() -> ASTIndexer:
     indexer = ASTIndexer(graph=graph)
     indexer.load()
     return indexer
+
+
+def _missing_import_graph(indexer: ASTIndexer) -> dict | None:
+    """Why the graph cannot say what Python files import, or None when it can.
+
+    An empty list would read as "nothing imports this file".
+    """
+    if graph_disabled():
+        reason = "this repository was indexed with --no-graph"
+    else:
+        usable, reason = indexer.graph.incremental_base_status(len(indexer.index_data.get("files", {})))
+        if usable:
+            return None
+    return {
+        "error": f"Python imports are read from the graph, which cannot be used: {reason}",
+        "hint": "Run `cognirepo index-repo .` without --no-graph, then ask again. If the graph is "
+                "encrypted, make its key available first.",
+    }
 
 
 def _python_import_neighbors(module: str, indexer: ASTIndexer, *, incoming: bool) -> list[str]:
@@ -142,6 +161,7 @@ def dependency_graph(
         "transitive_imports": [...],
         "depth": int
     }
+    or {"error": str} (with "hint" when the graph that holds Python imports is missing).
     """
     if direction not in ("imports", "imported_by", "both"):
         return {"error": f"direction must be 'imports', 'imported_by', or 'both', got: {direction!r}"}
@@ -171,6 +191,11 @@ def dependency_graph(
             return {"error": f"module not found in graph: {module!r}"}
         else:
             return {"error": f"ambiguous module name {module!r}; matches: {matches}"}
+
+    if module.endswith(".py"):
+        problem = _missing_import_graph(indexer)
+        if problem:
+            return {"module": module, **problem}
 
     result: dict = {"module": module, "depth": depth}
 

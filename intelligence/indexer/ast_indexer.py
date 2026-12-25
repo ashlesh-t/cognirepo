@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import time
@@ -1399,6 +1400,12 @@ def _extract_symbols_ts(tree, source: bytes, ext: str) -> list[dict]:
 
 # ── import extraction (Python) ────────────────────────────────────────────────
 
+# A cheap pre-filter, not a parser: one import statement, with its parenthesised or continued lines.
+_PY_IMPORT_STATEMENT = re.compile(
+    r"^[ \t]*(?:from|import)\b(?:\\\r?\n|[^\n(])*(?:\([^)]*\))?", re.MULTILINE
+)
+
+
 def _extract_imports_py(tree: ast.AST) -> list[dict]:
     """Extract top-level import statements from a Python AST.
 
@@ -1476,8 +1483,12 @@ def _resolve_import_to_file(
     src_is_root = not os.path.isfile(os.path.join(repo_root, "src", "__init__.py"))
     if level:
         package = current_file.replace("\\", "/").split("/")[:-1]
-        source_root_depth = int(package[:1] == ["src"] and src_is_root)
-        if level > len(package) - source_root_depth:
+        max_level = len(package)
+        if src_is_root and package[:1] == ["src"]:
+            max_level -= 1
+        elif os.path.isfile(os.path.join(repo_root, "__init__.py")):
+            max_level += 1  # the indexed root is itself a package
+        if level > max_level:
             return None
         parts = package[:len(package) - level + 1] + parts
     candidates = ["/".join([*parts, "__init__.py"])]
@@ -2513,6 +2524,7 @@ class ASTIndexer:
         if _effective_embed:
             self._batch_embed_pending()
         self._batch_mode = False  # pylint: disable=attribute-defined-outside-init
+        self.__dict__.pop("_new_python_files", None)  # every importer was just read
 
         self._build_reverse_index()
         # Resolve symbol:: stub nodes to real file-qualified nodes where unambiguous.
@@ -2609,8 +2621,73 @@ class ASTIndexer:
             if is_import != (other in targets):
                 self.graph.remove_edge(file_node, other)
         for target in sorted(targets):
-            self.graph.add_node(target, NodeType.FILE)
-            self.graph.add_edge(file_node, target, EdgeType.IMPORTS)
+            if not self.graph.has_edge(file_node, target):
+                self.graph.add_node(target, NodeType.FILE)
+                self.graph.add_edge(file_node, target, EdgeType.IMPORTS)
+
+    def _index_python_imports(self, rel_path: str, abs_path: str) -> None:
+        """Replace the IMPORTS edges of one Python file with what its import statements say."""
+        try:
+            source = Path(abs_path).read_bytes().decode("utf-8", errors="ignore")
+            imports = _extract_imports_py(ast.parse(source, filename=abs_path))
+            repo_root = self.index_data.get("repo_root") or os.getcwd()
+            targets: set[str] = set()
+            for imp in imports:
+                target = _resolve_import_to_file(imp["module"], rel_path, repo_root)
+                if not target and imp["relative"] and "names" not in imp:
+                    # `from . import name`: not a submodule, so the package defines it.
+                    dots = len(imp["module"]) - len(imp["module"].lstrip("."))
+                    target = _resolve_import_to_file("." * dots, rel_path, repo_root)
+                if target:
+                    targets.add(target)
+                # A from-import can name submodules as well as package attributes.
+                if imp.get("names") and (not target or os.path.basename(target) == "__init__.py"):
+                    for name in imp["names"]:
+                        # A re-exported Config is not necessarily the submodule config.py.
+                        child = _resolve_import_to_file(
+                            f"{imp['module']}.{name}", rel_path, repo_root, require_exact_case=True,
+                        )
+                        if child:
+                            targets.add(child)
+            targets.discard(rel_path)
+            self._set_import_edges(
+                make_node_id("FILE", rel_path), {make_node_id("FILE", t) for t in targets}
+            )
+        except (SyntaxError, ValueError, OSError):
+            pass  # best-effort
+
+    def link_importers_of_new_files(self) -> None:
+        """Re-read the imports of unchanged files that may name a Python file added since the last call.
+
+        IMPORTS edges are stored while the importing file is parsed. An importer saved before the
+        file existed, or one whose target was removed and restored, would otherwise miss its edge
+        until a full index. Call once per incremental batch: it reads every indexed Python file,
+        but parses only those with an import statement that names a new file.
+        """
+        new = self.__dict__.pop("_new_python_files", set())
+        if not new or getattr(self, "_skip_graph", False):
+            return
+        names: set[str] = set()
+        for rel_path in new:
+            path = Path(rel_path)
+            names.add(path.parent.name if path.name == "__init__.py" else path.stem)
+        new_package = any(Path(rel_path).name == "__init__.py" for rel_path in new)
+        repo_root = self.index_data.get("repo_root") or os.getcwd()
+        for rel_path in self.index_data["files"]:
+            if not rel_path.endswith(".py") or rel_path in new:
+                continue
+            abs_path = os.path.join(repo_root, rel_path)
+            try:
+                source = Path(abs_path).read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for statement in _PY_IMPORT_STATEMENT.findall(source):
+                # Dots alone (`from . import x`) can also name a new package.
+                if names.intersection(re.findall(r"\w+", statement)) or (
+                    new_package and re.match(r"\s*from\s*\.", statement)
+                ):
+                    self._index_python_imports(rel_path, abs_path)
+                    break
 
     def index_file(self, rel_path: str, abs_path: str | None = None, weight: float = 1.0) -> dict:
         """
@@ -2833,41 +2910,9 @@ class ASTIndexer:
 
             # import edges — current file → imported local file
             if ext == ".py":
-                try:
-                    _src_bytes = Path(abs_path).read_bytes()
-                    _tree_for_imports = ast.parse(
-                        _src_bytes.decode("utf-8", errors="ignore"), filename=abs_path
-                    )
-                    _imports = _extract_imports_py(_tree_for_imports)
-                    _repo_root = self.index_data.get("repo_root") or os.getcwd()
-                    file_node = make_node_id("FILE", rel_path)
-                    targets: set[str] = set()
-                    for imp in _imports:
-                        _target = _resolve_import_to_file(
-                            imp["module"], rel_path, _repo_root
-                        )
-                        if not _target and imp["relative"] and "names" not in imp:
-                            # `from . import name`: not a submodule, so the package defines it.
-                            _dots = len(imp["module"]) - len(imp["module"].lstrip("."))
-                            _target = _resolve_import_to_file("." * _dots, rel_path, _repo_root)
-                        if _target:
-                            targets.add(_target)
-                        # A from-import can name submodules as well as package attributes.
-                        if imp.get("names") and (
-                            not _target or os.path.basename(_target) == "__init__.py"
-                        ):
-                            for name in imp["names"]:
-                                # A re-exported Config is not necessarily the submodule config.py.
-                                child = _resolve_import_to_file(
-                                    f"{imp['module']}.{name}", rel_path, _repo_root,
-                                    require_exact_case=True,
-                                )
-                                if child:
-                                    targets.add(child)
-                    targets.discard(rel_path)
-                    self._set_import_edges(file_node, {make_node_id("FILE", t) for t in targets})
-                except (SyntaxError, OSError):
-                    pass  # best-effort
+                self._index_python_imports(rel_path, abs_path)
+                if not existing:
+                    self.__dict__.setdefault("_new_python_files", set()).add(rel_path)
             elif ext == ".go":
                 try:
                     _go_lang = _get_language(ext)

@@ -388,7 +388,7 @@ Entries are returned as stored (no `score` or `timestamp` field); chained entrie
 
 Return import/dependency graph for a specific module. `direction` is `"imports"`, `"imported_by"` or `"both"`; `depth` is the transitive traversal depth (1 = direct only). `repo_path` (optional, absolute) targets another repository.
 
-For Python, the result follows the import statements of local files (absolute, relative and `src/` layouts), read from the graph; other languages still match call names. It needs an index built with the graph, so a `--no-graph` index returns empty lists for Python. Run `cognirepo index-repo .` once on an index made by an older version.
+For Python, the result follows the import statements of local files (absolute, relative and `src/` layouts), read from the graph; other languages still match call names. It needs an index built with the graph: with `--no-graph`, or when the graph is missing or unreadable, a Python module returns `error` and `hint` instead of empty lists. Run `cognirepo index-repo .` once on an index made by an older version.
 
 **Input:**
 ```json
