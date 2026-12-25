@@ -21,6 +21,11 @@ from data.memory.embeddings import encode_with_timeout
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
 from data.graph.knowledge_graph import KnowledgeGraph
+from intelligence.retrieval.ranking import (
+    downweight_test_score,
+    is_test_path,
+    query_mentions_tests,
+)
 
 # language label → file extensions mapping (for the optional language filter)
 _LANG_EXTENSIONS: dict[str, set[str]] = {
@@ -154,7 +159,11 @@ def semantic_search_code(
                 continue
             seen.add(dedup_key)
 
-            score = max(0.0, 1.0 - float(dist) / 2.0)
+            # Down-weight test files for implementation questions so the
+            # implementing module ranks first (issue #503).
+            score = downweight_test_score(
+                max(0.0, 1.0 - float(dist) / 2.0), file_path, query
+            )
             file_lang = meta.get("language") or Path(file_path).suffix.lstrip(".")
 
             results.append({
@@ -167,10 +176,23 @@ def semantic_search_code(
                 "docstring": meta.get("docstring", ""),
             })
 
-            if len(results) == top_k:
-                break
+            # No early break at top_k: scores are re-weighted above, so the
+            # final order is decided by the sort below over the whole
+            # over-fetched pool, not by raw FAISS order.
 
-        if len(results) >= top_k or fetch_k >= ntotal:
+        if fetch_k >= ntotal:
+            break
+        if query_mentions_tests(query):
+            enough = len(results) >= top_k
+        else:
+            # Counting test files here would stop widening while the pool
+            # is still all tests, so the implementing module further down
+            # the index is never read (issue #503).
+            enough = (
+                sum(1 for r in results if not is_test_path(r["file"]))
+                >= top_k
+            )
+        if enough:
             break
         fetch_k = min(fetch_k * 2, ntotal)
 

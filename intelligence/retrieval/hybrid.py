@@ -42,6 +42,7 @@ from core.vector_db.adapter import is_user_memory
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
+from intelligence.retrieval.ranking import downweight_test_score
 from core.vector_db.local_vector_db import LocalVectorDB
 
 from core.config.paths import get_path
@@ -335,7 +336,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         # 5. score
         all_counts = self.behaviour.get_all_scores_with_recency()
-        scored = self._score_candidates(all_candidates, entities, all_counts)
+        scored = self._score_candidates(all_candidates, entities, all_counts, query)
 
         # 6. sort + truncate
         scored.sort(key=lambda x: x["final_score"], reverse=True)
@@ -374,7 +375,12 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         for c in ast_candidates:
             text_tokens = set(c.get("text", "").lower().split())
             overlap = len(q_tokens & text_tokens) / max(len(q_tokens), 1)
-            results.append({**c, "final_score": overlap, "retrieval_mode": "bm25_fallback"})
+            overlap = downweight_test_score(overlap, self._candidate_path(c), query)
+            results.append({
+                **c,
+                "final_score": overlap,
+                "retrieval_mode": "bm25_fallback",
+            })
         results.sort(key=lambda x: x["final_score"], reverse=True)
         return results[:top_k]
 
@@ -535,11 +541,19 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 merged[c["_id"]] = {**existing, "vector_score": c["vector_score"]}
         return list(merged.values())
 
+    @staticmethod
+    def _candidate_path(candidate: dict) -> str:
+        """File path for AST candidates (``_id`` is ``file::symbol``), else ''."""
+        if candidate.get("source") != "ast":
+            return ""
+        return str(candidate.get("_id", "")).split("::", 1)[0]
+
     def _score_candidates(
         self,
         candidates: list[dict],
         query_entities: list[str],
         all_counts: dict[str, dict],
+        query: str = "",
     ) -> list[dict]:
         # Only real symbol keys (file::name) set the scale: legacy "ast"/"memory" labels from older
         # installs must not weaken the boost for code symbols.
@@ -567,11 +581,15 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     + self.weights["graph"] * g_score
                     + self.weights["behaviour"] * b_score
                 ) * 0.85 + importance * 0.15
-                if b_score > 0.0:
+            if b_score > 0.0:
                     # Hits only ever add to the score an unhit candidate would get, so they
                     # cannot rank below it and no unhit candidate's score changes (#383).
                     cold = v_score * 0.7 + importance * 0.3
                     final = min(1.0, max(final, cold) + self.weights["behaviour"] * b_score * 0.85)
+            # Test files mention the feature under test densely and can fill
+            # the top results for an implementation question; down-weight
+            # them unless the query is about tests (issue #503).
+            final = downweight_test_score(final, self._candidate_path(c), query)
             result = dict(c)
             result.update({
                 "final_score": round(final, 4),

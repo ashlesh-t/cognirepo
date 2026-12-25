@@ -20,6 +20,7 @@ _On `main`, not yet published: `pip install cognirepo` still gives 2.5.0._
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 
 ### Fixed
+- **Code retrieval down-weights test files for implementation questions (#503).** Tests mention the feature under test densely, so they could fill the top results ahead of the implementing module. Hybrid retrieval and `semantic_search_code` now share `intelligence/retrieval/ranking.py`: a test path's score is multiplied by 0.5 unless the query itself is about tests, so test questions still surface tests first.
 - `encrypt-stores` now encrypts and decrypts the graph, graph journal, episodic log, semantic metadata and behaviour files, the prune archive and the org graph too, and ciphertext is read with the keychain key even after `storage.encrypt` is turned off (COG-98).
 - A repo that cannot decrypt the shared org graph no longer deletes or overwrites it.
 - **C++ indexing now finds `struct` and `enum` (#519) and `using` / `typedef` aliases (#549).** Run `cognirepo index-repo .` to pick up the new symbols in an existing C++ index.
