@@ -6,6 +6,8 @@
 # Licensed under MIT. See LICENSE file in repository root.
 
 """Regenerating agent directives keeps what the user wrote (COG-83)."""
+import os
+
 from interface.cli.init_project import _setup_copilot, _write_directives
 
 
@@ -37,3 +39,15 @@ def test_copilot_instructions_keep_the_users_text(tmp_path, monkeypatch):
     _setup_copilot("proj", str(tmp_path))
     text = path.read_text(encoding="utf-8")
     assert text.startswith("my own copilot rule") and text.count("cognirepo:start") == 1
+
+
+def test_a_symlinked_directive_file_stays_a_link_and_its_target_is_updated(tmp_path):
+    target = tmp_path / "AGENTS.md"
+    target.write_text("shared rules\n", encoding="utf-8")
+    link = tmp_path / ".claude" / "CLAUDE.md"
+    link.parent.mkdir()
+    link.symlink_to(os.path.join("..", "AGENTS.md"))
+    _write_directives(str(link), "# CogniRepo\nv1\n")
+    assert link.is_symlink()
+    text = target.read_text(encoding="utf-8")
+    assert "shared rules" in text and "v1" in text

@@ -328,6 +328,9 @@ def _write_directives(path: str, content: str) -> None:
     the user's: the block is appended. One exception is a file we generated before the markers
     existed (same first line as the template): it is replaced, and the old one kept as ``.bak``.
     """
+    # atomic_write replaces the path it is given: resolve first, or a symlink to a shared
+    # AGENTS.md is turned into a standalone copy.
+    path = os.path.realpath(path)
     block = f"{_BLOCK_START}\n{content.rstrip()}\n{_BLOCK_END}\n"
     try:
         with open(path, encoding="utf-8") as f:
