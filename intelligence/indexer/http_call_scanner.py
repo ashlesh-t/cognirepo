@@ -4,8 +4,9 @@
 indexer/http_call_scanner.py
 Outbound HTTP client call scanner + cross-service edge builder.
 
-Scans source files for HTTP client calls (requests, httpx, axios, fetch, net/http),
-matches URL patterns to registered endpoints in sibling services,
+Scans source files for HTTP client calls (requests, httpx, axios, fetch, net/http) and gRPC
+stubs (``grpc_scanner``), matches URL patterns / gRPC service names to registered endpoints in
+sibling services,
 and adds function-level CALLS_API edges to the org graph.
 
 Writes .cognirepo/index/http_calls.json.
@@ -157,6 +158,12 @@ def _path_matches(call_pattern: str, endpoint_pattern: str) -> bool:
         return call_pattern.rstrip("/") == endpoint_pattern.rstrip("/")
 
 
+def _endpoint_matches(call_pattern: str, endpoint: dict) -> bool:
+    """Whether a call can be linked to ``endpoint``. An endpoint whose path came from a
+    constant (``unresolved``) is never linked: ``/api/{ApiPaths.X}`` would match any call."""
+    return not endpoint.get("unresolved") and _path_matches(call_pattern, endpoint["path_pattern"])
+
+
 def scan_http_calls(repo_root: str) -> dict:
     """
     Scan repo_root for outbound HTTP calls. Writes http_calls.json.
@@ -187,6 +194,10 @@ def scan_http_calls(repo_root: str) -> dict:
                 all_calls.extend(calls)
             except Exception as exc:  # pylint: disable=broad-except
                 log.debug("http_call_scanner: skip %s: %s", rel_path, exc)
+
+    # gRPC stubs this repo creates (#553), matched to siblings' gRPC services by service name.
+    from intelligence.indexer.grpc_scanner import scan_repo_clients  # pylint: disable=import-outside-toplevel
+    all_calls.extend(scan_repo_clients(repo_root, _skip_dirs))
 
     result = {
         "calls": all_calls,
@@ -252,7 +263,7 @@ def wire_cross_service_edges(
 
         for call in all_calls:
             for ep in sib_endpoints:
-                if not _path_matches(call["url_pattern"], ep["path_pattern"]):
+                if not _endpoint_matches(call["url_pattern"], ep):
                     continue
                 if call["method"] not in (ep["method"], "ANY", "*"):
                     continue

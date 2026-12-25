@@ -302,7 +302,7 @@
     },
     {
       "name": "get_service_endpoints",
-      "description": "Return a service's HTTP endpoint registry (endpoints.json).",
+      "description": "Return a service's HTTP and gRPC endpoints.",
       "parameters": {
         "properties": {
           "repo_path": {

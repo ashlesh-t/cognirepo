@@ -31,6 +31,7 @@ from typing import Optional
 
 from core.config.atomic import atomic_json_dump, ensure_private_dir, PRIVATE_FILE_MODE
 from core.config.lock import store_lock
+from core.vector_db.adapter import is_user_memory
 from intelligence.retrieval.hybrid import hybrid_retrieve, episodic_bm25_filter, is_index_cold, MAX_QUERY_LEN
 from intelligence.retrieval.abbreviations import expand_abbreviations
 from intelligence.retrieval.typo_correction import (
@@ -161,7 +162,7 @@ _WORD = re.compile(r"[A-Za-z0-9]+")
 _OVERLAP_STOPWORDS = frozenset({
     "the", "and", "for", "with", "from", "that", "this", "what", "which", "where",
     "when", "how", "does", "are", "was", "has", "have", "not", "can", "into", "use",
-    "used", "get", "set", "all", "any", "find", "show", "give", "about",
+    "used", "get", "set", "all", "any", "find", "show", "give", "about", "return", "returns",
 })
 
 
@@ -174,15 +175,24 @@ def _words(text: str) -> set[str]:
     return out
 
 
-def _query_overlaps_hits(query: str, code_hits: list[dict]) -> bool:
-    """True when at least one meaningful query word appears in any code hit's text."""
+def _query_overlaps_hits(query: str, hits: list[dict], min_words: int = 1) -> bool:
+    """True when *min_words* meaningful query words appear together in one hit's text."""
     q_words = {w for w in _words(query) if len(w) >= 3 and w not in _OVERLAP_STOPWORDS}
     if not q_words:
         return False
-    for hit in code_hits:
-        if q_words & _words(hit.get("text", "")):
-            return True
-    return False
+    need = min(min_words, len(q_words))
+    return any(len(q_words & _words(hit.get("text", ""))) >= need for hit in hits)
+
+
+def _symbols_not_embedded() -> bool:
+    """True when the last index holds symbols but no symbol vectors (``--no-embed``)."""
+    try:
+        from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
+        with open(get_path("index/manifest.json"), encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        return manifest.get("vector_count") == 0 and manifest.get("symbol_count", 0) > 0
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _is_doc_query(query: str) -> bool:
@@ -409,6 +419,7 @@ def context_pack(
 
     # ── 1. hybrid retrieval (semantic + AST) — two-bucket architecture ──────
     _retrieval_mode = "hybrid"
+    _no_vectors = False
     if include_symbols:
         candidates = hybrid_retrieve(retrieval_query, top_k=20)
 
@@ -428,15 +439,32 @@ def context_pack(
 
         # ── lexical-overlap gate (#355) ────────────────────────────────────
         # Runs before the BM25 boost so a nonsense query is never "boosted".
+        # With no code hit at all, doc and memory hits pass the same gate (#561). Prose matches a stray
+        # word easily, so they need two query words in one of them.
+        # Without symbol vectors a code query gets only unrelated doc snippets (COG-140): drop those,
+        # but keep what the user stored, and say why there is no code.
+        _no_vectors = not code_hits and not doc_intent and _symbols_not_embedded()
+        if _no_vectors:
+            _fixed_query = correct_typos(expand_abbreviations(query), _vocabulary, _known_words, max_edits=1)
+            other_hits = [
+                c for c in other_hits
+                if is_user_memory(c.get("source", "memory"))
+                and (c.get("vector_score", 0.0) >= _MIN_VECTOR_CONFIDENCE
+                     or _query_overlaps_hits(_fixed_query, [c], min_words=2))
+            ]
+
+        gated_hits = code_hits or other_hits
         _gibberish = (
-            bool(code_hits)
+            not _no_vectors
+            and bool(gated_hits)
             and not doc_intent
-            and max((c.get("vector_score", 0.0) for c in code_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
+            and max((c.get("vector_score", 0.0) for c in gated_hits), default=0.0) < _MIN_VECTOR_CONFIDENCE
             # Only 1-edit corrections count here: a 2-edit guess ("cooking" -> "cookie") must
             # not turn an off-topic query into a match.
             and not _query_overlaps_hits(
                 correct_typos(expand_abbreviations(query), _vocabulary, _known_words, max_edits=1),
-                code_hits,
+                gated_hits,
+                min_words=1 if code_hits else 2,
             )
         )
         if _gibberish:
@@ -498,7 +526,8 @@ def context_pack(
 
         # For doc-intent queries, allow other_hits up to 40% budget
         # For code queries, cap other_hits at 20%
-        doc_cap = int(max_tokens * (0.40 if doc_intent else 0.20))
+        # With no code to make room for, the stored memories may use the whole budget.
+        doc_cap = max_tokens if _no_vectors else int(max_tokens * (0.40 if doc_intent else 0.20))
         doc_spent = 0
 
         def _process_candidate(cand: dict, is_code: bool) -> bool:
@@ -593,6 +622,8 @@ def context_pack(
             ep_hits = episodic_bm25_filter(query, top_k=5)
             for ep in ep_hits:
                 event_text = ep.get("event", "")
+                if _no_vectors and not _query_overlaps_hits(query, [{"text": event_text}], min_words=2):
+                    continue
                 metadata = ep.get("metadata", {})
                 meta_str = "; ".join(f"{k}={v}" for k, v in metadata.items())
                 content = f"{event_text}" + (f" [{meta_str}]" if meta_str else "")
@@ -657,6 +688,14 @@ def context_pack(
     if include_symbols and _cold_index and not sections:
         result["status"] = "index_empty"
         result["suggestion"] = "run `cognirepo index-repo .` first"
+    if _no_vectors:
+        if not sections:
+            result["status"] = "no_confident_match"
+            result["best_score"] = 0.0
+        result["suggestion"] = (
+            "symbols are not embedded in this index; run `cognirepo index-repo .` (without "
+            "--no-embed), or use lookup_symbol with an exact name."
+        )
     if delegation_hints:
         result["delegation_hints"] = delegation_hints
     _autosave_context(result, repo_root=repo_root)

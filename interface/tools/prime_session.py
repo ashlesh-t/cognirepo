@@ -298,7 +298,7 @@ def prime_session() -> dict:
         bt = BehaviourTracker(_KG())
         weights = bt.data.get("symbol_weights", {})
         hot = sorted(
-            [(k, v.get("hit_count", 0)) for k, v in weights.items()],
+            [(k, v.get("hit_count", 0)) for k, v in weights.items() if "::" in k],
             key=lambda x: x[1],
             reverse=True,
         )[:5]

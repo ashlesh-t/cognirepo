@@ -35,9 +35,11 @@ Call this **before reading any source file**. Do not call it for known short fil
 `status` is always one of: `"ok"` | `"no_confident_match"` | `"index_empty"`.
 When `status == "no_confident_match"` the response also includes `"best_score"` and `"suggestion"`.
 
-`no_confident_match` is returned in two cases (code-intent queries only; queries phrased as documentation or architecture questions, such as "how does …" or "explain …", keep the previous behaviour):
+`no_confident_match` is returned in these cases (code-intent queries only; queries phrased as documentation or architecture questions, such as "how does …" or "explain …", keep the previous behaviour):
 - no code hit clears the confidence floor (`COGNIREPO_MIN_CONFIDENCE`, default `0.20`), or
 - no meaningful word of the query appears in any returned code hit **and** the best `vector_score` is below `COGNIREPO_MIN_VECTOR_CONFIDENCE` (default `0.45`). Words are compared after splitting camelCase and snake_case and ignoring very short or common words, so `ParseConfig` matches `parse_config`. This stops nonsense queries from getting a full set of unrelated sections; fall back to grep when you see it.
+- there is no code hit and the doc and memory hits fail the same word check, where one of them must contain two of the query words (#561), or
+- the index was built with `--no-embed` and no stored memory or episodic event matches. When one does, the status is `"ok"`, the sections hold only those, and `"suggestion"` says the symbols are not embedded.
 
 Common abbreviations in the query (`ctx`, `tmpl`, `cfg`, `req`, `resp`, `msg`, `err`, `env`, ...) are expanded before retrieval, so `tmpl rendering` also searches for `template`. The original words are kept, so a symbol named `ctx` still matches. When this or another query enhancement changes the query, the response includes `"enhanced_query"` (the text sent to retrieval) and `"enhancement_method"` (for example `"ABBREVIATION"`, `"TYPO"` or `"ABBREVIATION+TYPO"`).
 
@@ -408,7 +410,7 @@ Return import/dependency graph for a specific module. `direction` is `"imports"`
 
 **Signature:** `semantic_search_code(query: str, top_k: int = 5, language: str | None = None, repo_path: str | None = None) → list[dict]`
 
-Semantic vector search over indexed code symbols only (no episodic memory mixed in). `language` filters results (`"python"`, `"typescript"`, `"go"`, ...). Use it for concepts and natural-language questions about what code does; for exact strings use `search_token` or grep. `repo_path` (optional, absolute) targets another repository.
+Semantic vector search over indexed code symbols only (no episodic memory mixed in). `language` filters results (`"python"`, `"typescript"`, `"go"`, ...). Use it for concepts and natural-language questions about what code does; for exact strings use `search_token` or grep. `repo_path` (optional, absolute) targets another repository. `top_k` must be between 1 and 50 (larger values are clamped to 50 and the first result carries a `note` saying so, smaller ones are an error), and a `language` that has no indexed files is an error that lists the indexed languages.
 
 **Input:**
 ```json
@@ -576,8 +578,8 @@ Returns `{results, count, repos_searched, repos_skipped}`; check `repos_skipped`
 
 Do NOT call this for repos not yet registered via `cognirepo init`.
 
-**Auto-detected edges:** `IMPORTS` only — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically.
-**Manual-only edges:** `CALLS_API` and `SHARES_SCHEMA` must be declared explicitly via this tool. There is no automatic HTTP-call or schema detection.
+**Auto-detected edges:** `IMPORTS` — CogniRepo scans pyproject.toml, package.json, go.mod, Cargo.toml, requirements.txt and creates IMPORTS edges automatically. `CALLS_API` — `cognirepo org rewire` (and indexing a child) matches outbound HTTP calls (requests/httpx/aiohttp, fetch/axios, Go `net/http`) to sibling routes, and gRPC stubs (Go `NewXClient`, Python `XStub`, Java `XGrpc.new*Stub`, C# `new X.XClient`, Node `new pkg.XService(...)`) to the sibling that implements service `X`, by service name; generated protoc code is skipped. See `docs/FEATURES.md`.
+**Manual edges:** `SHARES_SCHEMA` must be declared via this tool (there is no schema detection), and so must any `CALLS_API` edge the scanner's patterns miss.
 
 **Input:**
 ```json
@@ -1036,9 +1038,13 @@ Returns `{"error": "...", "path": [], "hops": -1}` when no path exists.
 
 **Signature:** `get_service_endpoints(repo_path: str = "") → dict`
 
-**When:** List the HTTP endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework.
+**When:** List the endpoint registry for a service (from `endpoints.json`, populated by `cognirepo index-repo`). Each entry includes method, path pattern, handler function, file, and framework. gRPC services the repo implements are listed too, with `method: "GRPC"`, the `.proto` service name as `path_pattern` (for example `"CartService"`, not a URL path) and `framework: "grpc"`.
 
-Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no registry exists for the target repo.
+Scanned frameworks: FastAPI, Flask and Django (Python); gin, chi, echo, gorilla/mux and `net/http` (Go); Express and Fastify (JS/TS); Spring `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping`/`@RequestMapping`, with a class-level `@RequestMapping` prefix (Java/Kotlin, framework `spring`, in files named like `*Controller`, `*Resource`, `*Api`); JAX-RS (Jersey, Quarkus, RESTEasy) `@GET`/`@POST`/`@PUT`/`@DELETE`/`@PATCH` with a class-level and method-level `@Path` (Java/Kotlin, framework `jaxrs`); ASP.NET Core minimal APIs `app.MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`/`Map`, with `MapGroup` prefixes assigned to a variable or chained (`app.MapGroup("/api").MapGet("/ping", ...)`), also through calls that add no prefix such as `.WithTags(...)`, `.RequireAuthorization()` or `app.NewVersionedApi().MapGroup(...)`; a route on a chain that cannot be followed to a name, such as `GetGroup().MapGet(...)`, is unresolved (C#, framework `aspnet`, in files such as `Program.cs`; a plain `x.Map(...)` whose first argument is not a string counts only on `app`, a built `WebApplication`, a group or a parameter typed `IEndpointRouteBuilder`/`RouteGroupBuilder`, so AutoMapper's `_mapper.Map(dto, user)` is not a route); and attribute-routed ASP.NET Core controllers, `[Route("api/[controller]")]` on the class with `[HttpGet]`/`[HttpPost("{id}")]`/... (and a method `[Route]`) on the actions (C#, framework `aspnet`, in `*Controller.cs`). Every class-level `[Route]` gives its own set of routes, an action with only `[Route]` is listed as `ANY`, `[action]` drops the `Async` suffix as ASP.NET Core does, and a nested class inside a controller keeps the controller's route. A route whose handler name cannot be read is kept with function `unknown`. Only route-like file names are scanned.
+
+Spring, JAX-RS and ASP.NET Core paths always start with `/` (`@Path("owners")` is listed as `/owners`); Django paths are kept as written in `urls.py` (`users/<int:id>/`). When a path is not a plain string literal, such as `@GetMapping(ApiPaths.OWNER_BY_ID)`, `BASE + "/x"`, `[HttpGet(ApiRoutes.Get)]`, `app.MapGet(ApiRoutes.Items, List)` or `app.MapGroup(ApiRoutes.Base)`, the expression is kept in braces (`/api/{ApiPaths.OWNER_BY_ID}`, `/api/{BASE}/x`) and the entry has `"unresolved": true`; so do Spring `${...}` property placeholders and Kotlin `$name` string templates, which are filled in at run time, every route mapped on a group whose path is unresolved, routes mapped on a `RouteGroupBuilder` parameter (`this RouteGroupBuilder group`; its prefix is set by the caller, listed as `/{group}/...`), the actions of a conventionally routed MVC controller with no `[Route]` on the class or the action (listed as `/Products/Edit`, since `MapControllerRoute` decides the real path; public methods count as actions unless static, `override`, `Dispose`, constructors or `[NonAction]`, and a class with no base class counts as a controller only in a file that uses ASP.NET Core MVC, through `using Microsoft.AspNetCore.Mvc` or an MVC attribute), and the relative routes of a controller without its own `[Route]` that derives from a base class other than `ControllerBase`/`Controller` and not declared in the same file (that base class may carry the route). Routes in interfaces annotated `@FeignClient`, `@RegisterRestClient` or `@HttpExchange` are calls to another service, not routes this service serves, and are not listed. C# strings, character literals and comments are read in one pass, so `"*/*"`, `"https://..."` or `'}'` inside a method do not end a class early, and attribute arguments may span several lines. Such an entry is not the real route, and cross-service `CALLS_API` linking skips it.
+
+Returns `{endpoints, count, repo}`; `{endpoints: [], count: 0}` when no registry exists for the target repo. When the service has source files in a server language with no scanner (Ruby, PHP, Rust, Scala, Elixir, ...; not C, C++, Lua, Perl or Dart, which are rarely HTTP servers), the response adds `unsupported_languages`, for example `["Ruby"]`: a `count` of 0 then means "not scanned", not "no endpoints". Re-run `cognirepo index-repo` to fill it in for a registry written before this field existed.
 
 **Input:**
 ```json
@@ -1046,7 +1052,7 @@ Returns `{endpoints, count, scanned_at}`; `{endpoints: [], count: 0}` when no re
 ```
 **Output:**
 ```json
-{ "endpoints": [{"method": "POST", "path": "/api/transfer", "handler": "handleTransfer", "framework": "spring"}], "count": 1, "repo": "bank-service" }
+{ "endpoints": [{"method": "POST", "path_pattern": "/api/transfer", "function": "handleTransfer", "file": "src/main/java/TransferController.java", "line": 24, "framework": "spring"}], "count": 1, "repo": "bank-service" }
 ```
 
 ---
