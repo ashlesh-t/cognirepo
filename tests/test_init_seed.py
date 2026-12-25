@@ -164,3 +164,57 @@ class TestSeedFromGitLog:
         assert "seeded" in result or "skipped" in result
         if result.get("seeded", 0) > 0:
             assert len(tracker.data.get("symbol_weights", {})) > 0
+
+
+class TestDotenvGitignore:
+    def test_env_gets_ignored_in_fresh_git_repo(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _seed_dotenv()
+        assert (tmp_path / ".env").exists()
+        assert ".env" in (tmp_path / ".gitignore").read_text().splitlines()
+
+    def test_existing_gitignore_is_appended_not_overwritten_and_no_duplicates(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").write_text("node_modules")
+        _seed_dotenv()
+        (tmp_path / ".env").unlink()
+        _seed_dotenv()
+        lines = (tmp_path / ".gitignore").read_text().splitlines()
+        assert lines == ["node_modules", ".env"]
+
+    def test_no_gitignore_written_outside_git_repo(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        _seed_dotenv()
+        assert not (tmp_path / ".gitignore").exists()
+
+    def test_env_gets_ignored_from_a_subfolder_of_a_git_repo(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        (tmp_path / ".git").mkdir()
+        service_folder = tmp_path / "services" / "api"
+        service_folder.mkdir(parents=True)
+        monkeypatch.chdir(service_folder)
+        _seed_dotenv()
+        assert ".env" in (service_folder / ".gitignore").read_text().splitlines()
+
+    def test_gitignore_that_is_not_utf8_does_not_abort_init(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        raw_bytes = b"caf\xe9\n"
+        (tmp_path / ".gitignore").write_bytes(raw_bytes)
+        _seed_dotenv()
+        assert (tmp_path / ".env").exists()
+        assert (tmp_path / ".gitignore").read_bytes() == raw_bytes
+
+    def test_crlf_gitignore_keeps_its_line_endings(self, tmp_path, monkeypatch):
+        from interface.cli.init_project import _seed_dotenv
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").write_bytes(b"node_modules\r\nbuild")
+        _seed_dotenv()
+        assert (tmp_path / ".gitignore").read_bytes() == b"node_modules\r\nbuild\r\n.env\r\n"

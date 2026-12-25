@@ -19,6 +19,21 @@ from typing import Optional
 import numpy as np
 
 
+# Sources CogniRepo writes on its own. Ingested doc chunks use their file path or "git:..." instead.
+_AUTOMATIC_SOURCES = frozenset({
+    "init_doc", "auto_discovery", "interaction_style", "session_seed", "benchmark",
+    "file_summary", "symbol", "file", "ast",
+})
+_DOC_SUFFIXES = (".md", ".rst", ".txt")
+
+
+def is_user_memory(source: str) -> bool:
+    """True for a memory the user (or their agent) stored, whatever ``source`` label they gave it."""
+    return not (source in _AUTOMATIC_SOURCES
+                or source.startswith("git:")
+                or source.lower().endswith(_DOC_SUFFIXES))
+
+
 class VectorStorageAdapter(ABC):
     """Abstract vector storage adapter.
 
@@ -58,8 +73,11 @@ class VectorStorageAdapter(ABC):
         vector: np.ndarray,
         top_k: int = 5,
         source: Optional[str] = None,
+        user_memories: bool = False,
     ) -> list[dict]:
-        """Like search() but each result also includes 'l2_distance' and 'faiss_row'."""
+        """Like search() but each result also includes 'l2_distance' and 'faiss_row'.
+        user_memories — only entries the user stored (see is_user_memory()).
+        """
 
     @abstractmethod
     def remove(self, ids: list[int]) -> None:

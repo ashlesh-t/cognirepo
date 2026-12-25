@@ -158,6 +158,12 @@ def _path_matches(call_pattern: str, endpoint_pattern: str) -> bool:
         return call_pattern.rstrip("/") == endpoint_pattern.rstrip("/")
 
 
+def _endpoint_matches(call_pattern: str, endpoint: dict) -> bool:
+    """Whether a call can be linked to ``endpoint``. An endpoint whose path came from a
+    constant (``unresolved``) is never linked: ``/api/{ApiPaths.X}`` would match any call."""
+    return not endpoint.get("unresolved") and _path_matches(call_pattern, endpoint["path_pattern"])
+
+
 def scan_http_calls(repo_root: str) -> dict:
     """
     Scan repo_root for outbound HTTP calls. Writes http_calls.json.
@@ -257,7 +263,7 @@ def wire_cross_service_edges(
 
         for call in all_calls:
             for ep in sib_endpoints:
-                if not _path_matches(call["url_pattern"], ep["path_pattern"]):
+                if not _endpoint_matches(call["url_pattern"], ep):
                     continue
                 if call["method"] not in (ep["method"], "ANY", "*"):
                     continue

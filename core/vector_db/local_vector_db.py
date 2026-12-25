@@ -24,7 +24,7 @@ from core.config.safe_read import (
 )
 from core.config.paths import get_path
 from core.config.lock import store_lock
-from core.vector_db.adapter import VectorStorageAdapter
+from core.vector_db.adapter import VectorStorageAdapter, is_user_memory
 
 
 def _now_iso() -> str:
@@ -99,6 +99,9 @@ def _read_meta_file_once(path: str) -> list:
                 "semantic_metadata.json could not be decrypted — attempting "
                 "plaintext load (file may predate the encryption setting)."
             )
+    if not encrypt and looks_encrypted(raw):   # ciphertext is read even after storage.encrypt was turned off (COG-98)
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
+        raw = decode_store(raw, path)
     try:
         return json.loads(raw)
     except ValueError:
@@ -498,7 +501,8 @@ class LocalVectorDB(VectorStorageAdapter):
 
         return results
 
-    def search_with_scores(self, vector, top_k=5, source: str | None = None):
+    def search_with_scores(self, vector, top_k=5, source: str | None = None,
+                           user_memories: bool = False):
         """
         Like search() but each result also includes 'l2_distance' and 'faiss_row'.
         Used by HybridRetriever to compute vector_score = max(0, 1 - dist/2).
@@ -509,7 +513,8 @@ class LocalVectorDB(VectorStorageAdapter):
         k = top_k
         vector = np.array([vector]).astype("float32")
 
-        fetch_k = min(k * 3 if source else k, self.index.ntotal) if self.index.ntotal > 0 else 0
+        filtered = source or user_memories
+        fetch_k = min(k * 3 if filtered else k, self.index.ntotal) if self.index.ntotal > 0 else 0
         if fetch_k == 0:
             return []
 
@@ -521,6 +526,8 @@ class LocalVectorDB(VectorStorageAdapter):
                 if record.get("deprecated", False) or record.get("suppressed", False):
                     continue
                 if source and record.get("source", "memory") != source:
+                    continue
+                if user_memories and not is_user_memory(record.get("source", "memory")):
                     continue
                 entry = dict(record)
                 entry["l2_distance"] = float(dist)

@@ -176,11 +176,17 @@ encryption does **not** cover (the default Chroma store, vector files, AST index
 cognirepo encrypt-stores [--decrypt] [--dry-run]
 ```
 
-Encrypts (or, with `--decrypt`, restores to plaintext) project learnings, global learnings and every org
-project-memory metadata file immediately, rather than on each store's next save. Each file is encrypted,
+Encrypts (or, with `--decrypt`, restores to plaintext) this repo's graph, graph journal, episodic log, semantic
+metadata, behaviour files and prune archive, project and global learnings, every org project-memory file and
+the org graph immediately,
+rather than on each store's next save. It refuses to run while an index run holds the graph journal. Each file is encrypted,
 decrypted again and compared before it replaces the original; a locked or unverifiable file is left
-untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
+untouched and reported. Older generations of the memory store are removed, so no copy of it keeps the previous form. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
 Exit code 1 if any file failed or was skipped.
+
+The org graph (`~/.cognirepo/org_graph.pkl`) is shared by every repo but encrypted with the key of the repo that
+saved it. A repo with a different key reports it as skipped: run the command from the repo that encrypted it.
+A repo that cannot decrypt it shows no org links and never removes or overwrites the file.
 
 ---
 
@@ -638,7 +644,9 @@ Regenerate the agent directive files from the current templates.
 cognirepo update-directives
 ```
 
-Detects which agents are present in the project and rewrites `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/cognirepo.mdc` and `.github/copilot-instructions.md` with the latest template content (overwriting them).
+Detects which agents are present in the project and refreshes `.claude/CLAUDE.md`, `.gemini/COGNIREPO.md`, `.cursor/rules/cognirepo.mdc` and `.github/copilot-instructions.md` with the latest template content.
+
+In `CLAUDE.md`, `COGNIREPO.md` and `copilot-instructions.md` only the block between the `cognirepo:start` and `cognirepo:end` markers is rewritten; your own text is kept. A file CogniRepo generated before the markers existed is replaced and saved as `<name>.bak`. `.cursor/rules/cognirepo.mdc` belongs to CogniRepo and is overwritten.
 
 ---
 
