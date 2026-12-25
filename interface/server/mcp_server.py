@@ -1843,7 +1843,7 @@ def find_symbol_path(
 @mcp.tool()
 def get_service_endpoints(repo_path: str = "") -> dict:
     """Return a service's HTTP and gRPC endpoints."""
-    from intelligence.indexer.endpoint_scanner import load_endpoints  # pylint: disable=import-outside-toplevel
+    from intelligence.indexer.endpoint_scanner import load_endpoint_registry  # pylint: disable=import-outside-toplevel
     from core.config.paths import _CTX_DIR, get_cognirepo_dir_for_repo  # pylint: disable=import-outside-toplevel
 
     if repo_path:
@@ -1855,12 +1855,17 @@ def get_service_endpoints(repo_path: str = "") -> dict:
         _sib_dir = get_cognirepo_dir_for_repo(_target)
         _token = _CTX_DIR.set(_sib_dir)
         try:
-            eps = load_endpoints(_target)
+            registry = load_endpoint_registry(_target)
         finally:
             _CTX_DIR.reset(_token)
     except Exception:  # pylint: disable=broad-except
-        eps = []
-    return {"endpoints": eps, "count": len(eps), "repo": os.path.basename(_target)}
+        registry = {}
+    eps = registry.get("endpoints", [])
+    result = {"endpoints": eps, "count": len(eps), "repo": os.path.basename(_target)}
+    # Languages with no endpoint scanner (#552): a 0 there means "not scanned", not "none".
+    if registry.get("unsupported_languages"):
+        result["unsupported_languages"] = registry["unsupported_languages"]
+    return result
 
 
 @mcp.tool()
