@@ -339,7 +339,7 @@
     "type": "function",
     "function": {
       "name": "get_service_endpoints",
-      "description": "Return a service's HTTP endpoint registry (endpoints.json).",
+      "description": "Return a service's HTTP and gRPC endpoints.",
       "parameters": {
         "properties": {
           "repo_path": {
@@ -691,7 +691,7 @@
     "type": "function",
     "function": {
       "name": "retrieve_memory",
-      "description": "Top-k memories most similar to the query. include_org also queries sibling repos.",
+      "description": "Top-k memories most similar to the query. include_org also queries sibling repos. include_archived adds keyword hits from `prune --archive`.",
       "parameters": {
         "properties": {
           "query": {
@@ -708,6 +708,10 @@
           "repo_path": {
             "default": null,
             "type": "string"
+          },
+          "include_archived": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [

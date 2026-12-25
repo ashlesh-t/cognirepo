@@ -34,10 +34,11 @@ import numpy as np
 
 from core._bm25 import BM25 as _BM25, Document as _Document
 from data.graph.behaviour_tracker import BehaviourTracker
-from data.graph.graph_utils import extract_entities_from_text, make_node_id
+from data.graph.graph_utils import behaviour_key, extract_entities_from_text, make_node_id
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
+from core.vector_db.adapter import is_user_memory
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
@@ -263,6 +264,11 @@ def _load_decay_half_life_days() -> float:
     return _DEFAULT_DECAY_HALF_LIFE_DAYS
 
 
+# A stored memory at least this similar to the query is scored with at least this importance.
+_MEMORY_RELEVANCE = 0.35
+_MEMORY_IMPORTANCE = 0.9
+
+
 class HybridRetriever:  # pylint: disable=too-few-public-methods
     """
     Single entry point for all memory retrieval in CogniRepo.
@@ -337,14 +343,19 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         # 6b. independence grouping (COGNIREPO-501) — annotates component_id in place,
         # never reorders or rescores; strips its own internal "_symbol" field when done.
+        # Keys under which these hits are recorded: taken BEFORE 6b strips "_symbol", and
+        # identical to the key _behaviour_score() looks up (#383).
+        behaviour_keys = [k for k in (self._behaviour_key(c) for c in top) if k]
         top = self._annotate_independence_groups(top)
+        for r in top:
+            r.pop("_bkey", None)  # internal, like _symbol: never returned
 
         # 7. record query for user-behaviour profiling (never breaks retrieval)
         try:
             self.behaviour.record_query(
                 query_id=str(abs(hash(query))),
                 query_text=query,
-                retrieved_symbols=[c.get("source", "") for c in top],
+                retrieved_symbols=behaviour_keys,
                 faiss_rows=None,
             )
             self.behaviour.save()
@@ -375,7 +386,12 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         if self.db.count() == 0:
             return []
         actual_k = min(k, self.db.count())
-        raw = self.db.search_with_scores(query_vector, actual_k)
+        raw = list(self.db.search_with_scores(query_vector, actual_k))
+        # The user's own memories are a few entries among thousands of indexed chunks, and an approximate
+        # (HNSW) search can miss a new one even when it is the nearest. Ask for them on their own too (COG-53).
+        seen = {r.get("text", "") for r in raw}
+        raw += [r for r in self.db.search_with_scores(query_vector, min(k, self.db.count()), user_memories=True)
+                if is_user_memory(r.get("source", "memory")) and r.get("text", "") not in seen]
         results = []
         for r in raw:
             # LocalVectorDB returns distance, ChromaAdapter returns distance but
@@ -422,6 +438,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                         "vector_score": 0.0,
                         "_id": key,
                         "_symbol": make_node_id(sym_type, entity, file_path),
+                        "_bkey": behaviour_key(entity, file_path),
                     })
         return results
 
@@ -479,6 +496,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 "vector_score": score,
                 "_id": key,
                 "_symbol": make_node_id(sym_type, name, file_path),
+                "_bkey": behaviour_key(name, file_path),
                 "_crawl_weight": crawl_weight,
             })
             if len(results) >= k:
@@ -523,13 +541,18 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         query_entities: list[str],
         all_counts: dict[str, dict],
     ) -> list[dict]:
-        max_count = max((v["hit_count"] for v in all_counts.values()), default=0.0)
+        # Only real symbol keys (file::name) set the scale: legacy "ast"/"memory" labels from older
+        # installs must not weaken the boost for code symbols.
+        max_count = max((v["hit_count"] for k, v in all_counts.items() if "::" in k), default=0.0)
         scored = []
         for c in candidates:
             v_score = c.get("vector_score", 0.0)
             g_score = self._graph_score(c, query_entities)
             b_score = self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days)
             importance = c.get("importance", 0.5)
+            # What the user asked to have remembered outranks code and doc chunks of similar relevance (COG-53).
+            if is_user_memory(c.get("source", "")) and v_score >= _MEMORY_RELEVANCE:
+                importance = max(importance, _MEMORY_IMPORTANCE)
             # Cold-graph renormalization: when graph and behaviour are both zero
             # (fresh index, no behaviour history), blend vector similarity with
             # importance so explicitly stored memories (importance≈0.88) rank above
@@ -544,6 +567,11 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     + self.weights["graph"] * g_score
                     + self.weights["behaviour"] * b_score
                 ) * 0.85 + importance * 0.15
+                if b_score > 0.0:
+                    # Hits only ever add to the score an unhit candidate would get, so they
+                    # cannot rank below it and no unhit candidate's score changes (#383).
+                    cold = v_score * 0.7 + importance * 0.3
+                    final = min(1.0, max(final, cold) + self.weights["behaviour"] * b_score * 0.85)
             result = dict(c)
             result.update({
                 "final_score": round(final, 4),
@@ -744,6 +772,12 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         return 0.5 ** (age_days / half_life_days)
 
     @staticmethod
+    def _behaviour_key(candidate: dict) -> str:
+        """Key a result's hits are recorded and looked up under: the graph node id, else text."""
+        # No text fallback: memory/doc snippets are not symbols and must not enter symbol_weights.
+        return candidate.get("_bkey") or candidate.get("_symbol") or ""
+
+    @staticmethod
     def _behaviour_score(
         candidate: dict,
         all_counts: dict[str, dict],
@@ -757,7 +791,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         if max_count <= 0:
             return 0.0
         # use _symbol node id if available, else text as fallback key
-        sym_id = candidate.get("_symbol") or candidate.get("text", "")[:80]
+        sym_id = HybridRetriever._behaviour_key(candidate)
         entry = all_counts.get(sym_id) or {}
         raw = entry.get("hit_count", 0.0)
         base = math.log(1.0 + raw) / math.log(1.0 + max_count)

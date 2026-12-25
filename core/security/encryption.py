@@ -100,6 +100,7 @@ def get_or_create_key(project_id: str) -> bytes:
     except Exception as exc:  # pylint: disable=broad-except
         raise KeyUnavailableError(explain_key_failure(exc)) from exc
     if stored:
+        _note_owner(project_id)
         return stored.encode()
     backend = keyring_backend_name()
     if backend and ".backends.null." in backend:
@@ -111,7 +112,14 @@ def get_or_create_key(project_id: str) -> bytes:
         keyring.set_password(SERVICE_NAME, project_id, key.decode())
     except Exception as exc:  # pylint: disable=broad-except
         raise KeyUnavailableError(explain_key_failure(exc)) from exc
+    _note_owner(project_id)
     return key
+
+
+def _note_owner(key_id: str) -> None:
+    """Record which store uses ``key_id``, so ``cognirepo keys prune`` can tell orphans apart (#560)."""
+    from core.security.key_owners import note_key_use  # pylint: disable=import-outside-toplevel
+    note_key_use(key_id)
 
 
 def encrypt_bytes(data: bytes, key: bytes) -> bytes:

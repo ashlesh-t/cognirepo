@@ -51,6 +51,46 @@ def _make_indexer_with_symbols(symbols: list[dict]):
     return indexer
 
 
+class TestSemanticSearchCodeValidation:
+    def _run(self, **kwargs):
+        from interface.tools.semantic_search_code import semantic_search_code
+        indexer = _make_indexer_with_symbols([
+            {"name": "py_func", "file": "auth.py"},
+            {"name": "ts_func", "file": "auth.ts"},
+        ])
+        with patch("interface.tools.semantic_search_code.ASTIndexer") as mock_cls:
+            with patch("interface.tools.semantic_search_code.KnowledgeGraph"):
+                with patch("interface.tools.semantic_search_code.encode_with_timeout",
+                           return_value=np.zeros(384, dtype="float32")):
+                    mock_cls.return_value = indexer
+                    return semantic_search_code("auth", **kwargs)
+
+    def test_top_k_zero_raises(self):
+        import pytest
+        with pytest.raises(ValueError, match="top_k must be between 1 and"):
+            self._run(top_k=0)
+
+    def test_top_k_negative_raises(self):
+        import pytest
+        with pytest.raises(ValueError, match="top_k must be between 1 and"):
+            self._run(top_k=-1)
+
+    def test_unknown_language_lists_indexed_ones(self):
+        import pytest
+        with pytest.raises(ValueError, match="python, typescript"):
+            self._run(language="cobol")
+
+    def test_empty_language_means_no_filter(self):
+        result = self._run(language="")
+        assert len(result) == 2
+
+    def test_top_k_above_cap_is_clamped(self):
+        from interface.tools.semantic_search_code import MAX_TOP_K
+        result = self._run(top_k=10000)
+        assert len(result) <= MAX_TOP_K
+        assert "10000" in result[0]["note"]
+
+
 class TestSemanticSearchCode:
     def test_returns_list(self):
         from interface.tools.semantic_search_code import semantic_search_code

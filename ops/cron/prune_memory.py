@@ -23,7 +23,7 @@ Scoring
 Run modes
 ---------
   --dry-run      Print what would be pruned without changing anything
-  --aggressive   Lower threshold to 0.05 (prunes more aggressively)
+  --aggressive   Raise threshold to 0.30 (prunes more aggressively)
   --archive      Move pruned entries to .cognirepo/archive/ instead of deleting
 
 Schedule via cron (add to crontab -e):
@@ -69,7 +69,7 @@ ARCHIVE_DIR = ".cognirepo/archive"
 GRAPH_PKL = ".cognirepo/graph/graph.pkl"
 
 DEFAULT_THRESHOLD = 0.15
-AGGRESSIVE_THRESHOLD = 0.05
+AGGRESSIVE_THRESHOLD = 0.30
 
 
 # ── circuit breaker guard ─────────────────────────────────────────────────────
@@ -551,7 +551,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true",
                         help="Report only — do not modify any files")
     parser.add_argument("--aggressive", action="store_true",
-                        help=f"Lower threshold to {AGGRESSIVE_THRESHOLD}")
+                        help=f"Raise threshold to {AGGRESSIVE_THRESHOLD}")
     parser.add_argument("--archive", action="store_true",
                         help="Move pruned entries to .cognirepo/archive/ instead of dropping")
     parser.add_argument("--threshold", type=float, default=None,

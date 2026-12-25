@@ -26,7 +26,7 @@ import numpy as np
 
 from core.config.atomic import atomic_write
 from core.config.lock import store_lock
-from core.vector_db.adapter import VectorStorageAdapter
+from core.vector_db.adapter import VectorStorageAdapter, is_user_memory
 
 log = logging.getLogger(__name__)
 
@@ -315,6 +315,7 @@ class ChromaDBAdapter(VectorStorageAdapter):
             metadatas=[{
                 "importance": importance,
                 "source": source,
+                "user_memory": is_user_memory(source),
                 "text": text,
                 "behaviour_score": behaviour_score,
             }],
@@ -358,6 +359,7 @@ class ChromaDBAdapter(VectorStorageAdapter):
             metadatas.append({
                 "importance": importance,
                 "source": entry_source,
+                "user_memory": is_user_memory(entry_source),
                 "text": text,
                 "behaviour_score": 0.0,
             })
@@ -407,8 +409,12 @@ class ChromaDBAdapter(VectorStorageAdapter):
         vector: np.ndarray,
         top_k: int = 5,
         source: Optional[str] = None,
+        user_memories: bool = False,
     ) -> list[dict]:
         where = {"source": source} if source else None
+        if user_memories:
+            # "memory" also covers entries stored before the flag existed.
+            where = {"$or": [{"user_memory": True}, {"source": "memory"}]}
         n = min(top_k, self._col.count())
         if n == 0:
             return []
