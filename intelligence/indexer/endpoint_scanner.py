@@ -108,6 +108,11 @@ _CS_FRAMEWORK_BASES = {"ControllerBase", "Controller", "Microsoft.AspNetCore.Mvc
                        "Microsoft.AspNetCore.Mvc.Controller"}
 _CS_STRING = re.compile(r'[$@]*"(?:[^"\\]|\\.|"")*"')
 _CS_NON_ACTION = re.compile(r'\[\s*NonAction\s*\]')
+# Signs that a file uses ASP.NET Core MVC: its namespace or one of its attributes.
+_CS_MVC_EVIDENCE = re.compile(
+    r'\busing\s+Microsoft\.AspNetCore\.Mvc\b'
+    r'|\[\s*(?:ApiController|Controller|Route|NonAction|Http(?:Get|Post|Put|Delete|Patch|Head|Options)'
+    r'|From(?:Body|Query|Route|Form|Header|Services))\b')
 _CS_METHOD = re.compile(r'\b(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:<[^>]*>)?\s*\(')
 
 
@@ -577,6 +582,79 @@ def _cs_lex(source: str) -> tuple[str, str]:
     return "".join(code), "".join(bare)
 
 
+def _cs_chain_receiver(bare: str, j: int, chained: dict[int, tuple[str, bool]],
+                       groups: dict[str, tuple[str, bool]]):
+    """Follow the call chain that ends at ``bare[j]`` back to its start.
+
+    Returns ``(receiver, prefix, start, followed)``: the name the chain starts from (``app``,
+    ``api``) or None, the prefix of the nearest ``MapGroup(...)`` in the chain or of that
+    name, the offset where the chain starts, and whether the chain could be followed to a
+    name. Calls such as ``.WithTags("x")`` or ``.NewVersionedApi()`` add no prefix, so
+    ``app.MapGroup("/api").WithTags("Items").MapGet(...)`` keeps ``/api`` (#576 review).
+    """
+    while j >= 0 and bare[j] == ")":
+        if j in chained:
+            start = _cs_chain_start(bare, j)
+            ident = re.match(r"\w+", bare[start:])
+            return (ident.group(0) if ident else None), chained[j], start, True
+        depth, k = 0, j
+        while k >= 0:  # the call's "("
+            depth += {")": 1, "(": -1}.get(bare[k], 0)
+            if depth == 0:
+                break
+            k -= 1
+        name = re.search(r"(\w+)\s*(?:<[^<>()]*>)?\s*$", bare[:max(k, 0)])
+        if k < 0 or not name:
+            return None, None, max(k, 0), False
+        j = name.start(1) - 1
+        while j >= 0 and bare[j].isspace():
+            j -= 1
+        if j < 0 or bare[j] != ".":
+            return None, None, name.start(1), False  # `GetGroup().MapGet(...)`
+        j -= 1
+        while j >= 0 and bare[j].isspace():
+            j -= 1
+    ident = re.search(r"(\w+)$", bare[:j + 1]) if j >= 0 else None
+    if not ident:
+        return None, None, j + 1, False
+    return ident.group(1), groups.get(ident.group(1)), ident.start(1), True
+
+
+def _cs_chain_start(bare: str, j: int) -> int:
+    """Offset of the first name of the call chain that ends at ``bare[j]``."""
+    start = j + 1
+    while j >= 0:
+        if bare[j] == ")":
+            depth = 0
+            while j >= 0:
+                depth += {")": 1, "(": -1}.get(bare[j], 0)
+                if depth == 0:
+                    break
+                j -= 1
+            j -= 1
+            while j >= 0 and bare[j].isspace():
+                j -= 1
+            name = re.search(r"(\w+)\s*(?:<[^<>()]*>)?$", bare[:j + 1])
+            if not name:
+                return start
+            start = name.start(1)
+            j = name.start(1) - 1
+        else:
+            ident = re.search(r"(\w+)$", bare[:j + 1])
+            if not ident:
+                return start
+            start = ident.start(1)
+            j = ident.start(1) - 1
+        while j >= 0 and bare[j].isspace():
+            j -= 1
+        if j < 0 or bare[j] != ".":
+            return start
+        j -= 1
+        while j >= 0 and bare[j].isspace():
+            j -= 1
+    return start
+
+
 def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
     """ASP.NET Core routes in a C# file: minimal APIs and attribute-routed controllers.
 
@@ -628,21 +706,7 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
         j = m.start() - 1
         while j >= 0 and bare_all[j].isspace():
             j -= 1
-        receiver, prefix, recv_start = None, None, j + 1
-        if j >= 0 and bare_all[j] == ")":
-            prefix = chained.get(j)
-            depth_back, k = 0, j
-            while k >= 0:  # find the call's "(" to know where the receiver starts
-                depth_back += {")": 1, "(": -1}.get(bare_all[k], 0)
-                if depth_back == 0:
-                    break
-                k -= 1
-            recv_start = max(k, 0)
-        else:
-            ident = re.search(r"(\w+)$", bare_all[:j + 1])
-            if ident:
-                receiver, recv_start = ident.group(1), ident.start(1)
-                prefix = groups.get(receiver)
+        receiver, prefix, recv_start, followed = _cs_chain_receiver(bare_all, j, chained, groups)
         args, path = first_arg(m.end() - 1)
         if not args:
             continue
@@ -651,7 +715,8 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
         if not literal and not known:
             continue  # `_mapper.Map(dto, user)` and other non-route Map calls
         if prefix is None:
-            prefix = ("", True)
+            # A receiver we cannot follow (`GetGroup().MapGet(...)`) may carry a prefix.
+            prefix = ("", True) if followed else ("", False)
         if verb == "Group":
             full = _join_parts(prefix, path)
             close = _go_split_args(code_all[m.end():m.end() + 4000])[1]
@@ -670,6 +735,7 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
     # ── controllers ──────────────────────────────────────────────────────
     no_prefix = ("", True)
     inherited = ("", False)
+    mvc_file = bool(_CS_MVC_EVIDENCE.search(bare_all))
     class_routes: dict[str, list[tuple[str, bool]]] = {}
     # (depth before the class body, its routes, controller name, body opened yet)
     classes: list[list] = []
@@ -705,8 +771,11 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
             # A controller without [Route] of its own or from a base class is routed by
             # convention (`{controller}/{action}` from MapControllerRoute, set elsewhere), so
             # its actions without a template get a visible but unresolved path (#576 review).
+            # A plain class named `*Controller` counts only in a file that uses ASP.NET Core
+            # MVC, so `class DeviceController { void TurnOn() }` elsewhere is no controller.
             conventional = (not classes and routes == [no_prefix]
-                            and (base_type in _CS_FRAMEWORK_BASES or name.endswith("Controller")))
+                            and (base_type in _CS_FRAMEWORK_BASES
+                                 or (name.endswith("Controller") and mvc_file)))
             if not classes:
                 class_routes[name] = routes
             classes.append([depth, routes, controller, "{" in bare[cls.end():], conventional, name])
@@ -715,8 +784,9 @@ def _scan_aspnet(source: str, rel_path: str) -> list[dict]:
             pending_routes, pending_verbs, non_action = [], [], False
         elif method and (pending_verbs or pending_routes or (
                 classes and classes[-1][4] and classes[-1][3] and depth == classes[-1][0] + 1
-                and bare.lstrip().startswith("public") and method.group(1) != classes[-1][5]
-                and not re.search(r"\bstatic\b", bare[:method.start(1)]))):
+                and bare.lstrip().startswith("public")
+                and method.group(1) not in (classes[-1][5], "Dispose")
+                and not re.search(r"\b(?:static|override)\b", bare[:method.start(1)]))):
             action = method.group(1)
             bases = classes[-1][1] if classes else [no_prefix]
             controller = classes[-1][2] if classes else ""

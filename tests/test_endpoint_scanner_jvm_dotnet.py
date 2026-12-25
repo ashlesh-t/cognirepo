@@ -758,3 +758,55 @@ app.MapGroup("/v1")
         ("GET", "/api/ping", False),
         ("DELETE", "/v1/users/{id}", False),
     ]
+
+
+def test_fluent_calls_around_map_group_keep_the_prefix():
+    # #576 review: calls such as WithTags or NewVersionedApi add no prefix, so the
+    # MapGroup prefix is found through them; a chain we cannot follow is unresolved
+    source = '''
+app.MapGroup("/api").WithTags("Items").MapGet("/{id}", Get);
+app.MapGroup("/admin")
+   .RequireAuthorization()
+   .WithOpenApi()
+   .MapPost("/users", CreateUser);
+var v1 = app.NewVersionedApi().MapGroup("/api/todos");
+v1.MapGet("/{id}", GetTodo);
+var v2 = app.MapGroup("/v2").WithTags("Todos");
+v2.MapDelete("/{id}", DeleteTodo);
+GetGroup().MapGet("/{id}", Lost);
+'''
+    assert _routes_resolved(_scan_aspnet(source, "Program.cs")) == [
+        ("GET", "/api/{id}", False),
+        ("POST", "/admin/users", False),
+        ("GET", "/api/todos/{id}", False),
+        ("DELETE", "/v2/{id}", False),
+        ("GET", "/{id}", True),
+    ]
+
+
+def test_conventional_controllers_skip_methods_that_are_not_actions():
+    # #576 review: override methods and Dispose are not actions, and a plain class named
+    # *Controller in a file without ASP.NET Core MVC is not a controller
+    source = '''using Microsoft.AspNetCore.Mvc;
+
+public class HomeController : Controller
+{
+    public IActionResult Index() => View();
+    public override void OnActionExecuting(ActionExecutingContext context) { }
+    public void Dispose() { }
+}
+'''
+    assert _routes_resolved(_scan_aspnet(source, "HomeController.cs")) == [
+        ("ANY", "/Home/Index", True),
+    ]
+    plain = '''
+public class DeviceController
+{
+    public void TurnOn() { }
+}
+'''
+    assert _scan_aspnet(plain, "DeviceController.cs") == []
+    with_mvc = "using Microsoft.AspNetCore.Mvc;\n" + plain
+    assert _routes_resolved(_scan_aspnet(with_mvc, "DeviceController.cs")) == [
+        ("ANY", "/Device/TurnOn", True),
+    ]
