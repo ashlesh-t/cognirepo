@@ -69,6 +69,8 @@ def _print_results(results):
                 print(r.get("text", r))
                 if "importance" in r:
                     print("  importance:", r["importance"])
+                if r.get("archived"):
+                    print("  archived: yes (moved out by prune --archive)")
             else:
                 print(r)
     else:
@@ -144,7 +146,7 @@ def _direct_store(text, source, global_scope=False):
     return store_memory(text, source)
 
 
-def _direct_retrieve(query, top_k, global_scope=False):
+def _direct_retrieve(query, top_k, global_scope=False, include_archived=False):
     """Call retrieve_memory tool directly."""
     from data.memory.user_memory import record_action  # pylint: disable=import-outside-toplevel
     if global_scope:
@@ -162,7 +164,7 @@ def _direct_retrieve(query, top_k, global_scope=False):
         return results[:top_k]
     from interface.tools.retrieve_memory import retrieve_memory  # pylint: disable=import-outside-toplevel
     record_action("retrieve")
-    return retrieve_memory(query, top_k)
+    return retrieve_memory(query, top_k, include_archived=include_archived)
 
 
 def _direct_search(query):
@@ -672,6 +674,15 @@ def _cmd_coverage() -> int:
     return 0
 
 
+def _warn_if_foreign_store(index_data: dict) -> None:
+    """Warn on stderr when the local .cognirepo/ was copied from another repo (#558)."""
+    from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+    from core.config.paths import get_cognirepo_dir  # pylint: disable=import-outside-toplevel
+    warning = foreign_store_warning(index_data, get_cognirepo_dir())
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
 def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: bool = False) -> int:
     """
     Run system health checks. Returns exit code 0 (all pass) or 1 (any fail).
@@ -881,6 +892,11 @@ def _cmd_doctor(verbose: bool = False, release_check: bool = False, as_json: boo
                 _ast_data = json.load(_af)
             _ast_files = _ast_data.get("files", {})
             _sym_count = sum(len(v.get("symbols", [])) for v in _ast_files.values())
+            from intelligence.indexer.store_origin import foreign_store_warning  # pylint: disable=import-outside-toplevel
+            from core.config.paths import get_cognirepo_dir as _store_dir  # pylint: disable=import-outside-toplevel
+            _foreign = foreign_store_warning(_ast_data, _store_dir())
+            if _foreign:
+                _warn(f"AST index — {_foreign.rsplit(' Run: ', 1)[0]}", "Run: cognirepo index-repo .")
             if _sym_count == 0 and len(_ast_files) > 0:
                 _warn(
                     f"FAISS (AST indexing) — {len(_ast_files)} files indexed but 0 symbols parsed."
@@ -2492,6 +2508,98 @@ def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
     if not results:
         print("  nothing to migrate")
     return 1 if any(r.action in ("failed", "skipped") for r in results) else 0
+
+
+def _cmd_keys_prune(delete: bool = False, assume_yes: bool = False, ids: "list[str] | None" = None) -> int:
+    """List (and with --delete remove) keychain entries left by deleted projects (#560).
+
+    Dry run by default. A key is removed only when every store recorded for it is certainly gone;
+    a store that is only unreachable (unplugged drive, unmounted share, unreadable folder) keeps its
+    key out of a bulk delete, and ids without a record are removed only when named with --id.
+    Exit 1 on a refusal, an unknown id, an unanswerable prompt or a failure.
+    """
+    from core.security import key_owners  # pylint: disable=import-outside-toplevel
+    try:
+        candidates = key_owners.find_candidates()
+        unrecorded = key_owners.find_unrecorded()
+    except ImportError as exc:
+        print(str(exc))
+        return 1
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"could not read the keychain: {exc}")
+        return 1
+    orphans = [c for c in candidates if not c.unreachable]
+    unreachable = [c for c in candidates if c.unreachable]
+
+    warned: list[str] = []
+    if ids:
+        targets = []
+        problems = 0
+        for key_id in dict.fromkeys(ids):
+            reason = key_owners.refusal(key_id)
+            if reason:
+                print(f"  kept       {key_id}  ({reason})")
+                problems += 1
+            else:
+                try:
+                    present = key_owners.has_entry(key_id)
+                except Exception as exc:  # pylint: disable=broad-except
+                    print(f"could not read the keychain: {exc}")
+                    return 1
+                if not present:
+                    print(f"  not found  {key_id}  (no such entry in the keychain; check the id)")
+                    problems += 1
+                    continue
+                targets.append(key_id)
+                if key_owners.unreachable_stores(key_id):
+                    warned.append(key_id)
+        if problems:
+            return 1
+    else:
+        targets = [o.key_id for o in orphans]
+
+    for o in orphans:
+        print(f"  orphaned   {o.key_id}  (store gone: {', '.join(o.stores)})")
+    for o in unreachable:
+        print(f"  unreachable {o.key_id}  (cannot confirm the store is gone: {', '.join(o.stores)}; "
+              "a drive or share may be unmounted. Kept by --delete; remove only with --id)")
+    if unrecorded is None:
+        print("  this keyring backend cannot list its entries, so keys made before owners were recorded "
+              "are not shown; remove one by name with --id")
+    else:
+        for key_id in unrecorded:
+            print(f"  unknown    {key_id}  (no owner on record; remove only with --id if you are sure "
+                  "its project is gone)")
+    if not candidates and not unrecorded:
+        print("  no orphaned keys")
+    if not targets:
+        return 0
+    caution = (" Data encrypted with a removed key can never be read again. A project that was moved "
+               "must be opened at its new path first, or its key looks orphaned.")
+    if warned:
+        caution += (f" {len(warned)} of them belong to a store that may only be unreachable "
+                    "(a drive or share not mounted): mount it first if it still exists.")
+    if not delete:
+        print(f"\n{len(targets)} key(s) can be removed. Run with --delete to remove them.{caution}")
+        return 0
+    if not assume_yes:
+        try:
+            answer = input(f"Remove {len(targets)} key(s) from the keychain?{caution} [y/N] ").strip().lower()
+        except EOFError:
+            print("\nnothing removed: no terminal to confirm; add --yes to remove without asking")
+            return 1
+        if answer not in ("y", "yes"):
+            print("nothing removed")
+            return 0
+    failed = 0
+    for key_id in targets:
+        try:
+            key_owners.delete_key(key_id)
+            print(f"  removed    {key_id}")
+        except Exception as exc:  # pylint: disable=broad-except
+            failed += 1
+            print(f"  failed     {key_id}  ({exc})")
+    return 1 if failed else 0
 
 
 def _cmd_prime(as_json: bool = False) -> None:
@@ -4567,6 +4675,9 @@ def _main():
                        help="Maximum result count (positive integer, default %(default)s)")
     p_ret.add_argument("--global", dest="global_scope", action="store_true",
                        help="Search ~/.cognirepo/ user store instead of project store")
+    p_ret.add_argument("--include-archived", action="store_true",
+                       help="Also list memories moved out by `prune --archive` (keyword match, "
+                            "marked archived)")
 
     # user-prefs
     p_prefs = sub.add_parser("user-prefs", help="View/set global user preferences (~/.cognirepo/)")
@@ -4954,6 +5065,19 @@ def _main():
     p_encstores.add_argument("--dry-run", action="store_true", default=False,
                              help="Show what would change without writing.")
 
+    # keys — keychain entries left behind by deleted projects (#560)
+    p_keys = sub.add_parser("keys", help="Manage encryption keys in the OS keychain")
+    keys_sub = p_keys.add_subparsers(dest="keys_command")
+    p_keys_prune = keys_sub.add_parser(
+        "prune", help="List keys whose project store is gone; --delete removes them after confirmation")
+    p_keys_prune.add_argument("--delete", action="store_true", default=False,
+                              help="Remove the listed orphaned keys (asks first).")
+    p_keys_prune.add_argument("--yes", action="store_true", default=False,
+                              help="With --delete: do not ask for confirmation.")
+    p_keys_prune.add_argument("--id", dest="ids", action="append", metavar="KEY_ID",
+                              help="Remove only this key id (repeatable); also how to remove a key "
+                                   "made before owners were recorded.")
+
     # insights — repo-history HTML report (COGNIREPO-300)
     p_insights = sub.add_parser("insights", help="Generate/update the repo insights HTML report")
     p_insights.add_argument("--since", default="90d", type=_valid_since, help="History window, e.g. 90d, 12w, 6m, 1y, or YYYY-MM-DD (default: 90d)")
@@ -5271,7 +5395,7 @@ def _main():
 
     # ── init guard: require .cognirepo/config.json for all storage commands ──
     _INIT_EXEMPT = {"init", "setup", "doctor", "migrate-config", "setup-env", "metrics",
-                    "list", "delete", "ui", "repos", "daemon", "agents", "models", None}
+                    "list", "delete", "ui", "repos", "daemon", "agents", "models", "keys", None}
     if args.command not in _INIT_EXEMPT:
         import pathlib  # pylint: disable=import-outside-toplevel
         from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
@@ -5827,6 +5951,12 @@ def _main():
         _cmd_prime(as_json=getattr(args, "json", False))
         return
 
+    if args.command == "keys":
+        if args.keys_command != "prune":
+            p_keys.print_help()
+            sys.exit(1)
+        sys.exit(_cmd_keys_prune(delete=args.delete, assume_yes=args.yes, ids=args.ids))
+
     if args.command == "encrypt-stores":
         sys.exit(_cmd_encrypt_stores(decrypt=args.decrypt, dry_run=args.dry_run))
 
@@ -6156,7 +6286,12 @@ def _main():
         elif args.command == "retrieve-memory":
             if not (args.query or "").strip():
                 _exit_empty_text("Search query", 'cognirepo retrieve-memory "what you are looking for"')
-            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False))
+            if getattr(args, "global_scope", False) and getattr(args, "include_archived", False):
+                print("--include-archived searches the project store's archive; it cannot be "
+                      "combined with --global", file=sys.stderr)
+                sys.exit(2)
+            results = _direct_retrieve(args.query, args.top_k, getattr(args, "global_scope", False),
+                                       getattr(args, "include_archived", False))
             _print_results(results)
             if not results:
                 _maybe_tip_index_repo()
@@ -6224,6 +6359,7 @@ def _main():
                 _print_results(_srv.episodic_search(args.query, limit=args.limit))
             elif args.command == "lookup-symbol":
                 _locs = _srv.lookup_symbol(args.name, include_org=args.include_org)
+                _warn_if_foreign_store(_srv._get_indexer().index_data)  # pylint: disable=protected-access
                 for _loc in _locs:
                     if "hint" in _loc:  # a miss: the tool says what to do next (COG-35)
                         print(_loc["hint"])

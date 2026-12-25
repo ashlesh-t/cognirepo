@@ -111,7 +111,7 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). Linking a second kind between the same two repos keeps the first. |
 | `unlink-repos REPO_A REPO_B` | Remove the edge between two repos, in both stored directions (argument order does not matter). `--type` removes only that edge kind. Exits non-zero if there is no such edge. |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
-| `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
+| `rewire` | Re-run cross-service `CALLS_API` detection (HTTP calls and gRPC stubs) for every indexed repo (run it after indexing all services). gRPC services are found at index time, so a service indexed before gRPC support needs one `cognirepo index-repo .` before `rewire` can link it |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
 
 **Examples:**
@@ -158,6 +158,8 @@ cognirepo doctor [OPTIONS]
 
 `doctor` also reports whether the **embedding model** (`sentence-transformers/all-MiniLM-L6-v2`) is in fastembed's cache, with the cache path (`FASTEMBED_CACHE_PATH`, else `<tmp>/fastembed_cache`). It only looks at the disk and never downloads the model. A missing model is a warning (exit `1`), not an error: it is downloaded on first use, which `index-repo` does unless `--no-embed` is given.
 
+`doctor` warns when the **`.cognirepo/` store looks copied from another repository**: the AST index was built in another directory, and most of the indexed files it checks (up to 50) are not in this repo. A moved repo, whose files are all still there, does not warn, including one indexed with `index-repo <subdir>`. The fix is `cognirepo index-repo .`: on a copied store it (like any full index, including the one `cognirepo init` runs) first removes the other repository's code graph (file, function, class and endpoint nodes) and its pending Tier 2 queue, then rebuilds the index and graph for this repo. A store chosen with `COGNIREPO_DIR` is never reported as copied, since it may live outside the repo. Memories, episodes and learnings copied with the store are kept; for a clean store, delete `.cognirepo/` and run `cognirepo init`. `lookup-symbol` prints the same warning on stderr.
+
 `doctor` warns about **stale cognirepo processes** (Linux): a watcher/indexer whose working directory was deleted, or a one-shot command (`init`, `index-repo`, …) still running after 6 h, with their combined memory and the `kill` command. Agent `serve` sessions are never reported.
 
 `doctor` also probes the interpreter behind the `cognirepo` on `PATH` (read-only, in a subprocess): with
@@ -179,6 +181,45 @@ project-memory metadata file immediately, rather than on each store's next save.
 decrypted again and compared before it replaces the original; a locked or unverifiable file is left
 untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
 Exit code 1 if any file failed or was skipped.
+
+---
+
+## cognirepo keys
+
+```
+cognirepo keys prune [--delete] [--yes] [--id KEY_ID ...]
+```
+
+Lists encryption keys in the OS keychain whose project store is gone, so the entries that deleted
+projects leave behind can be removed (#560). Every time a store fetches its key, the store's path is
+recorded in `~/.cognirepo/key_owners.json` (0600; key ids and paths only, never key material). A key
+is **orphaned** only when every store recorded for it is certainly gone: the folder that should hold
+the store can be read, is not empty and the store is not in it, or the project folder is missing
+from a parent folder that can be read and is not empty. Any other missing store is listed as
+**unreachable**: an unplugged drive, an unmounted network share or encrypted home, a folder you cannot
+read, an empty mount point, or an empty project folder (what a project that is itself a mount point,
+such as `sshfs host:/srv/app ~/app`, leaves behind when unmounted). A store whose project folder was a
+mount point when it was recorded is never counted as gone, even if the folder has disappeared. `--delete` never removes an unreachable key; mount the drive first, or name the key with
+`--id` if you are sure its project is gone.
+
+| Flag | Effect |
+|------|--------|
+| *(none)* | Dry run: list orphaned keys, and (where the keyring can list its entries) keys with no owner on record. Nothing is removed. |
+| `--delete` | Remove the orphaned keys after a `[y/N]` confirmation. |
+| `--yes` | With `--delete`: skip the confirmation (scripts). Without it and with no terminal (cron, an agent's shell), nothing is removed and the exit code is 1. |
+| `--id KEY_ID` | Act on this key id only (repeatable). The only way to remove a key made before owners were recorded, or one whose store is unreachable (a warning is printed). An id with no keychain entry is reported as `not found` and the exit code is 1; a keychain that cannot be read (locked, no backend) prints a message and exits 1. |
+
+Never removed, even with `--id`: the shared keys (`cognirepo-global-learnings`,
+`cognirepo-project-memory:<org>/<project>`), a key with a recorded store that still exists (a store
+whose `config.json` now names another `project_id` can still hold data under the old key), and the
+`project_id` of any repo in `~/.cognirepo/repos.json`. If you moved a project, open it once with
+CogniRepo at its new path before pruning: a move within a mounted disk cannot be told apart from a
+deletion, and the confirmation prompt says so. Data encrypted with a removed key can never be read again.
+
+Keys made before owners were recorded have no record: on Linux with Secret Service they are listed as
+`unknown`; macOS Keychain and Windows Credential Locker cannot be listed through `keyring`, so remove
+such a key by name with `--id`. Exit code 1 if a key could not be read, was refused, was not found,
+could not be confirmed (no terminal and no `--yes`) or failed to delete.
 
 ---
 
@@ -211,6 +252,7 @@ cognirepo retrieve-memory QUERY [OPTIONS]
 | `QUERY` | Natural language search query. An empty or whitespace-only query is rejected with exit `2` |
 | `--top-k INT` | Maximum result count (positive integer, default 5) |
 | `--global` | Search the global user store |
+| `--include-archived` | Also list memories that `prune --archive` moved to `.cognirepo/archive/`, after the live results and marked `archived: yes`. They have no vectors any more, so up to `--top-k` of them are matched by the words they share with the query. Encrypted archives are decrypted as usual. Cannot be combined with `--global` (exit `2`) |
 
 ---
 
@@ -260,14 +302,15 @@ cognirepo prune [OPTIONS]
 |------|---------|-------------|
 | `--dry-run` | `False` | Show what would be pruned without removing |
 | `--archive` | `False` | Archive pruned entries instead of deleting |
-| `--aggressive` | `False` | Use a lower threshold (0.05) |
-| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.05` |
+| `--aggressive` | `False` | Use a higher threshold (0.30), so it prunes more than the default (0.15) |
+| `--threshold FLOAT` | `0.15` | Prune memories whose score (importance × recency decay) is below this value. Must be between 0 and 1; anything else exits `1` without pruning. `--aggressive` is the same as `--threshold 0.30` |
 | `--verbose` | `False` | List every memory considered (implied by `--dry-run`) |
 | `--json` | `False` | Print the summary as one JSON line (the last line of output); the console parses it. A dry run's summary includes a `preview` of what would be pruned |
 
 The memory store is read, scored and rewritten under one store lock, copying vectors from the existing FAISS index (no
 embedding model needed), so concurrent `store_memory` calls are not lost. It works with `storage.encrypt` on, and archives are
-encrypted too. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
+encrypted too. `retrieve-memory --include-archived` searches archived entries again. `--aggressive` runs once at threshold 0.05 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
+encrypted too. `--aggressive` runs once at threshold 0.30 (it used to run a default-threshold prune first). Exit `75` = store busy. Works on both vector backends (ChromaDB, the default, and FAISS); the dry run on ChromaDB also reports `pruned_by_source`. The ChromaDB path deletes only the exact ids it scored, so a memory stored while it runs is kept; with `--archive` the entries are written before anything is deleted. Exit `1` = invalid threshold, unreadable store, or a delete that did not take effect.
 
 ---
 
@@ -321,7 +364,8 @@ cognirepo ask "QUERY" [OPTIONS]
 | `--top-k N` | `5` | Maximum number of locations for `where is` or callers for `who calls` (positive integer). Truncated answers show the total and how to request all results. |
 
 What it can answer: `where is <symbol>`, `who calls <function>`, `list files`, `graph stats` / `how many nodes`,
-`recent history` / `what did I do`, and how-to questions about CogniRepo (the embedded docs index).
+and `recent history` / `what did I do`. It does not answer how-to questions about CogniRepo itself: see the
+[README](../README.md) and the rest of this reference.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -500,6 +544,8 @@ cognirepo lookup-symbol NAME [OPTIONS]
 |------|---------|-------------|
 | `NAME` | — | Symbol name to look up |
 | `--include-org` | `False` | Also search sibling repos in the same organization |
+
+If the local `.cognirepo/` looks copied from another repository (indexed elsewhere, and most indexed files are missing here), a warning naming the original directory and `cognirepo index-repo .` is printed on stderr before the results. A moved repo does not warn.
 
 ---
 

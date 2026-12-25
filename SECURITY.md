@@ -173,8 +173,8 @@ The following patterns are watched by TruffleHog:
 - Private keys or certificates
 
 ### Pillow and the `fastembed` cap
-Pillow versions before 13.0.0 carry HIGH/CRITICAL CVEs (image-decoding denial of service, among others), but every
-released `fastembed` declares `pillow<13`, so `pip install cognirepo` resolves to Pillow 12.x. The risk is limited:
+Pillow versions before 13.0.0 carry HIGH/CRITICAL CVEs (image-decoding denial of service, among others), and
+`fastembed` releases before 0.10.0 declare `pillow<13`, so an environment that keeps one of them stays on Pillow 12.x. The risk is limited:
 Pillow is there only for `fastembed`'s image-embedding feature, and CogniRepo uses `fastembed.TextEmbedding` alone — it
 never opens, decodes or embeds an image, so none of the vulnerable decoders are reachable from CogniRepo.
 
@@ -182,7 +182,11 @@ Our own environments are nonetheless on the fixed version: `requirements.txt` pi
 audit and the Docker image run `pip install --no-deps "pillow>=13.0.0"` after installing the package. We checked that
 `fastembed` 0.8.0 imports and embeds text correctly under Pillow 13 (its only Pillow calls are `Image.open`, `fromarray`,
 `new` and `Resampling`). To get the fix in your own install: `pip install --no-deps "pillow>=13.0.0"` (pip will print a
-dependency warning that can be ignored). Those steps can be removed once `fastembed` lifts the cap.
+dependency warning that can be ignored). Those steps can be removed once CogniRepo requires `fastembed>=0.10.0`, which allows Pillow 13.
+
+`CVE-2026-137940` (moderate, published 2026-12-22) affects every Pillow release up to and including 13.0.0 and has
+no fixed release yet. It is a crash in `PIL.ImageMath` integer divide and modulo, which neither CogniRepo nor
+`fastembed` imports, so the CI audit ignores it until Pillow publishes a fix.
 
 ### `filelock` 4.3.0 or newer
 `pyproject.toml` requires `filelock>=4.3.0`, so an installed wheel cannot end up on a release affected by the

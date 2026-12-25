@@ -138,6 +138,13 @@ def repo_root_for(start: str, store: str) -> str:
     return abs_start
 
 
+def store_from_env(store: str) -> bool:
+    """True when *store* is the one named by ``COGNIREPO_DIR``: chosen by the user, not found in
+    the working tree, so the directory holding it need not be the repository (#558)."""
+    env_dir = os.environ.get("COGNIREPO_DIR")
+    return bool(env_dir) and os.path.realpath(env_dir) == os.path.realpath(store)
+
+
 def get_cognirepo_dir() -> str:
     """
     Determine the base directory for .cognirepo storage.

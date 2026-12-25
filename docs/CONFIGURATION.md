@@ -243,8 +243,9 @@ When `storage.encrypt: true`:
 
 1. A Fernet key (AES-128-CBC + HMAC-SHA256) is generated on first `cognirepo init`
 2. Key is stored in the **OS keychain** (never written to disk)
-3. The graph, behaviour model, org graph, episodic log, learnings, org project memory and the local FAISS store's memory text are encrypted. The default Chroma store, vector files and the AST index are **not** — see `SECURITY.md#encryption-at-rest` for the full table (`core/security/coverage.py` is the source of truth). `cognirepo encrypt-stores` migrates learnings/project memory on demand
-4. The `cryptography` package is required: `pip install cognirepo[security]`
+3. Deleting a project leaves its key in the keychain; `cognirepo keys prune` lists the keys whose store is gone and removes them after confirmation (see [CLI reference](CLI_REFERENCE.md#cognirepo-keys))
+4. The graph, behaviour model, org graph, episodic log, learnings, org project memory and the local FAISS store's memory text are encrypted. The default Chroma store, vector files and the AST index are **not** — see `SECURITY.md#encryption-at-rest` for the full table (`core/security/coverage.py` is the source of truth). `cognirepo encrypt-stores` migrates learnings/project memory on demand
+5. The `cryptography` package is required: `pip install cognirepo[security]`
 
 **Keychain backends by platform:**
 | Platform | Backend |
