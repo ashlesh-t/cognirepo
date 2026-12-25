@@ -128,10 +128,11 @@ _PROPOSE_VERBS = (
     "add", "use", "store", "introduce", "create", "keep", "put", "make", "cache", "save",
     "implement", "write", "build", "move", "set", "define", "switch", "enable", "register",
     "persist", "share", "hold", "wrap", "convert", "turn", "rely", "call", "import", "load",
+    "log", "hardcode", "commit", "expose", "send",
 )
 _IRREGULAR_FORMS = {
     "make": ("made",), "build": ("built",), "hold": ("held",), "keep": ("kept",),
-    "write": ("wrote", "written"),
+    "write": ("wrote", "written"), "send": ("sent",),
 }
 
 
@@ -151,7 +152,7 @@ _VERB_WORDS = frozenset(form for verb in _PROPOSE_VERBS for form in _inflections
 _VERB_FORMS = r"(?:" + "|".join(sorted(_VERB_WORDS, key=len, reverse=True)) + r")"
 _PROHIBITION = re.compile(
     r"^\s*(?:never|don\'?t|do\s+not|must\s+not|should\s+not|shouldn\'?t|avoid|no|stop)\s+"
-    r"(?:" + _VERB_FORMS + r"\s+(?:(?:to|on|in)\s+)?)?"
+    r"(?:(?P<verb>" + _VERB_FORMS + r")\s+(?:(?:to|on|in)\s+)?)?"
     r"(?P<phrase>.+)$",
     re.IGNORECASE,
 )
@@ -162,6 +163,13 @@ _ACTION_START = re.compile(
     r"(?:" + "|".join(_PROPOSE_VERBS) + r")\b",
     re.IGNORECASE,
 )
+# The instruction's opening word, for a decision worded with a verb that is not in
+# _PROPOSE_VERBS: "never obfuscate error messages" is contradicted by an instruction that
+# opens with the same verb, "obfuscate the error messages" (#581 review).
+_LEAD_WORD = re.compile(
+    r"^\s*(?:(?:please|just|let\'?s|let\s+us|we\s+should|i\s+want\s+to)\s+)*([A-Za-z][\w-]*)\b",
+    re.IGNORECASE,
+)
 # Where the forbidden thing ends: a clause break, the approved alternative ("..., use JSON",
 # "... instead"), a reason, or the first preposition. A break word only counts as a whole word
 # ("in-memory caches" is not cut at "in") and never at the very start of the phrase.
@@ -170,13 +178,13 @@ _ALTERNATIVE_WORDS = "but|instead|because|since|unless|except|use|using|prefer|r
 _PREPOSITIONS = ("to|in|into|inside|within|on|at|from|for|across|between|with|via|over|under|"
                  "throughout|outside")
 _PHRASE_END = re.compile(
-    r"[,;:.!?()]|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS + "|" + _PREPOSITIONS + "|when|where|if"),
+    r"[,;:!?()]|\.(?!\w)|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS + "|" + _PREPOSITIONS + "|when|where|if"),
     re.IGNORECASE,
 )
 # The clause of the forbidden phrase that concepts are read from: up to a clause break, the
 # approved alternative or a reason, so "never use pickle, use a global cache" is not global state.
 _CLAUSE_END = re.compile(
-    r"[,;:.!?()]|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS),
+    r"[,;:!?()]|\.(?!\w)|\s[-\u2013\u2014]\s|" + _BREAK.format(_ALTERNATIVE_WORDS),
     re.IGNORECASE,
 )
 _PREPOSITION = re.compile(r"^(?:" + _PREPOSITIONS + r")$", re.IGNORECASE)
@@ -219,7 +227,13 @@ _CONCEPT_PATTERNS = {
 }
 _STOPWORDS = frozenset({"the", "and", "for", "any", "all", "new", "with", "into", "from", "our", "this",
                         "that", "its", "their", "more", "some"})
-_WORD = re.compile(r"[\w'-]+")
+# A dotted name such as yaml.load or os.system is one word, so "don't use yaml.load" forbids
+# yaml.load and not yaml (#581 review); a sentence's final dot is not part of a word.
+_WORD = re.compile(r"[\w'-]+(?:\.[\w'-]+)*")
+# Scope words that only mean "anywhere": "never use pickle in this codebase" names no place.
+_GENERIC_SCOPES = frozenset({"project", "codebase", "repo", "repository", "code", "source",
+                             "anything", "anywhere", "everywhere", "app", "application", "here",
+                             "general", "production", "prod"})
 
 
 def _norm(word: str) -> str:
@@ -255,16 +269,33 @@ def _forbidden_context(phrase: str) -> set[str]:
     _, brk, rest = _cut(phrase, _PHRASE_END)
     if not _PREPOSITION.match(brk):
         return set()
-    return _content_words(_cut(rest, _CLAUSE_END)[0])
+    return _content_words(_cut(rest, _CLAUSE_END)[0]) - {_norm(w) for w in _GENERIC_SCOPES}
 
 
-def _instruction_words(instruction: str) -> list[str]:
+def _action_end(instruction: str, decision_verb: str = "") -> int | None:
+    """Where the instruction's opening verb ends, or None when it does not open with an action.
+
+    A proposing verb always counts. ``decision_verb`` is the decision's own leading verb when it
+    is not one of those ("hardcode" in "never hardcode API keys"), and an instruction that
+    opens with that same word counts too.
+    """
+    start = _ACTION_START.search(instruction)
+    if start:
+        return start.end()
+    lead = _LEAD_WORD.match(instruction)
+    if lead and decision_verb and lead.group(1).lower() == decision_verb.lower():
+        return lead.end()
+    return None
+
+
+def _instruction_words(instruction: str, end: int | None = None) -> list[str]:
     """The instruction's words after its opening verb, so "cache the results" does not offer
     the noun "cache" (#581 review). Empty when the instruction does not open with an action."""
-    start = _ACTION_START.search(instruction)
-    if not start:
+    if end is None:
+        end = _action_end(instruction)
+    if end is None:
         return []
-    return [w.lower() for w in _WORD.findall(instruction[start.end():])]
+    return [w.lower() for w in _WORD.findall(instruction[end:])]
 
 
 def _negated(words: list[str], index: int) -> bool:
@@ -273,14 +304,21 @@ def _negated(words: list[str], index: int) -> bool:
     return any(w in _NEGATORS or w.endswith("n't") for w in before)
 
 
-def _proposes_words(instruction: str, wanted: set[str]) -> bool:
+def _proposes_words(instruction: str, wanted: set[str], end: int | None = None) -> bool:
     """Every forbidden word appears in the instruction, and not only under a negation."""
-    words = _instruction_words(instruction)
+    words = _instruction_words(instruction, end)
     normed = [_norm(w) for w in words]
     if not wanted or not wanted <= set(normed):
         return False
     first = min(wanted, key=normed.index)
     return any(not _negated(words, i) for i, w in enumerate(normed) if w == first)
+
+
+def _names_place(instruction: str, context: set[str], end: int | None) -> bool:
+    """The instruction names one of the decision's place words, and not only under a
+    negation: "write logs to stderr, not stdout" does not name stdout (#581 review)."""
+    words = _instruction_words(instruction, end)
+    return any(_norm(w) in context and not _negated(words, i) for i, w in enumerate(words))
 
 
 def _proposed_concepts(text: str) -> set[str]:
@@ -333,7 +371,8 @@ _SUGGESTED_ALTERNATIVE = (
 
 def _prohibition_matches(instruction: str, decisions: list[dict]) -> list[dict]:
     """Prohibitive decisions whose forbidden thing the instruction proposes to do."""
-    if not _ACTION_START.search(instruction):
+    lead = _LEAD_WORD.match(instruction)
+    if not lead:
         return []
     proposed = _proposed_concepts(instruction)
     matches = []
@@ -342,15 +381,26 @@ def _prohibition_matches(instruction: str, decisions: list[dict]) -> list[dict]:
         if not found:
             continue
         phrase = found.group("phrase")
+        decision_verb = ""
+        if not found.group("verb"):
+            # "never hardcode API keys": a leading word the instruction opens with too is the
+            # decision's verb, not part of the forbidden thing.
+            head = re.match(r"([A-Za-z][\w-]*)\s+(\S.*)$", phrase)
+            if head and head.group(1).lower() == lead.group(1).lower():
+                decision_verb, phrase = head.group(1), head.group(2)
+        end = _action_end(instruction, decision_verb)
+        if end is None:
+            continue
         clause = _cut(phrase, _CLAUSE_END)[0]
         wanted = _forbidden_words(phrase)
         context = _forbidden_context(phrase)
         # A decision that names a place is about where: "never store API keys in config files"
         # leaves "store API keys in the keyring" and "store the API keys" alone. The instruction
-        # must then name the place too, whatever the length of the head (#581 reviews).
-        if wanted and context and not context & {_norm(w) for w in _instruction_words(instruction)}:
-            wanted = set()
-        if _proposes_words(instruction, wanted) or proposed & _concepts(clause):
+        # must then name the place too, not negated, whatever the length of the head, and this
+        # holds for concept matches as well (#581 reviews).
+        if context and not _names_place(instruction, context, end):
+            continue
+        if _proposes_words(instruction, wanted, end) or proposed & _concepts(clause):
             matches.append(entry)
     return matches
 
@@ -374,7 +424,9 @@ def _check_decisions(instruction: str) -> list[dict]:
     from data.memory.episodic_memory import _load_readonly, _build_bm25, _tokenize  # pylint: disable=import-outside-toplevel
 
     reversal = bool(_REVERSAL_CUES.search(instruction))
-    if not reversal and not _ACTION_START.search(instruction):
+    # Any instruction that opens with a word may contradict a decision worded with that same
+    # verb ("never obfuscate ..."); _prohibition_matches decides per decision.
+    if not reversal and not _LEAD_WORD.match(instruction):
         return []
 
     data = _load_readonly()

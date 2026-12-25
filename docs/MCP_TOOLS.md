@@ -764,8 +764,9 @@ rules"), or a decision match — the latter gated behind a reversal/replacement 
 ("instead of", "replace", "stop using", ...) in the instruction itself, so an ordinary request
 never even triggers the decision search. A second narrow path covers decisions phrased as a
 prohibition ("never use global state", "don't add ...", "avoid ..."): when the instruction opens
-by proposing an action ("add", "use", "implement", "write", "move", "build", ...) and proposes the
-forbidden thing, the decision is reported too. The forbidden thing is the head of the decision's
+by proposing an action ("add", "use", "implement", "write", "move", "build", "log", "hardcode",
+...), or with the same verb the decision is worded with ("never obfuscate error messages" and
+"obfuscate the error messages"), and proposes the forbidden thing, the decision is reported too. The forbidden thing is the head of the decision's
 phrase: it stops at a clause break, the approved alternative ("never use pickle, use JSON" forbids
 only pickle), a reason, or the first preposition ("never add print statements to the MCP server"
 forbids print statements, so "add a tool to the MCP server" is not flagged). A break word counts only
@@ -776,11 +777,17 @@ skipped, so "cache the parser results" is not a cache. The instruction must cont
 head's content words (singular and plural meet: dependencies/dependency, cookies/cookie,
 caches/cache). When the decision names a place after the preposition ("never store API keys in
 config files", "never write logs to stdout"), the instruction must name the place too, whatever the
-length of the head, so "store API keys in the keyring" and "store the API keys" are not flagged. A match can also come from a term of the same entry in the curated `_CONCEPTS` table in
+length of the head, so "store API keys in the keyring" and "store the API keys" are not flagged.
+A place named only under a negation does not count ("write logs to stderr, not stdout"), and scope
+words that mean "anywhere" (project, codebase, repo, code, app, ...) are not a place, so "never use
+pickle in this codebase" still matches "use pickle to cache the index". A dotted name is one word
+("don't use yaml.load" forbids yaml.load, not yaml.safe_load), and a dot ends the head only when a
+space or the end of the text follows it. A match can also come from a term of the same entry in the curated `_CONCEPTS` table in
 `intelligence/precedent_check.py` ("module-level" counts only before a state-like noun such as
 cache, dict or registry, so "add a module-level docstring" is not global state). A term preceded
 by a negation within four words ("not in a global variable", "never relies on global state",
-"without a singleton") does not count. Decisions that aren't prohibitions never take part in that
+"without a singleton") does not count, and a concept match needs the decision's place as well
+("never use global state in tests" leaves "add a module-level cache to the indexer" alone). Decisions that aren't prohibitions never take part in that
 path, and a decision found by both paths is reported once.
 
 Each decision conflict carries `matched_by` (`"reversal"` or `"prohibition"`) and the recorded

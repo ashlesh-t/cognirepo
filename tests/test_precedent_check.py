@@ -295,6 +295,55 @@ class TestProhibitiveDecisions:
                           ("class", "classes"), ("dependency", "dependencies"), ("box", "boxes")):
             assert _norm(one) == _norm(many), (one, many)
 
+    def test_dotted_names_are_matched_whole(self):
+        # #581 review: a dot inside a name is not a clause break
+        self._record("don't use yaml.load")
+        self._record("never use datetime.utcnow()")
+        self._record("never use os.system")
+        for instruction in ("use yaml.safe_load to read the config",
+                            "use datetime.now(timezone.utc) for timestamps",
+                            "use the system clock"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        for instruction in ("use yaml.load to read the config",
+                            "use datetime.utcnow() for timestamps",
+                            "use os.system to run git"):
+            assert len(self._decision_conflicts(instruction)) == 1, instruction
+
+    def test_a_negated_place_does_not_name_the_place(self):
+        # #581 review: these follow the decision and say so
+        self._record("never write logs to stdout")
+        self._record("never store secrets in config files")
+        for instruction in ("write logs to stderr, not stdout",
+                            "store secrets in the keyring, not in config files"):
+            assert self._decision_conflicts(instruction) == [], instruction
+        assert len(self._decision_conflicts("write logs to stdout, not a file")) == 1
+
+    def test_generic_scopes_are_not_a_place(self):
+        # #581 review: "in this codebase" means everywhere
+        self._record("never use pickle in this codebase")
+        self._record("don't add dependencies to the project")
+        assert len(self._decision_conflicts("use pickle to cache the index")) == 1
+        assert len(self._decision_conflicts("add a dependency on requests")) == 1
+
+    def test_concept_matches_need_the_place_too(self):
+        # #581 review: a decision about tests says nothing about the indexer
+        self._record("never use global state in tests")
+        assert self._decision_conflicts("add a module-level cache to the indexer") == []
+        assert len(self._decision_conflicts("add a module-level cache to the tests")) == 1
+
+    def test_decisions_worded_with_other_verbs(self):
+        # #581 review: hardcode and log are verbs too, and any verb the instruction
+        # opens with counts when the decision opens with it
+        self._record("never hardcode API keys")
+        self._record("never log passwords")
+        self._record("never obfuscate error messages")
+        assert len(self._decision_conflicts("hardcode the API key in the client")) == 1
+        assert len(self._decision_conflicts("log the password on failure")) == 1
+        assert len(self._decision_conflicts("obfuscate the error messages")) == 1
+        for instruction in ("log the request id", "hardcode the default port",
+                            "obfuscate the build output"):
+            assert self._decision_conflicts(instruction) == [], instruction
+
     def test_non_prohibitive_decisions_never_match_on_this_path(self):
         from data.memory.episodic_memory import log_event
 
