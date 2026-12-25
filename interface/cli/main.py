@@ -1880,7 +1880,7 @@ def _cmd_status() -> None:
                     _cfg_path2 = get_path("config.json")
                     with open(_cfg_path2, encoding="utf-8") as _cfg2f:
                         _cfg2 = json.load(_cfg2f)
-                    if _cfg2.get("storage", {}).get("encrypt"):
+                    if _cfg2.get("storage", {}).get("encrypt") or _sm_raw.startswith(b"gAAAA"):
                         from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
                         _project_id = _cfg2.get("project_id", "")
                         _sm_raw = decrypt_bytes(_sm_raw, get_or_create_key(_project_id))
@@ -2491,7 +2491,7 @@ def _cmd_insights(since: str = "90d") -> None:
 
 
 def _cmd_encrypt_stores(decrypt: bool = False, dry_run: bool = False) -> int:
-    """Verified in-place (de)encryption of learnings + project memory. Exit 1 on any failure."""
+    """Verified in-place (de)encryption of every encrypted store. Exit 1 on any failure."""
     from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
     from core.security.migrate import migrate  # pylint: disable=import-outside-toplevel
     enabled = get_storage_config()[0]
@@ -2943,6 +2943,12 @@ def _incremental_index(files: "list[str]", mode: str, embed: bool) -> int:
     # purge it once the grace window passes (a delete+create "atomic save" never gets purged).
     deleted = [r for r in files if not os.path.exists(os.path.abspath(r))]
     files = [r for r in files if r not in deleted]
+    # The same dependency dirs a full index skips (COG-135): a tracked vendor/x.py stays out.
+    from intelligence.indexer.ast_indexer import _effective_skip_dirs, _filter_skip_dirs  # pylint: disable=import-outside-toplevel
+    skip = _effective_skip_dirs(git_tracked=os.path.exists(".git"))
+    by_rel = {os.path.relpath(os.path.abspath(r)).replace(os.sep, "/"): r for r in files}
+    wanted = _filter_skip_dirs(set(by_rel), skip)
+    files = [r for rel, r in by_rel.items() if rel in wanted]
     from intelligence.indexer import tombstones  # pylint: disable=import-outside-toplevel
     tombstones.mark(r for r in deleted if r in indexer.index_data.get("files", {}))
     progress = _ProgressFile(os.environ.get("COGNIREPO_PROGRESS_FILE"), len(files))   # set by the UI only (#211)
@@ -4175,8 +4181,9 @@ def _cmd_update_directives() -> int:
     """Regenerate all agent directive files from the current STD_PROMPTS templates.
 
     Detects which agents are present in the project and re-runs setup_mcp for each,
-    overwriting CLAUDE.md, GEMINI.md, .cursor/rules/cognirepo.mdc, and
-    .github/copilot-instructions.md with the latest template content.
+    refreshing CLAUDE.md, COGNIREPO.md, .cursor/rules/cognirepo.mdc, and
+    .github/copilot-instructions.md with the latest template content. The user's own text in the
+    Markdown files is kept.
     """
     import shutil  # pylint: disable=import-outside-toplevel
     from pathlib import Path  # pylint: disable=import-outside-toplevel
@@ -5058,7 +5065,7 @@ def _main():
     # encrypt-stores — explicit, verified (de)encryption of the JSON stores (#186)
     p_encstores = sub.add_parser(
         "encrypt-stores",
-        help="Encrypt (or --decrypt) learnings and project memory now, verifying every file first",
+        help="Encrypt (or --decrypt) this repo's stores, learnings and project memory now, verifying every file first",
     )
     p_encstores.add_argument("--decrypt", action="store_true", default=False,
                              help="Write the stores back as plaintext (needs the key).")

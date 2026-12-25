@@ -13,6 +13,7 @@ are always code symbols, never episodic chat log entries.
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -37,6 +38,21 @@ _LANG_EXTENSIONS: dict[str, set[str]] = {
     "c":          {".c", ".h"},
     "php":        {".php"},
 }
+
+MAX_TOP_K = 50
+
+logger = logging.getLogger(__name__)
+
+
+def _indexed_languages(faiss_meta: list[dict]) -> list[str]:
+    """Return the sorted language labels that have at least one indexed file."""
+    indexed_extensions = {
+        Path(entry.get("file", "")).suffix.lower() for entry in faiss_meta
+    }
+    return sorted(
+        label for label, extensions in _LANG_EXTENSIONS.items()
+        if extensions & indexed_extensions
+    )
 
 
 def _lang_extensions(language: str | None) -> set[str] | None:
@@ -63,7 +79,20 @@ def semantic_search_code(
     Returns
     -------
     List of dicts: [{name, type, file, line, score, language, docstring}]
+
+    Raises
+    ------
+    ValueError if top_k is below 1 or language is not one of the indexed languages.
+    top_k above MAX_TOP_K is clamped to MAX_TOP_K (and a warning is logged).
     """
+    if top_k < 1:
+        raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}, got {top_k}.")
+    clamped_from = None
+    if top_k > MAX_TOP_K:
+        clamped_from = top_k
+        logger.warning("top_k=%d is above the cap, clamping to %d", top_k, MAX_TOP_K)
+        top_k = MAX_TOP_K
+
     if not query or not query.strip():
         raise ValueError("Query must not be empty.")
 
@@ -75,6 +104,14 @@ def semantic_search_code(
 
     if indexer.faiss_index is None or indexer.faiss_index.ntotal == 0:
         return []
+
+    if language:
+        indexed_languages = _indexed_languages(indexer.faiss_meta)
+        if language.lower() not in indexed_languages:
+            raise ValueError(
+                f"language {language!r} is not indexed. "
+                f"Indexed languages: {', '.join(indexed_languages) or 'none'}."
+            )
 
     query_vec = encode_with_timeout(query).astype("float32")
     query_batch = np.array([query_vec], dtype="float32")
@@ -139,7 +176,10 @@ def semantic_search_code(
 
     # sort by score descending (already approximately sorted by FAISS, but re-sort after filter)
     results.sort(key=lambda r: r["score"], reverse=True)
-    return results[:top_k]
+    results = results[:top_k]
+    if clamped_from is not None and results:
+        results[0]["note"] = f"top_k={clamped_from} is above the cap; only the best {MAX_TOP_K} are returned."
+    return results
 
 
 if __name__ == "__main__":

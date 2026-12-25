@@ -103,6 +103,9 @@ def _read_store(path: str) -> list:
             raw = decrypt_bytes(raw, get_or_create_key(project_id))
         except Exception:  # InvalidToken — file predates encryption; migrate on next save
             pass
+    if not encrypt and looks_encrypted(raw):   # ciphertext is read even after storage.encrypt was turned off (COG-98)
+        from core.security.store_crypto import decode_store  # pylint: disable=import-outside-toplevel
+        raw = decode_store(raw, path)
     try:
         return json.loads(raw)
     except ValueError:

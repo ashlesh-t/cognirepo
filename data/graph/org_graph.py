@@ -35,6 +35,8 @@ from typing import Literal
 import networkx as nx
 from core.config.atomic import atomic_write
 from core.config.lock import StoreBusy
+from core.config.safe_read import StoreUnreadableError, looks_encrypted
+from core.security.store_crypto import decode_store
 
 logger = logging.getLogger(__name__)
 
@@ -131,16 +133,18 @@ class OrgGraph:
             with _org_lock():
                 with open(path, "rb") as f:
                     raw = f.read()
-            from core.security import get_storage_config  # pylint: disable=import-outside-toplevel
-            encrypt, project_id = get_storage_config()
-            if encrypt and project_id:
-                from core.security.encryption import get_or_create_key, decrypt_bytes  # pylint: disable=import-outside-toplevel
-                raw = decrypt_bytes(raw, get_or_create_key(project_id))
+            if looks_encrypted(raw):   # whatever this repo's flag says: the graph is shared by every repo
+                raw = decode_store(raw, path)
             self.G = _upgrade_to_multidigraph(pickle.loads(raw))  # nosec B301
         except StoreBusy:
             # NOT "start fresh": an empty in-memory graph would answer every org query with
             # "no repos" and no error. Let the caller see the retryable busy condition.
             raise
+        except StoreUnreadableError as exc:
+            # Encrypted by another repo's key, or no keyring here. The file is intact and holds every
+            # repo's links: never remove it, and save() refuses to overwrite it.
+            logger.warning("OrgGraph: %s Org links are not visible from this repo.", exc)
+            self.G = nx.MultiDiGraph()
         except FileNotFoundError:
             logger.debug("OrgGraph: no graph file at %s — starting fresh", path)
             self.G = nx.MultiDiGraph()
@@ -211,13 +215,14 @@ class OrgGraph:
                     try:
                         with open(path, "rb") as f:
                             raw_disk = f.read()
-                        if org_key is not None:
-                            from core.security.encryption import decrypt_bytes  # pylint: disable=import-outside-toplevel
-                            raw_disk = decrypt_bytes(raw_disk, org_key)
+                        if looks_encrypted(raw_disk):   # raises if locked: never overwrite what we cannot read
+                            raw_disk = decode_store(raw_disk, path)
                         disk_graph = _upgrade_to_multidigraph(
                             pickle.loads(raw_disk)  # nosec B301 — local file we wrote; optionally decrypted above
                         )
                         self.G = nx.compose(disk_graph, self.G)
+                    except StoreUnreadableError:
+                        raise
                     except Exception:  # pylint: disable=broad-except
                         pass  # disk state unreadable — our in-memory state wins
                 self.G.remove_edges_from(removed or [])

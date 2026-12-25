@@ -219,3 +219,20 @@ def test_find_symbol_path_validates_from_repo_and_to_repo(allowed_roots_env):
 
     ok_res = mcp_server.find_symbol_path("foo", "bar", from_repo=srv, to_repo=srv)
     assert isinstance(ok_res, dict) and ok_res.get("code") != "invalid_repo_path", ok_res
+
+
+@pytest.mark.parametrize("target, expected", [
+    ("registered_repo", []),
+    ("server_repo", ["src/a.py::run"]),
+])
+def test_only_own_repo_hits_are_counted(allowed_roots_env, monkeypatch, target, expected):
+    from data.graph import behaviour_tracker
+    from interface.server import mcp_server
+
+    recorded = []
+    monkeypatch.setattr(behaviour_tracker.BehaviourTracker, "record_query",
+                        lambda self, query_id, query_text, retrieved_symbols, **kw: recorded.extend(retrieved_symbols))
+    monkeypatch.setattr(mcp_server, "_behaviour_enabled", lambda: True)
+    mcp_server._behaviour_record_query(
+        "run", [{"name": "run", "file": "src/a.py", "score": 1.0}], str(allowed_roots_env[target]))
+    assert recorded == expected
