@@ -111,7 +111,7 @@ cognirepo org project unlink ORG PROJECT [PATH]
 | `link-repos REPO_A REPO_B` | Declare a dependency edge: `REPO_A` depends on `REPO_B`. `--type` is the edge kind (`IMPORTS` default, `CALLS_API`, `SHARES_SCHEMA`). Both paths must exist, be directories, be different repos, and already be registered in the org graph (run `cognirepo init` first). Linking a second kind between the same two repos keeps the first. |
 | `unlink-repos REPO_A REPO_B` | Remove the edge between two repos, in both stored directions (argument order does not matter). `--type` removes only that edge kind. Exits non-zero if there is no such edge. |
 | `graph` | Print the org dependency graph; `--json` for machine-readable output |
-| `rewire` | Re-run cross-service `CALLS_API` detection for every indexed repo (run it after indexing all services) |
+| `rewire` | Re-run cross-service `CALLS_API` detection (HTTP calls and gRPC stubs) for every indexed repo (run it after indexing all services). gRPC services are found at index time, so a service indexed before gRPC support needs one `cognirepo index-repo .` before `rewire` can link it |
 | `project …` | Manage projects within an organization: `create` (with `--description`), `list`, `link`, `unlink` |
 
 **Examples:**
@@ -181,6 +181,45 @@ project-memory metadata file immediately, rather than on each store's next save.
 decrypted again and compared before it replaces the original; a locked or unverifiable file is left
 untouched and reported. Encrypting requires `storage.encrypt: true` (otherwise the next save would undo it).
 Exit code 1 if any file failed or was skipped.
+
+---
+
+## cognirepo keys
+
+```
+cognirepo keys prune [--delete] [--yes] [--id KEY_ID ...]
+```
+
+Lists encryption keys in the OS keychain whose project store is gone, so the entries that deleted
+projects leave behind can be removed (#560). Every time a store fetches its key, the store's path is
+recorded in `~/.cognirepo/key_owners.json` (0600; key ids and paths only, never key material). A key
+is **orphaned** only when every store recorded for it is certainly gone: the folder that should hold
+the store can be read, is not empty and the store is not in it, or the project folder is missing
+from a parent folder that can be read and is not empty. Any other missing store is listed as
+**unreachable**: an unplugged drive, an unmounted network share or encrypted home, a folder you cannot
+read, an empty mount point, or an empty project folder (what a project that is itself a mount point,
+such as `sshfs host:/srv/app ~/app`, leaves behind when unmounted). A store whose project folder was a
+mount point when it was recorded is never counted as gone, even if the folder has disappeared. `--delete` never removes an unreachable key; mount the drive first, or name the key with
+`--id` if you are sure its project is gone.
+
+| Flag | Effect |
+|------|--------|
+| *(none)* | Dry run: list orphaned keys, and (where the keyring can list its entries) keys with no owner on record. Nothing is removed. |
+| `--delete` | Remove the orphaned keys after a `[y/N]` confirmation. |
+| `--yes` | With `--delete`: skip the confirmation (scripts). Without it and with no terminal (cron, an agent's shell), nothing is removed and the exit code is 1. |
+| `--id KEY_ID` | Act on this key id only (repeatable). The only way to remove a key made before owners were recorded, or one whose store is unreachable (a warning is printed). An id with no keychain entry is reported as `not found` and the exit code is 1; a keychain that cannot be read (locked, no backend) prints a message and exits 1. |
+
+Never removed, even with `--id`: the shared keys (`cognirepo-global-learnings`,
+`cognirepo-project-memory:<org>/<project>`), a key with a recorded store that still exists (a store
+whose `config.json` now names another `project_id` can still hold data under the old key), and the
+`project_id` of any repo in `~/.cognirepo/repos.json`. If you moved a project, open it once with
+CogniRepo at its new path before pruning: a move within a mounted disk cannot be told apart from a
+deletion, and the confirmation prompt says so. Data encrypted with a removed key can never be read again.
+
+Keys made before owners were recorded have no record: on Linux with Secret Service they are listed as
+`unknown`; macOS Keychain and Windows Credential Locker cannot be listed through `keyring`, so remove
+such a key by name with `--id`. Exit code 1 if a key could not be read, was refused, was not found,
+could not be confirmed (no terminal and no `--yes`) or failed to delete.
 
 ---
 

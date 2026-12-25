@@ -350,6 +350,10 @@ def scan_endpoints(repo_root: str) -> dict:
             except Exception as exc:  # pylint: disable=broad-except
                 log.debug("endpoint_scanner: skip %s: %s", rel_path, exc)
 
+    # gRPC services this repo implements (#553): every source file, not only route-like names.
+    from intelligence.indexer.grpc_scanner import scan_repo_servers  # pylint: disable=import-outside-toplevel
+    all_endpoints.extend(scan_repo_servers(repo_root, _skip_dirs))
+
     result = {
         "endpoints": all_endpoints,
         "scanned_at": datetime.now(timezone.utc).isoformat(),
