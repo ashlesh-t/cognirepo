@@ -82,6 +82,7 @@ class TestCatchUp:
         _touch(repo / "new.py")
         handler = mock.MagicMock(repo_root=str(repo))
         handler.indexer.index_data = {"files": {"gone.py": {"indexed_at": _ts(-5)}}}
+        handler._remove_unwanted_indexed.return_value = 0     # nothing indexed is ignored now (#449)
         assert file_watcher.catch_up(handler) == 2
         calls = sorted((c.args[0], os.path.basename(c.args[1])) for c in handler._queue.call_args_list)
         assert calls == [("reindex", "new.py"), ("remove", "gone.py")]
