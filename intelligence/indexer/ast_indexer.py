@@ -916,6 +916,25 @@ def _function_symbol(name: str, node, calls: list[str], *, docstring: str = "",
     }
 
 
+def _ts_assignment_function_name(node, source: bytes) -> str | None:
+    """Return the property name targeted by a JavaScript/TypeScript assignment.
+
+    Tree-sitter represents ``obj.handler = () => ...`` as an
+    ``assignment_expression``.  The function value has no ``name`` field, so use
+    the member's property identifier as its symbol name.
+    """
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or right is None or right.type not in ("arrow_function", "function_expression"):
+        return None
+    if left.type != "member_expression":
+        return None
+    property_node = left.child_by_field_name("property")
+    if property_node is None or property_node.is_missing:
+        return None
+    return _ts_text(property_node, source)
+
+
 def _swift_property_symbols(node, source: bytes, lang: str) -> list[dict]:
     """FUNCTION symbols for Swift computed properties and properties with observers.
 
@@ -1189,6 +1208,22 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
     prop_builder = _PROPERTY_SYMBOL_BUILDERS.get(lang) if node.type == "property_declaration" else None
     if prop_builder is not None:
         out.extend(prop_builder(node, source, lang))
+    elif node.type == "assignment_expression":
+        # JavaScript/TypeScript member assignments are function declarations in
+        # practice, although their anonymous function values have no name field.
+        fn_name = _ts_assignment_function_name(node, source)
+        right = node.child_by_field_name("right")
+        # A named function expression already emits its own symbol below.  Do
+        # not add a second symbol for the property alias.
+        if fn_name and right is not None and right.child_by_field_name("name") is None:
+            calls: list[str] = []
+            _ts_collect_calls(right, source, calls)
+            out.append(_function_symbol(
+                fn_name,
+                right,
+                calls,
+                tags=["arrow"] if right.type == "arrow_function" else [],
+            ))
     elif node.type in _TS_FUNCTION_TYPES or node.type in _TS_LANG_FUNCTION_TYPES.get(lang, ()):
         is_cpp_definition = lang == "cpp" and node.type == "function_definition"
         macro_cls_node = _ts_cpp_macro_class_name(node, source) if is_cpp_definition else None
