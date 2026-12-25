@@ -6,7 +6,8 @@
 
 """
 Explicit encrypt / decrypt pass over every store that ``storage.encrypt`` covers: the repo's graph, graph
-journal, episodic log, semantic metadata and behaviour data, learnings, and org project memory.
+journal, episodic log, semantic metadata, behaviour data and prune archive, learnings, org project memory and
+the org graph.
 
 Stores migrate lazily on their next save anyway; this makes the switch complete and
 reversible on demand. Every file is verified before it is replaced:
@@ -15,6 +16,7 @@ so a missing keyring or a bad key aborts that file untouched instead of destroyi
 """
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 from dataclasses import dataclass
@@ -54,8 +56,13 @@ def _repo_targets() -> list[tuple[str, str]]:
     from core.config.paths import get_path  # pylint: disable=import-outside-toplevel
     from core.vector_db.local_vector_db import _read_paths  # pylint: disable=import-outside-toplevel
     from data.graph.behaviour_summary import hook_queue_file_path, summary_file_path  # pylint: disable=import-outside-toplevel
+    from data.graph.org_graph import _graph_path  # pylint: disable=import-outside-toplevel
     queue = hook_queue_file_path()
-    return [
+    archives = sorted(glob.glob(os.path.join(get_path("archive"), "pruned_*.json")))
+    return [(p, "file") for p in archives] + [
+        (get_path("episodic/episodic.json"), "file"),
+        (_graph_path(), "file"),   # shared by every repo; locked here if another repo's key wrote it
+
         (get_path("graph/graph.pkl"), "file"),
         (get_path("graph/graph.journal"), "journal"),
         (get_path("memory/episodic.json"), "file"),
@@ -124,6 +131,7 @@ def _wrong_form(path: str, decrypt: bool) -> bool:
 
 def migrate(*, decrypt: bool = False, dry_run: bool = False) -> list[Result]:
     from core.vector_db.local_vector_db import _read_paths  # pylint: disable=import-outside-toplevel
+    from data.graph.org_graph import _graph_path, _org_lock  # pylint: disable=import-outside-toplevel
     results: list[Result] = []
     lease = WriterLease(get_path("graph/graph.journal"))
     try:
@@ -137,7 +145,7 @@ def migrate(*, decrypt: bool = False, dry_run: bool = False) -> list[Result]:
             if not os.path.exists(path):
                 continue
             try:
-                with store_lock():
+                with _org_lock() if path == _graph_path() else store_lock():
                     with open(path, "rb") as f:
                         raw = f.read()
                     new = _convert(raw, path, fmt, key_id, decrypt)

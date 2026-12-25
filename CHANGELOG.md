@@ -20,7 +20,8 @@ _On `main`, not yet published: `pip install cognirepo` still gives 2.5.0._
 - **`filelock>=4.3.0` is now required (#365).** `requirements.txt` already pinned a fixed version, but `pyproject.toml` still allowed `filelock>=3.12`, so an existing environment could keep a release with known advisories when CogniRepo was installed into it. `pip install` now upgrades it. `SECURITY.md` explains why `COGNIREPO_RUN_DIR` must not be a shared directory.
 
 ### Fixed
-- `encrypt-stores` now encrypts and decrypts the graph, graph journal, episodic log, semantic metadata and behaviour files too, and ciphertext is read with the keychain key even after `storage.encrypt` is turned off (COG-98).
+- `encrypt-stores` now encrypts and decrypts the graph, graph journal, episodic log, semantic metadata and behaviour files, the prune archive and the org graph too, and ciphertext is read with the keychain key even after `storage.encrypt` is turned off (COG-98).
+- A repo that cannot decrypt the shared org graph no longer deletes or overwrites it.
 - **C++ indexing now finds `struct` and `enum` (#519) and `using` / `typedef` aliases (#549).** Run `cognirepo index-repo .` to pick up the new symbols in an existing C++ index.
 - **`semantic_search_code` validates its input (#466).** **Behaviour change:** an empty query, a `top_k` below 1 or a `language` that is not indexed now returns an error, and a `top_k` above the cap is clamped and the response says so.
 - **`cognirepo init` adds `.env` to `.gitignore` (#458)** and keeps the file's line endings.
