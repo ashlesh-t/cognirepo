@@ -373,6 +373,8 @@ _TS_LANG_CLASS_TYPES: dict[str, frozenset[str]] = {
     "ruby": frozenset({"class", "module"}),
     # Kotlin class/interface/enum/data class use class_declaration (shared set)
     "kotlin": frozenset({"object_declaration", "companion_object"}),
+    # C++ struct/enum definitions and type aliases; see _ts_class_names for what counts as one
+    "cpp": frozenset({"struct_specifier", "enum_specifier", "alias_declaration", "type_definition"}),
 }
 
 # Function nodes with no `name` field, named after their keyword token instead.
@@ -982,10 +984,34 @@ def _csharp_property_symbols(node, source: bytes, lang: str) -> list[dict]:
     return [_function_symbol(name, node, calls, tags=["property"])]
 
 
+def _kotlin_property_symbols(node, source: bytes, lang: str) -> list[dict]:
+    """FUNCTION symbol for a Kotlin property whose getter or setter has a body (#522).
+
+    `val total: Int get() = sum()` and `var name = "" set(value) { validate(value) }` become one
+    symbol named `Owner.name` (bare `name` at top level), tagged `property` and carrying the
+    calls from both accessors, as Swift computed properties and C# accessors do. Stored
+    properties and bodiless accessors (`private set`) produce nothing, and calls in the
+    initialiser (`= make()`) or a delegate (`by lazy { … }`) are not attributed, like field
+    initialisers in the other languages.
+    """
+    decl = next((c for c in node.named_children if c.type == "variable_declaration"), None)
+    name_node = next((c for c in decl.named_children if c.type == "identifier"), None) if decl else None
+    bodies = [body for acc in node.named_children if acc.type in ("getter", "setter")
+              for body in acc.named_children if body.type == "function_body"]
+    if name_node is None or not bodies:
+        return []
+    calls: list[str] = []
+    for body in bodies:
+        _ts_collect_calls(body, source, calls)
+    name = _owner_qualified(node, source, lang, _ts_text(name_node, source))
+    return [_function_symbol(name, node, calls, tags=["property"])]
+
+
 # lang → builder for `property_declaration` nodes that should become FUNCTION symbols
 _PROPERTY_SYMBOL_BUILDERS = {
     "swift": _swift_property_symbols,
     "csharp": _csharp_property_symbols,
+    "kotlin": _kotlin_property_symbols,
 }
 
 
@@ -1158,6 +1184,48 @@ def _ts_cpp_init_declarator_function(node, source: bytes):
     return (name, value) if name is not None else (None, None)
 
 
+def _ts_cpp_typedef_name(declarator):
+    """The name a typedef declarator introduces, never a parameter name or an array bound."""
+    while declarator is not None and not declarator.is_missing:
+        if declarator.type == "type_identifier":
+            return declarator
+        inner = declarator.child_by_field_name("declarator")
+        if inner is None and declarator.type in ("parenthesized_declarator", "attributed_declarator",
+                                                 "pointer_declarator", "reference_declarator"):
+            inner = next((c for c in declarator.named_children if c.type != "attribute_declaration"), None)
+        declarator = inner
+    return None
+
+
+def _ts_class_names(node, source: bytes, lang: str):
+    """Yield the names introduced by a class or type declaration."""
+    if lang == "cpp":
+        if node.type == "type_definition":
+            # A single typedef can declare several names, e.g. typedef int A, *B.
+            tag = node.child_by_field_name("type")
+            tag_name = None
+            if tag is not None and tag.child_by_field_name("body") is not None:
+                tag_name = tag.child_by_field_name("name")
+            own = _ts_text(tag_name, source) if tag_name is not None else None
+            for declarator in node.children_by_field_name("declarator"):
+                name = _ts_cpp_typedef_name(declarator)
+                # `typedef struct Node {...} Node;` is one type: the struct already yields it
+                if name is not None and _ts_text(name, source) != own:
+                    yield _ts_text(name, source)
+            return
+        # Without a body these are a use, a forward declaration or an annotation macro, not a definition.
+        if node.type in ("class_specifier", "struct_specifier", "enum_specifier") \
+                and node.child_by_field_name("body") is None:
+            return
+
+    name = node.child_by_field_name("name")
+    if name is not None and not name.is_missing:
+        yield _ts_text(name, source)
+    elif node.type == "companion_object":
+        # Kotlin's implicit name for an unnamed companion object, qualified by its class
+        yield _owner_qualified(node, source, lang, "Companion")
+
+
 def _js_field_name(node, source: bytes, lang: str) -> str | None:
     """Qualify the field with its own class, even inside another class."""
     # The JavaScript grammar uses "property" and both TypeScript grammars use "name".
@@ -1249,17 +1317,9 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                     span=(name_node, node) if is_cpp_definition else None,
                 ))
     elif node.type in _TS_CLASS_TYPES or node.type in _TS_LANG_CLASS_TYPES.get(lang, ()):
-        # In C++, a `class_specifier` without a `body` is an elaborated type specifier,
-        # forward declaration, or a leading annotation macro (handled on its enclosing node).
-        if lang == "cpp" and node.type == "class_specifier" and node.child_by_field_name("body") is None:
-            name_node = None
-        else:
-            name_node = node.child_by_field_name("name")
-        cls_name = _ts_text(name_node, source) if name_node and not name_node.is_missing else None
-        if cls_name is None and node.type == "companion_object":
-            # Kotlin's implicit name for an unnamed companion object, qualified by its class
-            cls_name = _owner_qualified(node, source, lang, "Companion")
-        if cls_name:
+        for cls_name in _ts_class_names(node, source, lang):
+            if not cls_name:
+                continue
             cls_decs = _parent_decs or []
             out.append({
                 "name": cls_name,

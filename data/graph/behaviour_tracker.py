@@ -275,6 +275,7 @@ class BehaviourTracker:
         style = self.data.get("interaction_style", {})
         self._loaded_query_patterns: list = list(style.get("query_patterns", []))
         self._loaded_last_summarized = style.get("last_summarized")
+        self._loaded_error_counts = self._error_counts()
 
     # ── persistence ───────────────────────────────────────────────────────────
 
@@ -411,6 +412,26 @@ class BehaviourTracker:
             log.debug("behaviour.json: dropped %s", dropped)
         return dropped
 
+    def _error_counts(self) -> dict:
+        return {k: int(v.get("count", 0)) for k, v in self.data.get("error_patterns", {}).items()}
+
+    def _merge_error_patterns(self, disk_errors: dict) -> None:
+        """Add what this instance recorded since it loaded to what is on disk now (COG-117)."""
+        loaded = self.__dict__.get("_loaded_error_counts", {})
+        mine_all = self.data.setdefault("error_patterns", {})
+        for name, theirs in disk_errors.items():
+            mine = mine_all.get(name)
+            if mine is None:
+                mine_all[name] = theirs
+                continue
+            added = max(0, int(mine.get("count", 0)) - loaded.get(name, 0))
+            mine["count"] = int(theirs.get("count", 0)) + added
+            mine["files"] = list(dict.fromkeys([*theirs.get("files", []), *mine.get("files", [])]))
+            mine["last_seen"] = max(filter(None, (theirs.get("last_seen"), mine.get("last_seen"))), default=None)
+            seen = {json.dumps(o, sort_keys=True): o
+                    for o in [*theirs.get("occurrences", []), *mine.get("occurrences", [])]}
+            mine["occurrences"] = sorted(seen.values(), key=lambda o: str(o.get("time", "")))[-5:]
+
     def _merge_from_disk(self, disk: dict) -> None:
         """
         Additively fold concurrently-written disk state into self.data right
@@ -430,6 +451,8 @@ class BehaviourTracker:
         history = self.data.setdefault("query_history", {})
         for qid, entry in disk_history.items():
             history.setdefault(qid, entry)
+
+        self._merge_error_patterns(disk.get("error_patterns", {}))
 
         # symbol_weights: keep whichever side saw the higher hit_count per symbol.
         disk_weights = disk.get("symbol_weights", {})
@@ -488,6 +511,7 @@ class BehaviourTracker:
             from core.security.store_crypto import encode_store  # pylint: disable=import-outside-toplevel
             # raises if encryption is on but fails: never fall back to plaintext
             atomic_write(path, encode_store(raw))
+            self._loaded_error_counts = self._error_counts()
             try:
                 write_summary(build_summary_payload(self.data), summary_path)
             except OSError:
@@ -880,7 +904,7 @@ class BehaviourTracker:
         scored = [
             {"symbol_id": sid, "name": sid.split("::")[-1], "hit_count": int(v.get("hit_count", 0))}
             for sid, v in weights.items()
-            if isinstance(v, dict)
+            if isinstance(v, dict) and "::" in sid      # code symbols only (#577)
         ]
         scored.sort(key=lambda x: x["hit_count"], reverse=True)
         return scored[:top_k]

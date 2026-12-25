@@ -227,7 +227,6 @@ _ALLOWED: dict[tuple[str, str], str] = {
     ("interface/cli/init_project.py", "_register_gemini_global"): "other tools' config files (agent setup)",
     ("interface/cli/init_project.py", "_setup_cursor_mcp"): "other tools' config files (agent setup)",
     ("interface/cli/init_project.py", "_setup_vscode_mcp"): "other tools' config files (agent setup)",
-    ("interface/cli/init_project.py", "_setup_copilot"): "other tools' config files (agent setup)",
     ("interface/cli/main.py", "_write_claude_hooks"): "other tools' config files (hook install)",
     ("interface/cli/main.py", "_write_cursor_rules"): "other tools' config files (hook install)",
     ("interface/cli/main.py", "_cmd_install_hooks"): "git hook scripts the user asked for",

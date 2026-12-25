@@ -38,6 +38,7 @@ from data.graph.graph_utils import behaviour_key, extract_entities_from_text, ma
 from data.graph.knowledge_graph import KnowledgeGraph, EdgeType, NodeType
 from intelligence.indexer.ast_indexer import ASTIndexer
 from intelligence.indexer import tombstones
+from core.vector_db.adapter import is_user_memory
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
@@ -263,6 +264,11 @@ def _load_decay_half_life_days() -> float:
     return _DEFAULT_DECAY_HALF_LIFE_DAYS
 
 
+# A stored memory at least this similar to the query is scored with at least this importance.
+_MEMORY_RELEVANCE = 0.35
+_MEMORY_IMPORTANCE = 0.9
+
+
 class HybridRetriever:  # pylint: disable=too-few-public-methods
     """
     Single entry point for all memory retrieval in CogniRepo.
@@ -380,7 +386,12 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         if self.db.count() == 0:
             return []
         actual_k = min(k, self.db.count())
-        raw = self.db.search_with_scores(query_vector, actual_k)
+        raw = list(self.db.search_with_scores(query_vector, actual_k))
+        # The user's own memories are a few entries among thousands of indexed chunks, and an approximate
+        # (HNSW) search can miss a new one even when it is the nearest. Ask for them on their own too (COG-53).
+        seen = {r.get("text", "") for r in raw}
+        raw += [r for r in self.db.search_with_scores(query_vector, min(k, self.db.count()), user_memories=True)
+                if is_user_memory(r.get("source", "memory")) and r.get("text", "") not in seen]
         results = []
         for r in raw:
             # LocalVectorDB returns distance, ChromaAdapter returns distance but
@@ -539,6 +550,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
             g_score = self._graph_score(c, query_entities)
             b_score = self._behaviour_score(c, all_counts, max_count, self.decay_half_life_days)
             importance = c.get("importance", 0.5)
+            # What the user asked to have remembered outranks code and doc chunks of similar relevance (COG-53).
+            if is_user_memory(c.get("source", "")) and v_score >= _MEMORY_RELEVANCE:
+                importance = max(importance, _MEMORY_IMPORTANCE)
             # Cold-graph renormalization: when graph and behaviour are both zero
             # (fresh index, no behaviour history), blend vector similarity with
             # importance so explicitly stored memories (importance≈0.88) rank above

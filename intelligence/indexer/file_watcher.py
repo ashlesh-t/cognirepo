@@ -46,6 +46,9 @@ from watchdog.events import (
     FileModifiedEvent,
     FileMovedEvent,
     FileSystemEventHandler,
+    DirCreatedEvent,
+    DirDeletedEvent,
+    DirMovedEvent,
 )
 from watchdog.observers import Observer
 
@@ -876,7 +879,12 @@ def create_watcher(
     """
     handler = RepoFileHandler(repo_root, indexer, graph, behaviour, session_id)
     observer = Observer()
-    observer.schedule(handler, repo_root, recursive=True)
+    # Only what the handler acts on. The default also asks for every open and read, so scanning the tree
+    # (an indexer, a catch-up, watchdog's own rebuild after an overflow) floods the inotify queue (COG-157).
+    observer.schedule(handler, repo_root, recursive=True, event_filter=[
+        FileCreatedEvent, FileModifiedEvent, FileDeletedEvent, FileMovedEvent,
+        DirCreatedEvent, DirDeletedEvent, DirMovedEvent,
+    ])
     observer._cognirepo_handler = handler  # pylint: disable=protected-access
     observer.start()
     if catch_up_on_start:
