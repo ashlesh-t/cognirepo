@@ -96,6 +96,11 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
   These members have the same name in every class, and graph nodes are keyed `file::name`, so
   they are qualified with their class: `Service.constructor`, `Service.init`, and
   `Service.Companion` for an unnamed companion object (a named one keeps its own name).
+  A property whose getter or setter has a body (`val total: Int get() = sum()`,
+  `var name = "" set(value) { validate(value) }`) is one FUNCTION symbol named `Type.name`
+  (tagged `property`; bare `name` at top level and for extension properties, like extension
+  functions), carrying the calls from both accessors. Stored properties and bodiless accessors
+  (`private set`) are not symbols.
   Supertypes are recorded by simple name, including `Iface by impl` delegation. `build/` and
   `.gradle/` are skipped; `.kts` scripts, including `build.gradle.kts` / `settings.gradle.kts`,
   are indexed deliberately — they are Kotlin code and their helper functions are real symbols,
@@ -109,8 +114,8 @@ These become nodes and edges in the NetworkX knowledge graph, and entries in the
     Files with parse errors are reported at debug level as `[parse-errors] <path>`.
   - Explicit type-argument calls (`foo<Int>(1)`) are parsed as comparisons, so those calls are
     missed.
-  - Calls inside property getters/setters and property initialisers are not attributed to any
-    symbol.
+  - Calls in property initialisers (`val x = make()`) and delegates (`by lazy { … }`) are not
+    attributed to any symbol.
 
 ---
 

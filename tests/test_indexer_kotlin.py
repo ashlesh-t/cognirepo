@@ -350,3 +350,74 @@ class TestKotlinRegistry:
     def test_semantic_search_language_filter(self):
         from interface.tools.semantic_search_code import _lang_extensions
         assert _lang_extensions("kotlin") == {".kt", ".kts"}
+
+
+class TestKotlinPropertyAccessors:
+    """#522: a property whose getter or setter has a body is a FUNCTION symbol `Owner.name`
+    carrying the accessors' calls, like Swift computed properties and C# accessors."""
+
+    _SRC = """\
+        class Cart {
+            val total: Int
+                get() = sum()
+            var name: String = ""
+                set(value) { validate(value); field = value }
+            var both: Int = 0
+                get() { return load() }
+                set(v) { store(v) }
+            var hidden: Int = 0
+                private set
+            val stored = make()
+            val cached by lazy { compute() }
+            fun add() { push() }
+            companion object {
+                val instance: Cart get() = create()
+            }
+        }
+
+        object Registry {
+            val size get() = items.count()
+        }
+
+        val String.lastChar: Char
+            get() = get(length - 1)
+    """
+
+    def _symbols(self, fresh_indexer, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        src = _write(tmp_path, "Cart.kt", self._SRC)
+        return fresh_indexer.index_file("Cart.kt", str(src))["symbols"]
+
+    def test_issue_example(self, fresh_indexer, tmp_path, monkeypatch):
+        syms = {s["name"]: s for s in self._symbols(fresh_indexer, tmp_path, monkeypatch)}
+        assert syms["Cart.total"]["type"] == "FUNCTION"
+        assert syms["Cart.total"]["calls"] == ["sum"]
+        assert syms["Cart.name"]["calls"] == ["validate"]
+        assert syms["Cart.total"]["tags"] == ["property"]
+        assert (syms["Cart.total"]["start_line"], syms["Cart.total"]["end_line"]) == (2, 3)
+        assert syms["add"]["calls"] == ["push"]
+
+    def test_getter_and_setter_are_one_symbol(self, fresh_indexer, tmp_path, monkeypatch):
+        syms = self._symbols(fresh_indexer, tmp_path, monkeypatch)
+        both = [s for s in syms if s["name"] == "Cart.both"]
+        assert len(both) == 1 and both[0]["calls"] == ["load", "store"]
+
+    def test_stored_and_bodiless_properties_add_no_symbol(self, fresh_indexer, tmp_path, monkeypatch):
+        names = {s["name"] for s in self._symbols(fresh_indexer, tmp_path, monkeypatch)}
+        assert not names & {"Cart.hidden", "hidden", "Cart.stored", "stored", "Cart.cached", "cached"}
+
+    def test_objects_companions_and_extension_properties(self, fresh_indexer, tmp_path, monkeypatch):
+        syms = {s["name"]: s for s in self._symbols(fresh_indexer, tmp_path, monkeypatch)}
+        assert syms["Cart.instance"]["calls"] == ["create"]
+        assert syms["Registry.size"]["calls"] == ["count"]
+        # named bare, like the extension function `fun String.toToken()`
+        assert syms["lastChar"]["calls"] == ["get"]
+
+    def test_accessor_calls_reach_the_graph(self, fresh_indexer, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        _write(tmp_path, "Cart.kt", self._SRC)
+        fresh_indexer.index_repo(str(tmp_path))
+        g = fresh_indexer.graph.G
+        assert "Cart.kt::Cart.total" in g.nodes
+        callees = {str(v) for _u, v in g.out_edges("Cart.kt::Cart.total")}
+        assert any(v.endswith("sum") for v in callees), callees
