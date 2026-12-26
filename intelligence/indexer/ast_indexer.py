@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import time
@@ -1389,8 +1390,51 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
         _walk_ts(child, source, ext, out)
 
 
+# tree-sitter-cpp 0.23 can consume the next definition as part of a for
+# condition declaration. Keep the initializer (including its calls) intact.
+_CPP_FOR_DECL = re.compile(
+    rb"\bfor\s*\(\s*;\s*((?:const[ \t]+)?[A-Za-z_]\w*(?:::\w+)*"
+    rb"(?:[ \t]+|[ \t]*[*&]+[ \t]*)[A-Za-z_]\w*[ \t]*=(?!=))"
+)
+_CPP_NS_MARKER = re.compile(rb"(?m)^[ \t]*(\w+_NAMESPACE_(?:BEGIN|END))[ \t]*\r?$")
+
+
+def _recover_cpp_loop(tree, source, ext):
+    """Retry only broken C++ trees, without moving byte positions in the source."""
+    from tree_sitter import Parser  # pylint: disable=import-outside-toplevel
+
+    masked = bytearray(source)
+    for match in _CPP_FOR_DECL.finditer(source):
+        token = tree.root_node.descendant_for_byte_range(match.start(), match.start() + 3)
+        if token.type != "for":  # Ignore lookalikes in strings and comments.
+            continue
+        start, end = match.span(1)
+        masked[start:end] = b" " * (end - start)
+    if masked == source:
+        return tree
+
+    parser = Parser(_get_language(ext))
+    retry = parser.parse(bytes(masked))
+    if not retry.root_node.has_error:
+        return retry
+
+    # A pair of inline namespace macros can also turn a namespace into a function.
+    markers = list(_CPP_NS_MARKER.finditer(source))
+    if len(markers) != 2 or not markers[0][1].endswith(b"_BEGIN"):
+        return tree
+    if markers[0][1].removesuffix(b"BEGIN") + b"END" != markers[1][1]:
+        return tree
+    for marker in markers:
+        start, end = marker.span(1)
+        masked[start:end] = b" " * (end - start)
+    retry = parser.parse(bytes(masked))
+    return tree if retry.root_node.has_error else retry
+
+
 def _extract_symbols_ts(tree, source: bytes, ext: str) -> list[dict]:
     """Extract symbols from a tree-sitter parse tree."""
+    if tree.root_node.has_error and lang_name(ext) == "cpp":
+        tree = _recover_cpp_loop(tree, source, ext)
     out: list[dict] = []
     _walk_ts(tree.root_node, source, ext, out)
     out.sort(key=lambda s: s["start_line"])
