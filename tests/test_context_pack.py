@@ -338,3 +338,26 @@ class TestLexicalOverlapGate:
         monkeypatch.setattr(cp, "_MIN_VECTOR_CONFIDENCE", 0.30)
         hits = [self._hit("FUNCTION parse_config in core/config.py:10 — load settings", 0.38, 0.45)]
         assert self._run("xqzvwk plorf", hits)["status"] == "ok"
+
+
+@pytest.mark.parametrize("file_mode", [False, True], ids=["query", "file"])
+def test_source_token_markers_are_counted_as_text(tmp_path, file_mode):
+    from interface.tools.context_pack import context_pack
+    from data.graph.knowledge_graph import KnowledgeGraph
+    from intelligence.indexer.ast_indexer import ASTIndexer
+
+    code = 'def split_documents(text):\n    return text.split("<|endoftext|>")'
+    (tmp_path / "dataset.py").write_text(code, encoding="utf-8")
+    if file_mode:
+        indexer = ASTIndexer(KnowledgeGraph())
+        indexer.index_repo(str(tmp_path), embed=False)
+        indexer.save()
+        result = context_pack("", file="dataset.py", repo_root=str(tmp_path))
+    else:
+        hit = {"text": "FUNCTION split_documents in dataset.py:1", "source": "ast", "final_score": 0.9}
+        with patch("interface.tools.context_pack.hybrid_retrieve", return_value=[hit]):
+            result = context_pack("split_documents", repo_root=str(tmp_path), include_episodic=False)
+
+    assert [section["content"] for section in result["sections"]] == [code]
+    enc = _tiktoken_available.get_encoding("cl100k_base")
+    assert result["token_count"] == len(enc.encode(code, disallowed_special=()))
