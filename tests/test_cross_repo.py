@@ -48,6 +48,31 @@ def test_query_org_memories_empty(isolated_cognirepo, tmp_path):
     assert router.query_org_memories("test") == []
 
 
+def test_query_all_org_repos_skips_child_without_index(isolated_cognirepo, tmp_path):
+    """A child with .cognirepo/ but no index/ is skipped with a reason, not searched."""
+    from unittest.mock import patch
+
+    indexed = tmp_path / "child_indexed"
+    (indexed / ".cognirepo" / "index").mkdir(parents=True)
+    unindexed = tmp_path / "child_unindexed"
+    (unindexed / ".cognirepo").mkdir(parents=True)  # .cognirepo/ stays, index/ deleted
+
+    router = CrossRepoRouter(current_repo_path=str(tmp_path))
+    with patch.object(
+        router, "get_all_org_repos", return_value=[str(indexed), str(unindexed)]
+    ):
+        with patch(
+            "intelligence.retrieval.hybrid.hybrid_retrieve",
+            return_value=[{"text": "hit", "score": 0.9}],
+        ):
+            _results, meta = router.query_all_org_repos("anything", return_meta=True)
+
+    assert meta["repos_searched"] == ["child_indexed"]
+    skipped = {entry["repo"]: entry["reason"] for entry in meta["repos_skipped"]}
+    assert "child_unindexed" in skipped
+    assert "index" in skipped["child_unindexed"]
+
+
 # ── MCP tool: cross_repo_search ───────────────────────────────────────────────
 
 class TestCrossRepoSearch:

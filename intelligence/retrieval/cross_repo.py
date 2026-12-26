@@ -118,7 +118,7 @@ class CrossRepoRouter:
         for repo in all_repos:
             repo_norm = os.path.realpath(os.path.normpath(repo))
             cognirepo_dir = get_cognirepo_dir_for_repo(repo_norm)
-            index_exists = os.path.isdir(cognirepo_dir)
+            index_exists = os.path.isdir(os.path.join(cognirepo_dir, "index"))
             logger.debug(
                 "org_search: querying repo=%s, cognirepo_dir=%s, index_exists=%s",
                 repo_norm, cognirepo_dir, index_exists,
