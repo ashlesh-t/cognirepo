@@ -62,7 +62,7 @@ def _count_tokens(text: str) -> int:
             "Run: pip install tiktoken"
         )
         return max(1, len(text) // 4)
-    return len(_ENC.encode_ordinary(text))
+    return len(_ENC.encode(text))
 
 # ── confidence gate ────────────────────────────────────────────────────────────
 # Minimum final_score for a code hit to be considered confident.
