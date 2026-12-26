@@ -34,3 +34,32 @@ exports.query = function query() { queryHelper(); };
         ("other", ["otherHelper"]),
         ("query", ["queryHelper"]),
     ]
+
+
+@pytest.mark.parametrize("ext", [".js", ".ts"])
+def test_member_assignment_aliases_keep_their_calls(ext):
+    """Both public aliases and a distinct function name are searchable."""
+    pytest.importorskip("tree_sitter_typescript" if ext == ".ts" else "tree_sitter_javascript")
+    source = b"""\
+res.json = function sendJson() {
+    helper();
+    function nested() { hidden(); }
+    class Local { handle() { deepest(); } }
+};
+req.get = req.header = function () { readHeader(() => callback()); };
+req.set = req.write = function write() { writeHeader(); };
+req.value = req.count = 1;
+"""
+    tree = Parser(_get_language(ext)).parse(source)
+    assert not tree.root_node.has_error
+    symbols = [s for s in _extract_symbols_ts(tree, source, ext) if s["type"] == "FUNCTION"]
+    assert [(s["name"], s["calls"]) for s in symbols] == [
+        ("json", ["helper"]),
+        ("sendJson", ["helper"]),
+        ("nested", ["hidden"]),
+        ("handle", ["deepest"]),
+        ("get", ["readHeader", "callback"]),
+        ("header", ["readHeader", "callback"]),
+        ("set", ["writeHeader"]),
+        ("write", ["writeHeader"]),
+    ]
