@@ -918,6 +918,30 @@ def _function_symbol(name: str, node, calls: list[str], *, docstring: str = "",
     }
 
 
+def _js_assignment_names(value, source: bytes) -> list[str]:
+    """Return the property names in a chain like req.get = req.header = fn."""
+    names = []
+    node = value.parent
+    while (node is not None and node.type == "assignment_expression"
+           and node.child_by_field_name("right") == value):
+        left = node.child_by_field_name("left")
+        if left is not None and left.type == "member_expression":
+            prop = left.child_by_field_name("property")
+            if prop is not None and not prop.is_missing:
+                names.append(_ts_text(prop, source))
+        value, node = node, node.parent
+    return list(dict.fromkeys(reversed(names)))
+
+
+def _js_member_calls(value, source: bytes) -> list[str]:
+    """Nested declarations own their calls. Inline callbacks still belong here."""
+    calls: list[str] = []
+    _ts_collect_calls(value, source, calls, skip_types=(
+        "function_declaration", "class_declaration", "class", "abstract_class_declaration",
+    ))
+    return calls
+
+
 def _swift_property_symbols(node, source: bytes, lang: str) -> list[dict]:
     """FUNCTION symbols for Swift computed properties and properties with observers.
 
@@ -1291,14 +1315,21 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
                 # zero-width node inserted by error recovery (e.g. tree-sitter-kotlin on
                 # constructs it can't parse) — never emit a symbol with an empty name
                 name_node = None
-            # arrow functions assigned to a variable: capture parent's name via caller
-            if name_node is None and node.type == "arrow_function":
-                for child in node.children:
-                    _walk_ts(child, source, ext, out)
-                return
-            if name_node:
-                calls: list[str] = []
+            aliases = []
+            if (lang in ("javascript", "typescript", "tsx")
+                    and node.type in ("function_expression", "arrow_function")):
+                aliases = _js_assignment_names(node, source)
+            if aliases:
+                calls = _js_member_calls(node, source)
+                declared = _ts_text(name_node, source) if name_node else None
+                tags = ["arrow"] if node.type == "arrow_function" else []
+                for alias in aliases:
+                    if alias != declared:
+                        out.append(_function_symbol(alias, node, calls, tags=tags))
+            elif name_node:
+                calls = []
                 _ts_collect_calls(node, source, calls)
+            if name_node:
                 fn_name = _ts_text(name_node, source)
                 if node.type in ("constructor_declaration", "compact_constructor_declaration"):
                     fn_name = "constructor"  # C#/Java: its `name` is the type name (= the CLASS node id)
@@ -1353,12 +1384,7 @@ def _walk_ts(node, source: bytes, ext: str, out: list, _parent_decs: "list[str] 
         if value is not None and value.type in ("arrow_function", "function_expression"):
             name = _js_field_name(node, source, lang)
             if name:
-                calls = []
-                # Nested declarations own their calls. Inline callbacks still belong here.
-                _ts_collect_calls(value, source, calls, skip_types=(
-                    "function_declaration", "class_declaration", "class", "abstract_class_declaration",
-                ))
-                out.append(_function_symbol(name, node, calls))
+                out.append(_function_symbol(name, node, _js_member_calls(value, source)))
                 # Keep nested definitions, but skip the expression's own internal name.
                 for child in value.named_children:
                     _walk_ts(child, source, ext, out)
